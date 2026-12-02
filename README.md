@@ -1,5 +1,26 @@
 # Rune
 
+## About this fork (`whodunit`)
+
+This fork of [anomalyco/rune](https://github.com/anomalyco/rune) lives on the `whodunit` branch and tracks upstream `dev` (merged through `d7ca6c5eb`). It exists because upstream does not accept outside pull requests.
+
+### Active changes over upstream
+
+- **`SplitView::sidebar_title`** (`crates/rune-kit/src/shell/split.rs`). Places an app mark or title in the sidebar's title bar row, clear of the macOS traffic lights and before an in-header toggle.
+- **`Toolbar::height` and `Toolbar::divider`** (`crates/rune-kit/src/shell/toolbar.rs`, `split.rs`). `height` sets the toolbar band height and matches the sidebar title bar row and toggle centering to it. `divider` draws a 1 pt bottom hairline inside the band without taking layout space.
+- **`Sidebar` layout and color options** (`crates/rune-kit/src/shell/mod.rs`, `sidebar.rs`). Exports `INSET` so titles can align with sidebar rows, adds `SidebarHeader::height` and `SidebarHeader::count_trailing` (forwarded by `SidebarSection::header_height` and `SidebarSection::count_trailing`) for centered custom-height headers and right-aligned tabular counts, and adds `SidebarRow::title_color` for unselected rows.
+- **`Dialog` title clamping and header gap** (`crates/rune-kit/src/overlays/dialog.rs`). Upstream wraps dialog titles with `.wrap()`. This fork uses `.wrap_anywhere().max_lines(3)` so unbroken strings like file paths or tokens do not overflow, and adds a 12 pt gap between the title column and the close button.
+- **OpenCode theme contrast fixes** (`themes/opencode/assets/theme.json`). Moves `text_faint` from `#808080` (3.8:1 on light) to `#6f6f6f` in light mode and `#8f8f8f` in dark mode, and moves light `warning.fg` from `#cb9f34` (2.3:1) to `#805711`, bringing both above 4.5:1.
+
+### Dropped changes
+
+- **`Button::show_shortcut`** (`97124761d`). Drew a button's formatted shortcut inline after its label. Dropped after upstream added `Button::show_shortcut` with RTL handling and accessibility support.
+- **macOS display-link input pacing** (`fa8d844b2`). Allowed input frames to draw half a refresh after the previous present when a slow animation stopped the display link between steps. Dropped after upstream moved pacing into `display_link_machine.rs` with 150 ms coasting, input steering, and one-shot urgent admission.
+- **`MarkdownStyle::prose_width`** (`b1a55fafa`, dropped in `564e3f6f6`). Capped Markdown prose measure while keeping code blocks full width. Dropped once upstream added its own `prose_width`.
+- **`TextArea::plain`** (`66edf777d`, dropped in `d4b4c869e`). Rendered a borderless text area for containers that draw their own chrome. Dropped once nothing in Motley used it.
+
+---
+
 A native GPU-rendered Rust UI framework for macOS, Windows, Linux, iOS and the web, with its own renderer, text, layout and springs.
 
 Every app can run headless, so an agent can render to PNG, dump the element tree and drive it with scripted input.
