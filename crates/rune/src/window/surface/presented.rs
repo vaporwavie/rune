@@ -9,19 +9,13 @@ pub(in crate::window) fn composing<S: 'static>(comp: Option<&dyn Compositor<S>>)
     comp.is_some_and(|c| c.animating())
 }
 
-/// Whether a compositor drew anything of its own last frame (`Compositor::draws_own`): only then
-/// does its frame never count as the same as the one before.
-#[cfg(test)]
-#[allow(dead_code)]
-pub(in crate::window) fn composed<S: 'static>(comp: Option<&dyn Compositor<S>>) -> bool {
-    comp.is_some_and(|c| c.draws_own())
-}
 /// What an idle window's last frame drew. A timer that wakes the window builds a frame before
 /// taking a drawable; when it would draw these same pixels, nothing is acquired or presented.
 /// A compositor's frame lets the window rest but never counts as the same: it may draw
 /// differently from the same instances.
 pub(crate) struct Presented {
     instances: Vec<crate::render::Instance>,
+    surfaces: Vec<crate::native_surface::SurfaceStamp>,
     clear: [f32; 4],
     size: (u32, u32),
     format: wgpu::TextureFormat,
@@ -46,9 +40,12 @@ impl Presented {
         Self::settle_core(this, rt.core(), config, moving, next_tick, rests, composed)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn settle_core(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration,
         moving: bool, next_tick: Option<crate::time::Instant>, rests: bool, composed: bool) -> bool {
-        let idle = !(moving || rt.stale() || rt.live_pending() || rt.host.window_frame.is_some()
+        let idle = !(moving || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some()
+            || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures()
             || super::pacing::timer_wants_frame_core(rt, next_tick));
         if idle && rests { Self::record_core(this, rt, config, composed) } else { *this = None }
         idle
@@ -64,10 +61,16 @@ impl Presented {
         let (clear, size, srgb, scale, transparent) = (rt.clear_color(), (config.width, config.height), rt.srgb_blend(), rt.env.scale, rt.transparent);
         let (atlas_rasterized, atlas_resets) = (rt.text.atlas.rasterized(), rt.text.atlas.resets());
         let p = this.get_or_insert_with(|| Self {
-            instances: Vec::new(), clear, size, format: config.format, srgb, scale, transparent, composed,
+            instances: Vec::new(), surfaces: Vec::new(), clear, size, format: config.format, srgb, scale, transparent, composed,
             atlas_rasterized, atlas_resets,
         });
-        if composed { p.instances.clear() } else { p.instances.clone_from(&rt.instances) }
+        p.surfaces.clear();
+        if composed {
+            p.instances.clear();
+        } else {
+            p.instances.clone_from(&rt.instances);
+            p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
+        }
         (p.clear, p.size, p.format, p.srgb, p.scale, p.transparent, p.composed, p.atlas_rasterized, p.atlas_resets) =
             (clear, size, config.format, srgb, scale, transparent, composed, atlas_rasterized, atlas_resets);
     }
@@ -84,13 +87,15 @@ impl Presented {
 
     pub(crate) fn unchanged_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, animating: bool,
         next_tick: Option<crate::time::Instant>) -> bool {
-        !animating && !rt.has_pending_input() && !rt.live_pending() && rt.host.window_frame.is_none()
+        !animating && !rt.has_pending_input() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && rt.host.window_frame.is_none()
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_subtree_captures()
             && !super::pacing::timer_wants_frame_core(rt, next_tick) && self.same_core(rt, config)
     }
 
-    /// Whether `rt`'s built frame draws what this one did: the same instances into the same
-    /// surface, with no glyph or image upload waiting, and nothing drawn outside the instances
-    /// (a compositor, `SurfaceDraw` content, native materials).
+    /// Whether `rt`'s built frame draws what this one did: the same instances and
+    /// `SurfaceDraw` stamps into the same surface, with no glyph or image upload waiting, and
+    /// nothing drawn outside them (a compositor, native materials).
     #[cfg(test)]
     #[inline(always)]
     pub(in crate::window) fn same<S: 'static>(&self, rt: &Runtime<S>, config: &wgpu::SurfaceConfiguration) -> bool {
@@ -101,10 +106,16 @@ impl Presented {
         let atlas = &rt.text.atlas;
         !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()
             && self.scale == rt.env.scale && self.clear == rt.clear_color() && self.transparent == rt.transparent
-            && rt.surfaces.is_empty() && rt.paint.materials().is_empty()
+            && rt.paint.materials().is_empty()
+            && self.surfaces.len() == rt.surfaces.len()
+            && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
             && self.atlas_rasterized == atlas.rasterized() && self.atlas_resets == atlas.resets()
             && atlas.dirty.is_none() && atlas.pages.iter().all(|p| p.dirty.is_none()) && !atlas.has_pending_fills()
             && rt.images.pages.iter().all(|p| p.dirty.is_none())
             && bytemuck::cast_slice::<_, u8>(&self.instances) == bytemuck::cast_slice::<_, u8>(&rt.instances)
     }
 }
+
+#[cfg(test)]
+#[path = "presented_tests.rs"]
+mod tests;

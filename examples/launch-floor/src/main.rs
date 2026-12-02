@@ -10,7 +10,14 @@
 //! quits the app that long after its report, as a person would, so the file is written.
 //! `LAUNCH_FLOOR=warm` opens nothing: it makes the GPU device and Rune's pipelines
 //! (`rune::warm_gpu_cache`) and exits, as a setup would run an installed app once, so a first
-//! launch finds the driver's compiled pipelines.
+//! launch finds the driver's compiled pipelines. `LAUNCH_FLOOR_MEMORY_POLICY` sets Rune's
+//! startup GPU suballocation policy (`memory-usage`, `performance`, `manual:<mib>`, or
+//! `manual:<min>-<max>` in MiB) via `App::gpu_memory_policy` / `rune::set_gpu_memory_policy`.
+//! `LAUNCH_FLOOR_CPU_FIRST` sets Rune's startup CPU-first policy (`auto`, `only`, or `off`) via
+//! `App::cpu_first` without touching `RUNE_CPU_FIRST`.
+//! `LAUNCH_FLOOR_LIVE=1` makes the shell's first
+//! sidebar row answer the pointer (it changes colour under it, and a press counts in the title), to
+//! see that a window takes input from its first frame on, whichever renderer draws it.
 //!
 //! A moment after the first frame it prints every `rune::marks` step as
 //! `launch-mark <name> <µs since the process started> at=<epoch ms>`, then one JSON line
@@ -41,6 +48,8 @@ static BOOT: OnceLock<(Instant, Duration, std::time::SystemTime)> = OnceLock::ne
 struct State {
     shell: bool,
     reads: bool,
+    /// Presses of the first sidebar row, with `LAUNCH_FLOOR_LIVE`.
+    presses: Option<u32>,
 }
 
 /// Runs of the view so far, and how many the first frame took.
@@ -58,7 +67,7 @@ fn reads_scene() -> bool {
 }
 
 fn init() -> State {
-    State { shell: shell_scene(), reads: reads_scene() }
+    State { shell: shell_scene(), reads: reads_scene(), presses: rune::env::var("LAUNCH_FLOOR_LIVE").map(|_| 0) }
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -71,7 +80,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         side: cx.layout_size("sidebar").map_or(0.0, |[w, _]| w),
         dock: cx.layout("composer").map_or(0.0, |r| r[1]),
     });
-    shell(t, read)
+    shell(t, read, s.presses)
 }
 
 /// What the `reads` scene's view read from layout.
@@ -87,9 +96,10 @@ fn bare(t: Theme) -> El {
         .child(el().key("rect").size(120.0, 40.0).fill(tok::accent(0, true)))
 }
 
-fn shell(t: Theme, read: Option<Read>) -> El {
-    let title = match &read {
-        Some(r) if r.wide => format!("Launch floor, sidebar {:.0}, composer at {:.0}", r.side, r.dock),
+fn shell(t: Theme, read: Option<Read>, presses: Option<u32>) -> El {
+    let title = match (&read, presses) {
+        (Some(r), _) if r.wide => format!("Launch floor, sidebar {:.0}, composer at {:.0}", r.side, r.dock),
+        (_, Some(presses)) => format!("Launch floor, pressed {presses} times"),
         _ => "Launch floor".to_owned(),
     };
     let titlebar = row().key("titlebar").w_full().h(TITLEBAR_H).px(16.0).gap(12.0).center_y()
@@ -98,13 +108,13 @@ fn shell(t: Theme, read: Option<Read>) -> El {
         .child(icon(&PLUS, 16.0).color(t.text_secondary));
     let mut sidebar = col().key("sidebar").w(280.0).h_full().padding(8.0).gap(2.0).fill(t.card);
     for (i, name) in SESSIONS.iter().enumerate() {
-        sidebar = sidebar.child(
-            row().key(format!("session-{i}")).h(32.0).px(8.0).gap(8.0).center_y().radius(radius::SM)
-                .fill(if i == 0 { t.hover } else { tok::theme(true).card })
-                .child(icon(&CHAT, 14.0).color(t.text_secondary))
-                .child(text(*name).font(type_::BODY).color(t.text).grow(1.0).truncate())
-                .child(text(format!("{}m", 3 + i * 7)).font(type_::LABEL).color(t.text_secondary)),
-        );
+        let session = row().key(format!("session-{i}")).h(32.0).px(8.0).gap(8.0).center_y().radius(radius::SM)
+            .fill(if i == 0 { t.hover } else { tok::theme(true).card })
+            .child(icon(&CHAT, 14.0).color(t.text_secondary))
+            .child(text(*name).font(type_::BODY).color(t.text).grow(1.0).truncate())
+            .child(text(format!("{}m", 3 + i * 7)).font(type_::LABEL).color(t.text_secondary));
+        let live = i == 0 && presses.is_some();
+        sidebar = sidebar.child(if live { session.hover(tok::accent(0, true)).on_press(|s: &mut State| s.presses = s.presses.map(|n| n + 1)) } else { session });
     }
     let mut timeline = col().key("timeline").grow(1.0).gap(12.0)
         .child(text("Where a launch's time goes").key("floor").font(type_::TITLE).color(t.text));
@@ -202,9 +212,13 @@ fn main() {
     let age = rune::process_age().unwrap_or_default();
     BOOT.get_or_init(|| (rune::time::now(), age, rune::time::system_now()));
     rune::marks::mark("main.entered");
+    let memory_policy = rune::env::var("LAUNCH_FLOOR_MEMORY_POLICY").as_deref().and_then(parse_memory_policy);
     // LAUNCH_FLOOR=warm: what a setup would run once after an install. No window: the GPU device
     // and Rune's pipelines are made, so Direct3D keeps them for this exe's later launches.
     if rune::env::var("LAUNCH_FLOOR").is_some_and(|v| v == "warm") {
+        if let Some(policy) = memory_policy {
+            rune::set_gpu_memory_policy(policy);
+        }
         let began = rune::time::now();
         let made = rune::warm_gpu_cache();
         let line = format!("{{\"scene\":\"warm\",\"ok\":{},\"us\":{},\"why\":\"{}\"}}\n", made.is_ok(), began.elapsed().as_micros(), made.err().unwrap_or_default().replace('"', "'"));
@@ -217,7 +231,16 @@ fn main() {
         return;
     }    let spec = AppSpec::new("Launch floor", (1280.0, 800.0), init, view);
     let shell = shell_scene();
+    let cpu_first = rune::env::var("LAUNCH_FLOOR_CPU_FIRST").as_deref().and_then(parse_cpu_first);
     let app = rune::App::new(spec);
+    let app = match memory_policy {
+        Some(policy) => app.gpu_memory_policy(policy),
+        None => app,
+    };
+    let app = match cpu_first {
+        Some(mode) => app.cpu_first(mode),
+        None => app,
+    };
     let handle = app.handle();
     let app = app.on_ready(move |_| {
         FIRST_VIEWS.store(VIEWS.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -249,4 +272,68 @@ fn main() {
         app
     };
     app.run();
+}
+
+/// Parses `LAUNCH_FLOOR_MEMORY_POLICY`: `memory-usage`, `performance`, `manual:<mib>`, or
+/// `manual:<min>-<max>` (MiB).
+fn parse_memory_policy(raw: &str) -> Option<rune::GpuMemoryPolicy> {
+    const MIB: u64 = 1024 * 1024;
+    match raw.trim() {
+        "memory-usage" => Some(rune::GpuMemoryPolicy::MemoryUsage),
+        "performance" => Some(rune::GpuMemoryPolicy::Performance),
+        other => {
+            let spec = other.strip_prefix("manual:")?;
+            let (min, max) = match spec.split_once('-') {
+                Some((a, b)) => (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?),
+                None => {
+                    let size = spec.parse::<u64>().ok()?;
+                    (size, size)
+                }
+            };
+            Some(rune::GpuMemoryPolicy::Manual {
+                block_size: min.saturating_mul(MIB)..max.saturating_mul(MIB),
+            })
+        }
+    }
+}
+
+/// Parses `LAUNCH_FLOOR_CPU_FIRST`: `auto`, `only`, or `off` (`0`).
+fn parse_cpu_first(raw: &str) -> Option<rune::CpuFirst> {
+    match raw.trim() {
+        "auto" => Some(rune::CpuFirst::Auto),
+        "only" => Some(rune::CpuFirst::Only),
+        "off" | "0" => Some(rune::CpuFirst::Off),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_cpu_first, parse_memory_policy};
+    use rune::{CpuFirst, GpuMemoryPolicy};
+
+    #[test]
+    fn parses_launch_floor_memory_policy_values() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(parse_memory_policy("memory-usage"), Some(GpuMemoryPolicy::MemoryUsage));
+        assert_eq!(parse_memory_policy("performance"), Some(GpuMemoryPolicy::Performance));
+        assert_eq!(
+            parse_memory_policy("manual:4-8"),
+            Some(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) }),
+        );
+        assert_eq!(
+            parse_memory_policy("manual:4"),
+            Some(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) }),
+        );
+        assert_eq!(parse_memory_policy("bogus"), None);
+    }
+
+    #[test]
+    fn parses_launch_floor_cpu_first_values() {
+        assert_eq!(parse_cpu_first("auto"), Some(CpuFirst::Auto));
+        assert_eq!(parse_cpu_first("only"), Some(CpuFirst::Only));
+        assert_eq!(parse_cpu_first("off"), Some(CpuFirst::Off));
+        assert_eq!(parse_cpu_first("0"), Some(CpuFirst::Off));
+        assert_eq!(parse_cpu_first("bogus"), None);
+    }
 }

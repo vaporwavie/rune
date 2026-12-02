@@ -2,7 +2,7 @@
 //! appearance (see `rune-theme-opencode` for the OpenCode theme, or [`Kit::neutral`]).
 //! Components never name raw colours, sizes or fonts outside these fields.
 
-use rune::{Color, El, Icon, Shadow, Spring, TextStyle};
+use rune::{Anim, Color, Curve, Easing, El, Icon, Shadow, Spring, TextStyle};
 
 /// Colours for one status role (success, warning, danger, info).
 #[derive(Clone, Copy, Debug, Hash)]
@@ -186,6 +186,7 @@ pub struct Type {
     /// The older text-12 (descriptions).
     pub text_xsmall: TextStyle,
     pub text_xsmall_medium: TextStyle,
+    /// Monospace copy (code, ids, hashes): 12 / 18 in the mono slot (`ui-monospace` by default on native, `IBM Plex Mono` on web).
     pub mono: TextStyle,
 }
 
@@ -215,15 +216,143 @@ impl std::hash::Hash for Radius {
     }
 }
 
-/// Motion tokens. Hover/press overlays use the runtime's own snappy track.
-#[derive(Clone, Copy, Debug)]
+fn f32_hash_bits(x: f32) -> u32 {
+    if x == 0.0 {
+        0
+    } else if x.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
+pub(crate) fn hash_anim<H: std::hash::Hasher>(anim: &Anim, state: &mut H) {
+    use std::hash::Hash;
+    match anim.curve {
+        Curve::Spring(s) => (0u8, f32_hash_bits(s.duration), f32_hash_bits(s.bounce)).hash(state),
+        Curve::Tween { duration, easing } => {
+            (1u8, f32_hash_bits(duration)).hash(state);
+            match easing {
+                Easing::Linear => 0u8.hash(state),
+                Easing::CubicBezier(b) => {
+                    (1u8, [b.x1, b.y1, b.x2, b.y2].map(f32_hash_bits)).hash(state);
+                }
+                Easing::Steps(n, pos) => {
+                    let p = match pos {
+                        rune_motion::StepPosition::Start => 0u8,
+                        rune_motion::StepPosition::End => 1u8,
+                        rune_motion::StepPosition::None => 2u8,
+                        rune_motion::StepPosition::Both => 3u8,
+                    };
+                    (2u8, n, p).hash(state);
+                }
+                Easing::Piecewise(stops) => {
+                    (3u8, stops.len()).hash(state);
+                    for [x, y] in stops {
+                        (f32_hash_bits(*x), f32_hash_bits(*y)).hash(state);
+                    }
+                }
+            }
+        }
+        Curve::Decay(d) => (2u8, f32_hash_bits(d.rate)).hash(state),
+        Curve::Instant => 3u8.hash(state),
+        Curve::Hermite { duration, end_velocity } => {
+            (4u8, f32_hash_bits(duration), f32_hash_bits(end_velocity)).hash(state);
+        }
+    }
+    let blend = match anim.blend {
+        rune_motion::Blend::Auto => 0u8,
+        rune_motion::Blend::Merge => 1u8,
+        rune_motion::Blend::Additive => 2u8,
+    };
+    f32_hash_bits(anim.delay).hash(state);
+    blend.hash(state);
+    match anim.velocity {
+        rune_motion::Velocity::Inherit => 0u8.hash(state),
+        rune_motion::Velocity::Zero => 1u8.hash(state),
+        rune_motion::Velocity::Uniform(v) => (2u8, f32_hash_bits(v)).hash(state),
+    }
+    anim.token.hash(state);
+}
+
+pub(crate) fn hash_anim_pair<H: std::hash::Hasher>(pair: Option<(Anim, Anim)>, state: &mut H) {
+    use std::hash::Hash;
+    match pair {
+        None => 0u8.hash(state),
+        Some((a, b)) => {
+            1u8.hash(state);
+            hash_anim(&a, state);
+            hash_anim(&b, state);
+        }
+    }
+}
+
+/// Motion tokens for controls, overlays, disclosures, and pointer hover/press feedback.
+///
+/// `hover` and `press` default to `None`, keeping the runtime's built-in tracks (instant hover
+/// enter / 0.1 s ease-out exit; `tok::motion::INSTANT` press down / `SNAPPY` or `POP` up) and
+/// letting an enclosing [`El::hover_motion_within`](rune::El::hover_motion_within) apply.
+///
+/// ```
+/// # use rune::{Anim, Curve, Easing};
+/// # use rune_kit::Kit;
+/// let mut k = Kit::neutral(true);
+/// k.motion = k.motion
+///     .hover_motion(Anim::INSTANT, Curve::tween(0.12, Easing::EASE_OUT))
+///     .press_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.16, Easing::EASE_OUT));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Motion {
     /// Controls changing state (switch thumb, checkbox, colour changes): ~90–170 ms ease-out on the web.
     pub control: Spring,
     /// Overlays opening and closing (popover, menu, tooltip): ~120–150 ms.
     pub overlay: Spring,
-    /// Disclosure height changes (accordion, collapsible).
+    /// Disclosure transitions (shell `SplitView` panes via `PaneMotion`, and `SidebarSection` collapse/expand).
     pub disclosure: Spring,
+    /// Default hover `(enter, exit)` curves for kit controls; `None` keeps the runtime default
+    /// (instant enter, 0.1 s ease-out exit). Overridden by explicit [`El::hover_motion`] or an
+    /// enclosing [`El::hover_motion_within`], and reduced under Reduce Motion.
+    pub hover: Option<(Anim, Anim)>,
+    /// Default press `(down, up)` curves for kit controls; `None` keeps the runtime default
+    /// (`tok::motion::INSTANT` down, `SNAPPY` / `POP` up). Overridden by explicit
+    /// [`El::press_motion`], and reduced under Reduce Motion.
+    pub press: Option<(Anim, Anim)>,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            control: rune::tok::motion::SNAPPY,
+            overlay: rune::tok::motion::SNAPPY,
+            disclosure: rune::tok::motion::DEFAULT,
+            hover: None,
+            press: None,
+        }
+    }
+}
+
+impl Motion {
+    /// Sets the default hover `(enter, exit)` curves for kit controls.
+    pub fn hover_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
+        self.hover = Some((enter.into(), exit.into()));
+        self
+    }
+
+    /// Sets the default press `(down, up)` curves for kit controls.
+    pub fn press_motion(mut self, down: impl Into<Anim>, up: impl Into<Anim>) -> Self {
+        self.press = Some((down.into(), up.into()));
+        self
+    }
+}
+
+impl std::hash::Hash for Motion {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for s in [self.control, self.overlay, self.disclosure] {
+            (f32_hash_bits(s.duration), f32_hash_bits(s.bounce)).hash(state);
+        }
+        hash_anim_pair(self.hover, state);
+        hash_anim_pair(self.press, state);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -246,12 +375,24 @@ pub struct Kit {
     /// Invalid inputs also paint their text, placeholder and caret in `c.danger.fg`
     /// (`@opencode/ui`'s look). Otherwise only the outline turns `danger`.
     pub invalid_text: bool,
+    /// A [`SegmentedControl`](crate::SegmentedControl) with a width in points sizes its segments
+    /// to their labels when an equal share would cut one and the labels together fit (a long
+    /// translation beside short ones). Off, the default, segments share the width equally and a
+    /// label too long for its share is cut with an ellipsis.
+    pub segments_fit_labels: bool,
+    /// A [`Popover`](crate::Popover) with a close callback also closes on Escape, wherever focus
+    /// is ([`El::on_escape`](rune::El::on_escape)). Off, the default, it closes on its close
+    /// button and presses outside.
+    pub popover_escape: bool,
     /// The system contrast theme's highlight while one paints the window (CSS
     /// `forced-colors: active`). Fields then draw their edge as a border in `c.text_base` (2
     /// points and dashed when invalid) and focus as a 2 point ring in this colour, 2 out, so
     /// rest, focus and invalid stay apart in the theme's few colours (`text-input.css`,
     /// opencode#65100).
     pub forced: Option<Color>,
+    /// Component metrics a theme sets in place of the built-in ones (button and switch sizes,
+    /// field box, text area type, checkbox colours). `Metrics::default()` keeps them all.
+    pub metrics: crate::Metrics,
 }
 
 impl Kit {
@@ -266,12 +407,35 @@ impl Kit {
     /// `c.contrast_pressed` on a contrast fill. `pressed` replaces `hover` while held rather
     /// than stacking on it.
     pub fn interactive_with(&self, e: El, hover: Color, pressed: Color) -> El {
-        e.hover(hover).press(crate::press_over(hover, pressed))
+        self.apply_interaction_motion(e.hover(hover).press(crate::press_over(hover, pressed)))
+    }
+
+    /// Applies [`Motion::hover`] as a token default unless `e` already carries an explicit
+    /// [`El::hover_motion`].
+    pub fn apply_hover_motion(&self, e: El) -> El {
+        match self.motion.hover {
+            Some((enter, exit)) => e.token_hover_motion(enter, exit),
+            None => e,
+        }
+    }
+
+    /// Applies [`Motion::press`] as a token default unless `e` already carries an explicit
+    /// [`El::press_motion`].
+    pub fn apply_press_motion(&self, e: El) -> El {
+        match self.motion.press {
+            Some((down, up)) => e.token_press_motion(down, up),
+            None => e,
+        }
+    }
+
+    /// Applies [`Motion::hover`] and [`Motion::press`] as token defaults where not already set on `e`.
+    pub fn apply_interaction_motion(&self, e: El) -> El {
+        self.apply_press_motion(self.apply_hover_motion(e))
     }
 
     /// Paints `base` or its forced `State::Hover`/`State::Pressed` composite (`crate::over`),
     /// and wires live hover/press overlays when `state == State::Rest && interactive`.
-    pub(crate) fn surface_state(
+    pub fn surface_state(
         &self,
         e: El,
         state: crate::State,
@@ -295,7 +459,7 @@ impl Kit {
 
     /// Paints `base` (or `hover` composited over `base` when `forced_hover`) and attaches a live
     /// `.hover(hover)` overlay when `live_hover` is true.
-    pub(crate) fn hover_surface(
+    pub fn hover_surface(
         &self,
         e: El,
         base: Color,
@@ -304,13 +468,13 @@ impl Kit {
         live_hover: bool,
     ) -> El {
         let e = e.fill(if forced_hover { crate::over(hover, base) } else { base });
-        if live_hover { e.hover(hover) } else { e }
+        if live_hover { self.apply_hover_motion(e.hover(hover)) } else { e }
     }
 
     /// Transparent-base interactive state (inline triggers, segments): paints `c.hover` when
     /// `forced_hover`, `c.pressed` when `state == State::Pressed`, or wires live hover/press
     /// overlays when `live` is true.
-    pub(crate) fn overlay_state(&self, e: El, state: crate::State, forced_hover: bool, live: bool) -> El {
+    pub fn overlay_state(&self, e: El, state: crate::State, forced_hover: bool, live: bool) -> El {
         if forced_hover {
             e.fill(self.c.hover)
         } else if state == crate::State::Pressed {
@@ -323,24 +487,24 @@ impl Kit {
     }
 
     /// Attaches the kit's keyboard focus ring (`c.border_focus`) with exact `width` and `offset`.
-    pub(crate) fn focus_ring(&self, e: El, width: f32, offset: f32) -> El {
+    pub fn focus_ring(&self, e: El, width: f32, offset: f32) -> El {
         e.focus_ring(width, offset, self.c.border_focus)
     }
 
     /// Attaches the kit's keyboard focus ring and paints the matching forced outline when
     /// `forced` is true (e.g. `State::Focus`).
-    pub(crate) fn focus_ring_state(&self, e: El, width: f32, offset: f32, forced: bool) -> El {
+    pub fn focus_ring_state(&self, e: El, width: f32, offset: f32, forced: bool) -> El {
         let e = self.focus_ring(e, width, offset);
         if forced { e.outline(width, offset, self.c.border_focus) } else { e }
     }
 
     /// Dims a disabled control at the kit's standard 50% layer opacity when `disabled` is true.
-    pub(crate) fn disabled_dim(&self, e: El, disabled: bool) -> El {
+    pub fn disabled_dim(&self, e: El, disabled: bool) -> El {
         self.disabled_dim_alpha(e, disabled, 0.5)
     }
 
     /// Dims a disabled control at `alpha` layer opacity when `disabled` is true.
-    pub(crate) fn disabled_dim_alpha(&self, e: El, disabled: bool, alpha: f32) -> El {
+    pub fn disabled_dim_alpha(&self, e: El, disabled: bool, alpha: f32) -> El {
         if disabled { e.layer_opacity(alpha) } else { e }
     }
 

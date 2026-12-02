@@ -19,13 +19,16 @@ mod inbox;
 mod layer;
 mod machine;
 mod mf;
-mod still;
+mod state;
+pub(super) mod still;
 mod vsync;
 
 use super::*;
+use crate::lock::lock;
 use decoder::{Facts, Job};
-use inbox::{Decoded, News, Pic, Pick, Pipe};
+use inbox::{Decoded, News, Pic, Pick, Pipe, SeekAsk};
 use machine::{Effect, Event, Phase};
+use state::{LayerEvent, step_layer};
 use std::time::Duration;
 
 /// A muted clip undrawn this long picks up at its picture when drawn again, rather than
@@ -40,8 +43,11 @@ pub(crate) struct Native {
     seeks: rune_core::machine::Seq,
     clock: Arc<audio::Clock>,
     facts: Option<Facts>,
-    /// The picture on screen: its unwrapped time.
+    /// The picture on screen for the current seek: its unwrapped time.
     shown: Option<f64>,
+    /// The last unwrapped picture time shown on screen, kept across in-flight seeks until
+    /// replaced by a newer picture.
+    last_shown: Option<f64>,
     /// When a frame last drew the clip.
     pulled: Option<Instant>,
     /// The intent last folded into the phase.
@@ -102,7 +108,7 @@ pub struct LayerStatus {
 pub(crate) use gpu::release_removed_device;
 
 pub(crate) fn layer(shared: &Arc<Shared>, ask: Option<(u32, u32)>) -> LayerStatus {
-    let mut native = shared.native.lock().unwrap();
+    let mut native = lock(&shared.native);
     let running = matches!(native.phase, Phase::Playing { .. });
     let generation = native.seeks.current().0;
     let Some(pipe) = native.pipe.clone() else {
@@ -110,25 +116,40 @@ pub(crate) fn layer(shared: &Arc<Shared>, ask: Option<(u32, u32)>) -> LayerStatu
         return LayerStatus { running, ..LayerStatus::default() };
     };
     let mut s = pipe.lock();
-    let changed = s.layer != ask;
-    s.layer = ask;
-    let showing = running && ask.is_some_and(|size| s.layer_shown == Some((size, generation)));
-    let status = LayerStatus { surface: s.layer_surface, showing, running, refused: s.layer_refused };
+    let changed = !step_layer(&mut s.layer, LayerEvent::Ask(ask)).is_empty();
+    let query = s.layer.status(running, generation);
+    let status = LayerStatus { surface: query.surface, showing: query.showing, running, refused: query.refused };
     let presented = s.presented(generation);
     drop(s);
     if changed {
         pipe.poke();
     }
-    if showing {
+    if status.showing {
         native.screen = Screen::Layer;
     } else if native.leave_layer(presented)
         && let Some(shown) = native.shown
     {
         // No frame put the layer's pictures on the surface, which sets the handle's time.
-        let mut c = shared.ctl.lock().unwrap();
-        c.time = clip_time(&c, shown);
+        let mut c = lock(&shared.ctl);
+        let at = clip_time(&c, shown);
+        c.time = at;
+        c.presented = Some(at);
     }
     status
+}
+
+/// Read-only check of whether the clip's layer is still running and showing at `size` for the
+/// current seek generation, without mutating the decoder's ask or `native.screen`.
+pub(crate) fn layer_showing(shared: &Arc<Shared>, size: (u32, u32)) -> bool {
+    let native = lock(&shared.native);
+    if !matches!(native.phase, Phase::Playing { .. }) {
+        return false;
+    }
+    let generation = native.seeks.current().0;
+    let Some(pipe) = native.pipe.as_ref() else {
+        return false;
+    };
+    pipe.lock().layer.is_showing(size, generation)
 }
 
 // SAFETY: the reader in `still` stays on the headless thread that made it, under the Shared mutex.
@@ -149,7 +170,7 @@ impl Drop for Native {
 pub(super) fn created(shared: &Arc<Shared>) {
     // Media Foundation's network source sends no headers of ours.
     if !shared.headers.is_empty() {
-        shared.ctl.lock().unwrap().fail("request headers aren't supported for clips on Windows yet".into());
+        lock(&shared.ctl).fail("request headers aren't supported for clips on Windows yet".into());
     }
 }
 
@@ -161,7 +182,7 @@ pub(super) fn probe(native: &mut Native, source: &MediaSource, _: &[(String, Str
     Ok(meta)
 }
 
-pub(super) fn decode(native: &mut Native, source: &MediaSource, headers: &[(String, String)], at: f64) -> Result<ByteFrame, String> {
+pub(super) fn decode(native: &mut Native, source: &MediaSource, headers: &[(String, String)], at: f64) -> Result<(ByteFrame, f64), String> {
     if native.still.is_none() {
         probe(native, source, headers, Kind::Video)?;
     }
@@ -178,7 +199,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     }
     // Being pulled further up this stack: that pull folds it in.
     let Ok(mut native) = shared.native.try_lock() else { return };
-    let mut c = shared.ctl.lock().unwrap();
+    let mut c = lock(&shared.ctl);
     let target = vsync::snap(rune_core::time::now());
     // Video opens when a frame draws it.
     native.reconcile(shared, &mut c, target, false);
@@ -192,7 +213,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
 /// clock passed its end ends.
 pub(super) fn drive(shared: &Arc<Shared>) {
     let Ok(mut native) = shared.native.try_lock() else { return };
-    let mut c = shared.ctl.lock().unwrap();
+    let mut c = lock(&shared.ctl);
     let now = rune_core::time::now();
     native.reconcile(shared, &mut c, now, true);
     match native.phase {
@@ -202,10 +223,18 @@ pub(super) fn drive(shared: &Arc<Shared>) {
         }
         Phase::Playing { clock } => {
             let generation = native.seeks.current().0;
-            let ended = native.pipe.as_ref().is_some_and(|p| p.lock().ended == Some(generation));
+            let (ended, audio_end) = native.pipe.as_ref().map_or((false, None), |p| {
+                let inbox = p.lock();
+                (inbox.eos.is_ended(generation), inbox.eos.audio_end(generation))
+            });
             let duration = c.duration.unwrap_or(0.0);
             let pos = clock.position(now);
-            if ended && duration > 0.0 && pos >= (clock.pos / duration).floor() * duration + duration {
+            let duration_end = (duration > 0.0).then(|| (clock.pos / duration).floor() * duration + duration);
+            let end = match (duration_end, audio_end.filter(|_| native.sounding(&c))) {
+                (Some(d), Some(a)) => Some(d.max(a)),
+                (a, b) => a.or(b),
+            };
+            if ended && end.is_some_and(|end| pos >= end) {
                 native.end(shared, &mut c, duration, duration);
             }
         }
@@ -217,8 +246,8 @@ pub(super) fn drive(shared: &Arc<Shared>) {
 }
 
 pub(super) fn preload(shared: &Arc<Shared>) {
-    let mut native = shared.native.lock().unwrap();
-    let c = shared.ctl.lock().unwrap();
+    let mut native = lock(&shared.native);
+    let c = lock(&shared.ctl);
     if !c.failed() && native.pipe.is_none() {
         let play = c.playing();
         native.event(shared, &c, Event::Open { play });
@@ -228,12 +257,41 @@ pub(super) fn preload(shared: &Arc<Shared>) {
 /// The window takes the pictures back from the clip's layer: the picture for now goes on the
 /// surface at once, so the frame that draws it isn't one from before the layer showed.
 pub(crate) fn unlayer(shared: &Arc<Shared>, surface: &NativeSurface) {
-    let mut native = shared.native.lock().unwrap();
-    let mut c = shared.ctl.lock().unwrap();
+    let mut native = lock(&shared.native);
+    let mut c = lock(&shared.ctl);
     let presented = native.presented();
     let _ = native.leave_layer(presented);
     let lead = vsync::period().as_secs_f64() / 2.0;
     native.show(shared, &mut c, surface, vsync::snap(rune_core::time::now()), lead);
+}
+
+/// Whether a seek or step is still waiting for its picture to land.
+pub(super) fn is_seeking(shared: &Shared) -> bool {
+    let native = lock(&shared.native);
+    let c = lock(&shared.ctl);
+    if c.failed() {
+        return false;
+    }
+    if !playback_enabled() && native.pipe.is_none() {
+        return false;
+    }
+    c.pending.is_some() || native.phase.is_seeking()
+}
+
+/// Media presentation timestamp of the picture currently on screen (surface or layer).
+pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
+    if shared.kind == Kind::Audio {
+        return None;
+    }
+    let native = lock(&shared.native);
+    let c = lock(&shared.ctl);
+    if c.failed() {
+        return None;
+    }
+    if !playback_enabled() && native.pipe.is_none() {
+        return c.presented;
+    }
+    native.presented_clip_time(&c)
 }
 
 /// Audio, and video on its layer: where the clock has it now. The clock runs only while the sound
@@ -256,8 +314,8 @@ pub(super) fn due(shared: &Shared) -> Option<Instant> {
 pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instant) -> bool {
     let now = rune_core::time::now();
     let target = vsync::snap(target.max(now));
-    let mut native = shared.native.lock().unwrap();
-    let mut c = shared.ctl.lock().unwrap();
+    let mut native = lock(&shared.native);
+    let mut c = lock(&shared.ctl);
     let gap = native.pulled.map(|p| now.saturating_duration_since(p));
     native.pulled = Some(now);
     if let Some(pipe) = &native.pipe {
@@ -298,29 +356,36 @@ impl Native {
         if decoder::logging() && std::mem::discriminant(&before) != std::mem::discriminant(&self.phase) {
             decoder::log!("{:?} -> {:?}", before, self.phase);
         }
+        if self.phase == Phase::Failed {
+            self.shown = None;
+            self.last_shown = None;
+        }
         for effect in effects {
             match effect {
-                Effect::Open { at } => self.open(shared, c, at),
-                Effect::Seek { to } => {
+                Effect::Open { at, exact } => self.open(shared, c, at, exact),
+                Effect::Seek { to, exact } => {
                     let generation = self.seeks.next().0;
                     if let Some(pipe) = &self.pipe {
-                        pipe.lock().seek = Some((to, generation));
+                        pipe.lock().seek = Some(SeekAsk { to, generation, exact });
                         pipe.poke();
                     }
-                    self.shown = None;
+                    if let Some(prev) = self.shown.take() {
+                        self.last_shown = Some(prev);
+                    }
                 }
                 Effect::Clock(anchor) => self.clock.set(anchor),
             }
         }
     }
 
-    fn open(&mut self, shared: &Arc<Shared>, c: &Control, at: f64) {
+    fn open(&mut self, shared: &Arc<Shared>, c: &Control, at: f64, exact: bool) {
         let weak = Arc::downgrade(shared);
         let job = Job {
             source: shared.source.clone(),
             kind: shared.kind,
             // Picture times count on through loops; the clip starts at its own time.
             start: c.duration.filter(|d| *d > 0.0).map_or(at, |d| at.rem_euclid(d)),
+            exact,
             generation: self.seeks.current().0,
             looping: c.looping,
             sound: (!c.muted).then_some(c.volume),
@@ -376,9 +441,50 @@ impl Native {
             self.event(shared, c, Event::Failed);
             return;
         }
+        if let (Phase::Playing { clock }, Some(heard)) = (self.phase, self.clock.get())
+            && heard != clock
+        {
+            self.event(shared, c, Event::Synced { clock: heard });
+        }
         let lead = vsync::period().as_secs_f64() / 2.0;
-        if let Some(to) = c.seek.take() {
-            self.event(shared, c, Event::Seek { to });
+        match c.pending.take() {
+            Some(Pending::Seek(seek)) => {
+                self.event(shared, c, Event::Seek { to: seek.at, exact: seek.exact });
+            }
+            Some(Pending::Step(frames)) => {
+                let was_playing = self.playing;
+                self.playing = false;
+                if let Some(meta) = c.meta {
+                    let base = if self.phase.is_seeking() {
+                        clip_time(c, self.at())
+                    } else if was_playing {
+                        clip_time(c, self.held())
+                    } else {
+                        self.presented_clip_time(c).unwrap_or(c.time)
+                    };
+                    if let Some((next, _)) = meta.step_from(base, frames) {
+                        let to = meta.frame_start(next);
+                        c.time = to;
+                        self.event(shared, c, Event::Step { to });
+                    } else if was_playing {
+                        let at = self.held();
+                        self.event(shared, c, Event::Pause { at });
+                        if let (Phase::Paused { at }, true) = (self.phase, self.screen != Screen::Surface) {
+                            let clamped = clip_time(c, at);
+                            c.time = clamped;
+                            c.presented = Some(clamped);
+                        }
+                    }
+                } else {
+                    // Clip has not opened yet: keep the step until News::Opened delivers Meta.
+                    c.pending = Some(Pending::Step(frames));
+                    if was_playing {
+                        let at = self.held();
+                        self.event(shared, c, Event::Pause { at });
+                    }
+                }
+            }
+            None => {}
         }
         if c.playing() != self.playing {
             self.playing = c.playing();
@@ -392,7 +498,9 @@ impl Native {
             // sets the handle's time, so it's set here. The surface gets the picture when the
             // window draws the clip again (`show`).
             if let (Phase::Paused { at }, true) = (self.phase, self.screen != Screen::Surface) {
-                c.time = clip_time(c, at);
+                let clamped = clip_time(c, at);
+                c.time = clamped;
+                c.presented = Some(clamped);
             }
         }
         if c.rate != self.rate {
@@ -434,10 +542,24 @@ impl Native {
         self.pipe.as_ref().and_then(|pipe| pipe.lock().presented(generation))
     }
 
+    /// Clip-relative presentation timestamp of the picture currently shown on screen (surface or
+    /// layer), falling back to the last shown picture while a seek is in flight.
+    fn presented_clip_time(&self, c: &Control) -> Option<f64> {
+        let live = if self.screen == Screen::Layer { self.presented() } else { None };
+        let pts = match (self.shown, live) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+        .or(self.last_shown);
+        pts.map(|p| clip_time(c, p)).or(c.presented)
+    }
+
     /// The picture on screen is at least the one the layer showed last (`presented`).
     fn follow_layer(&mut self, presented: Option<f64>) {
         if let Some(pts) = presented {
-            self.shown = Some(self.shown.map_or(pts, |shown| shown.max(pts)));
+            let newest = self.shown.map_or(pts, |shown| shown.max(pts));
+            self.shown = Some(newest);
+            self.last_shown = Some(newest);
         }
     }
 
@@ -468,7 +590,7 @@ impl Native {
     /// The phase's time, for a pause before any picture showed.
     fn at(&self) -> f64 {
         match self.phase {
-            Phase::Idle { at } | Phase::Opening { at, .. } | Phase::Buffering { at, .. } | Phase::Paused { at } | Phase::Ended { at } => at,
+            Phase::Idle { at, .. } | Phase::Opening { at, .. } | Phase::Buffering { at, .. } | Phase::Paused { at } | Phase::Ended { at } => at,
             Phase::Playing { clock } => clock.pos,
             Phase::Failed => 0.0,
         }
@@ -481,16 +603,14 @@ impl Native {
         // The layer shows the pictures: the surface keeps the one it has, so the window has
         // nothing to draw, and playback stands at the newest picture presented.
         if self.screen == Screen::Layer {
-            let (presented, ended) = {
+            let (presented, ended, audio_end) = {
                 let inbox = pipe.lock();
-                (inbox.presented(generation), inbox.ended == Some(generation))
+                (inbox.presented(generation), inbox.eos.is_ended(generation), inbox.eos.audio_end(generation))
             };
             self.follow_layer(presented);
             if let (true, Phase::Playing { clock }, Some(shown)) = (ended, self.phase, self.shown) {
-                let frame = self.facts.map_or(1.0 / 30.0, |f| f.meta.frame);
                 let duration = c.duration.unwrap_or(0.0);
-                let end = if duration > 0.0 { (shown / duration).floor() * duration + duration } else { shown + frame };
-                if clock.position(target) >= end.max(shown + frame) {
+                if clock.position(target) >= self.end_pos(c, shown, audio_end) {
                     self.end(shared, c, shown, duration);
                 }
             }
@@ -517,7 +637,7 @@ impl Native {
         let Some(frame) = picked else {
             // The picture a paused clip holds left the queue: the decoder gets it again.
             if let (true, Phase::Paused { at }) = (behind, self.phase) {
-                return self.event(shared, c, Event::Seek { to: clip_time(c, at) });
+                return self.event(shared, c, Event::Seek { to: clip_time(c, at), exact: true });
             }
             self.check_end(shared, c, &pipe, generation, target);
             return;
@@ -529,13 +649,30 @@ impl Native {
         }
     }
 
+    /// Unwrapped media time at which playback ends once the clip's streams reached EOS.
+    fn end_pos(&self, c: &Control, shown: f64, audio_end: Option<f64>) -> f64 {
+        let frame = self.facts.map_or(DEFAULT_FRAME, |f| f.meta.frame_step());
+        let duration = c.duration.unwrap_or(0.0);
+        let end = if duration > 0.0 { (shown / duration).floor() * duration + duration } else { shown + frame };
+        let end = end.max(shown + frame);
+        match audio_end.filter(|_| self.sounding(c)) {
+            Some(a) => end.max(a),
+            None => end,
+        }
+    }
+
     /// Playing with nothing due: the end, or a decoder that fell behind. Waiting for a seek's
     /// picture when the decoder ended with none: the clip ends, or holds, where it was asked to
     /// stand.
     fn check_end(&mut self, shared: &Arc<Shared>, c: &mut Control, pipe: &Pipe, generation: u32, target: Instant) {
-        let (empty, ended) = {
+        let (empty, video_ended, ended, audio_end) = {
             let inbox = pipe.lock();
-            (inbox.frames.is_empty(), inbox.ended == Some(generation))
+            (
+                inbox.frames.is_empty(),
+                inbox.eos.is_video_ended(generation),
+                inbox.eos.is_ended(generation),
+                inbox.eos.audio_end(generation),
+            )
         };
         if !empty {
             return;
@@ -543,8 +680,8 @@ impl Native {
         let duration = c.duration.unwrap_or(0.0);
         let clock = match self.phase {
             Phase::Playing { clock } => clock,
-            Phase::Buffering { at, play: true } if ended => return self.end(shared, c, at, duration),
-            Phase::Buffering { at, play: false } if ended => return self.event(shared, c, Event::Ended { at }),
+            Phase::Buffering { at, play: true, .. } if ended => return self.end(shared, c, at, duration),
+            Phase::Buffering { at, play: false, .. } if ended => return self.event(shared, c, Event::Ended { at }),
             _ => return,
         };
         // Played from a hold with no picture: nothing is left to show.
@@ -552,14 +689,13 @@ impl Native {
             return self.end(shared, c, clock.pos, duration);
         }
         let pos = clock.position(target);
-        let frame = self.facts.map_or(1.0 / 30.0, |f| f.meta.frame);
+        let frame = self.facts.map_or(DEFAULT_FRAME, |f| f.meta.frame_step());
         let shown = self.shown.unwrap_or(clock.pos);
         if ended {
-            let end = if duration > 0.0 { (shown / duration).floor() * duration + duration } else { shown + frame };
-            if pos >= end.max(shown + frame) {
+            if pos >= self.end_pos(c, shown, audio_end) {
                 self.end(shared, c, shown, duration);
             }
-        } else if pos > shown + frame * 2.0 + 0.1 {
+        } else if !video_ended && pos > shown + frame * 2.0 + 0.1 {
             self.event(shared, c, Event::Stalled { at: shown + frame });
         }
     }
@@ -568,7 +704,7 @@ impl Native {
     /// turned on since starts the clip again from zero.
     fn end(&mut self, shared: &Arc<Shared>, c: &mut Control, at: f64, duration: f64) {
         if c.observe(duration, true) {
-            c.seek = Some(0.0);
+            c.pending = Some(Pending::Seek(Seek::exact(0.0)));
             return;
         }
         self.event(shared, c, Event::Ended { at });
@@ -595,8 +731,11 @@ impl Native {
             c.generation += 1;
         }
         self.shown = Some(frame.pts);
+        self.last_shown = Some(frame.pts);
         self.screen = Screen::Surface;
-        c.time = clip_time(c, frame.pts);
+        let at = clip_time(c, frame.pts);
+        c.time = at;
+        c.presented = Some(at);
         if let Some(opened) = self.opened.take() {
             rune_core::marks::mark("video.first_frame.shown");
             if decoder::logging() {
@@ -608,18 +747,39 @@ impl Native {
     /// Whether frames should keep coming, and when the next is due.
     fn next(&self, c: &Control, now: Instant) -> (bool, Option<Instant>) {
         let Phase::Playing { clock } = self.phase else { return (false, None) };
-        let frame = self.facts.map_or(1.0 / 30.0, |f| f.meta.frame);
+        let frame = self.facts.map_or(DEFAULT_FRAME, |f| f.meta.frame_step());
         let shown = self.shown.unwrap_or(clock.pos);
+        let generation = self.seeks.current().0;
+        let (next_frame, video_ended, ended, audio_end) = self.pipe.as_ref().map_or((None, false, false, None), |p| {
+            let inbox = p.lock();
+            (
+                inbox.frames.front().map(|f| f.pts),
+                inbox.eos.is_video_ended(generation),
+                inbox.eos.is_ended(generation),
+                inbox.eos.audio_end(generation),
+            )
+        });
+        let ended_next = || {
+            if !ended {
+                return (false, None);
+            }
+            let end = self.end_pos(c, shown, audio_end);
+            if self.sounding(c) && audio_end.is_some() && clock.when(end) > now + Duration::from_millis(50) {
+                return (false, None);
+            }
+            (true, Some(clock.when(end).max(now)))
+        };
         // The layer shows the pictures: a frame is due only to hear that the clip ended.
         if self.screen == Screen::Layer {
-            let generation = self.seeks.current().0;
-            let ended = self.pipe.as_ref().is_some_and(|p| p.lock().ended == Some(generation));
-            return if ended { (true, Some(clock.when(shown + frame).max(now))) } else { (false, None) };
+            return ended_next();
         }
-        let next = self.pipe.as_ref().and_then(|p| p.lock().frames.front().map(|f| f.pts));
-        let pos = next.unwrap_or(shown + frame);
-        let _ = c;
-        (true, Some(clock.when(pos).max(now)))
+        if let Some(pts) = next_frame {
+            return (true, Some(clock.when(pts).max(now)));
+        }
+        if video_ended {
+            return ended_next();
+        }
+        (true, Some(clock.when(shown + frame).max(now)))
     }
 }
 

@@ -44,7 +44,7 @@ fn app(misuse: bool) -> Runtime<S> {
 }
 
 fn key(code: PhysicalKeyCode, key: Key, pressed: bool) -> (PhysicalInput, Option<KeyEvent>) {
-    (PhysicalInput::Key { key: code, mods: Mods::default(), pressed, repeat: false }, Some(KeyEvent { key, mods: Mods::default() }))
+    (PhysicalInput::Key { key: code, mods: Mods::default(), pressed, repeat: false, text: None, consumed_mods: Default::default() }, Some(KeyEvent { key, mods: Mods::default() }))
 }
 
 fn camera_x(rt: &Runtime<S>) -> f32 {
@@ -83,7 +83,7 @@ fn a_physical_release_heard_at_rest_can_be_live_only() {
     for _ in 0..60 { rt.frame(1.0 / 120.0); }
     let before = rt.stats.commits;
     // No logical key: the focused handler hears it at once, outside a frame.
-    let event = PhysicalInput::Key { key: PhysicalKeyCode::ShiftLeft, mods: Mods::default(), pressed: false, repeat: false };
+    let event = PhysicalInput::Key { key: PhysicalKeyCode::ShiftLeft, mods: Mods::default(), pressed: false, repeat: false, text: None, consumed_mods: Default::default() };
     assert!(rt.physical_with_fallback(event, None), "it still asks for a frame to draw");
     assert!(!rt.commit.dirty);
     rt.frame(1.0 / 120.0);
@@ -205,6 +205,7 @@ fn debug_check_does_not_blame_live_only_for_layout_feedback_before_a_key() {
     // A layout callback changed view state, then a checked event, then another key
     // forces the queue's mid-frame commit rather than the final commit.
     rt.tree.nodes[0].handlers.on_layout = Some(Rc::new(|s, _, _| s.cast::<S>().unwrap().count += 1));
+    rt.core_mut().nodes_replaced();
     rt.frame.queue.push(Action::Layout(rt.tree.nodes[0].path.clone(), [0.0; 4]));
     rt.key_up(KeyEvent { key: Key::Right, mods: Mods::default() });
     rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
@@ -334,7 +335,7 @@ fn live_only_without_live_subscriptions_rests_after_one_frame() {
     assert_eq!(rt.core().waiting_work(), None);
 
     // 2. Physical release observation at rest (outside frame_step).
-    let release = PhysicalInput::Key { key: PhysicalKeyCode::ShiftLeft, mods: Mods::default(), pressed: false, repeat: false };
+    let release = PhysicalInput::Key { key: PhysicalKeyCode::ShiftLeft, mods: Mods::default(), pressed: false, repeat: false, text: None, consumed_mods: Default::default() };
     assert!(rt.physical_with_fallback(release, None));
     assert!(!rt.live_pending(), "physical observation must not mark live_pending without subscriptions");
     rt.frame(1.0 / 120.0);

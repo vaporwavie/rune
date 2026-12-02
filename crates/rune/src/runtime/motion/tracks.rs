@@ -5,6 +5,16 @@ use crate::runtime::scroll_mode::{self, Event as ModeEvent};
 /// Scroll momentum decay (iOS normal: 0.998 per ms).
 pub(in crate::runtime) const SCROLL_DECAY: f32 = 2.002;
 
+/// One `El::matched` handover recorded during a frame, before the frame's paint pass computes
+/// `to_id`'s drawn rect.
+pub(in crate::runtime) struct RecordedHandover {
+    pub(in crate::runtime) from_path: String,
+    pub(in crate::runtime) to_path: String,
+    pub(in crate::runtime) to_id: NodeId,
+    pub(in crate::runtime) from_rect: [f32; 4],
+    pub(in crate::runtime) start_rect: [f32; 4],
+}
+
 /// Retained render-side motion state: growth stacks, streaming word reveals, matched/launch/text
 /// flights, loops and rewind capture. Ordered hot-first under `#[repr(C)]` so `flying`, `flights`,
 /// frame flags and `loops` read during the paint walk sit together and first.
@@ -15,6 +25,8 @@ pub(crate) struct MotionState {
     pub(super) flights: Vec<TextFlight>,
     caught_up: f32,
     slack_dt: f32,
+    /// Opt-in wake-rate cap (Hz) when `El::reveal` word fades are the only active animation (`0.0` = display rate).
+    reveal_fps: f32,
     /// Why the last frame was animating, as [`AnimSource`] bits, for traces.
     pub(in crate::runtime) anim_sources: u16,
     loops_active: bool,
@@ -43,6 +55,8 @@ pub(crate) struct MotionState {
     reveal_chain: RevealChain,
     /// The last commit's `El::matched` ids, one present element each (the last in tree order).
     pub(super) matched: Vec<(Rc<str>, NodeId)>,
+    /// `El::matched` handovers completed during the current frame, cleared when the next frame begins.
+    handovers: Vec<RecordedHandover>,
     pub(super) loop_clock: loop_clock::LoopClock,
     /// `motion_elements`' per-node scratch, kept so a frame doesn't allocate.
     pub(in crate::runtime) motion_scratch: std::cell::RefCell<Vec<(u32, u16, bool)>>,
@@ -65,6 +79,7 @@ impl MotionState {
             flights: Vec::new(),
             caught_up: 0.0,
             slack_dt: 0.0,
+            reveal_fps: 0.0,
             anim_sources: 0,
             loops_active: false,
             time_scaled: false,
@@ -80,6 +95,7 @@ impl MotionState {
             reveals_kept: Vec::new(),
             reveal_chain: RevealChain::default(),
             matched: Vec::new(),
+            handovers: Vec::new(),
             loop_clock: Default::default(),
             motion_scratch: Default::default(),
             rewind: None,
@@ -253,8 +269,13 @@ impl MotionState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn reveals_is_empty(&self) -> bool {
+        self.reveals.is_empty()
+    }
+
+    #[inline]
     pub(in crate::runtime) fn reveal_fading(&self, id: NodeId) -> bool {
-        self.reveals.get(&id).is_some_and(RevealPhase::fading)
+        !self.reveals.is_empty() && self.reveals.get(&id).is_some_and(RevealPhase::fading)
     }
 
     #[inline]
@@ -275,6 +296,32 @@ impl MotionState {
     #[inline]
     pub(in crate::runtime) fn has_matched(&self) -> bool {
         !self.matched.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_handovers(&mut self) {
+        self.handovers.clear();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn handovers(&self) -> &[RecordedHandover] {
+        &self.handovers
+    }
+
+    /// Records a matched handover for the current frame, collapsing chained commits (`A -> B -> C`
+    /// into `A -> C`, or dropping `A -> B -> A`) within the same frame.
+    pub(in crate::runtime) fn record_handover(&mut self, h: RecordedHandover) {
+        if let Some(pos) = self.handovers.iter().position(|prev| prev.to_path == h.from_path) {
+            if self.handovers[pos].from_path == h.to_path {
+                self.handovers.remove(pos);
+            } else {
+                self.handovers[pos].to_path = h.to_path;
+                self.handovers[pos].to_id = h.to_id;
+                self.handovers[pos].start_rect = h.start_rect;
+            }
+            return;
+        }
+        self.handovers.push(h);
     }
 
     #[inline]
@@ -383,9 +430,13 @@ impl MotionState {
             for n in nodes {
                 let t = if time_scaled { scene.store().node_time(n.id) } else { t };
                 if let Some(&spec) = n.looping.as_deref() {
+                    let times = n.cold.get().and_then(|c| c.loop_times);
                     let start = self.loop_start(scene, n.id, t);
-                    let track = self.loops.entry(n.id).and_modify(|l| { l.retime(spec, t); l.enabled(true, t); })
-                        .or_insert_with(|| rune_motion::LoopTrack::new(spec, start));
+                    let track = self.loops.entry(n.id).and_modify(|l| { l.retime_with_times(spec, times, t); l.enabled(true, t); })
+                        .or_insert_with(|| match times {
+                            Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
+                            None => rune_motion::LoopTrack::new(spec, start),
+                        });
                     if land_loops { track.finish(); }
                 } else if let Some(l) = self.loops.get_mut(&n.id) {
                     l.enabled(false, t);
@@ -394,7 +445,16 @@ impl MotionState {
         }
     }
 
-    /// Writes each active slide loop's current offset into `scene` before stepping tracks.
+    /// Writes each active slide loop's current offset, and each moving sequence's translate
+    /// and rotate (on top of `El::offset` and `El::rotate`), into `scene` before stepping tracks.
+    ///
+    /// A moving sequence writes while it plays. When it isn't playing it writes only when the
+    /// channel's target isn't the pose it holds: a waiting one-shot holds its first beat (so a
+    /// change lands there at once), and a finished one rests on its last beat, which is where
+    /// commit aims `El::offset` and `El::rotate` (`Sequence::rest`), so later changes spring. A
+    /// repeating sequence that hasn't started holds its first beat, its rest too. A dropped
+    /// sequence writes nothing, and commit springs the element home. A channel a live binding
+    /// owns (`El::live_offset`, `El::live_rotation`) is left alone.
     pub(in crate::runtime) fn step_loops_into_scene(
         &self,
         nodes: &[Node],
@@ -403,12 +463,32 @@ impl MotionState {
         reduced_motion: bool,
     ) {
         for (id, track) in &self.loops {
-            if let Some([x, y]) = track.offset(scene.store().node_time(*id), reduced_motion)
+            let now = scene.store().node_time(*id);
+            if let Some([x, y]) = track.offset(now, reduced_motion)
                 && let Some(n) = node_index.get(id).map(|&i| &nodes[i])
             {
                 let offset = rune_motion::Vec2::new(x * n.local.w, y * n.local.h);
                 if scene.get(*id, prop::OFFSET) != Some(offset) {
                     scene.set(*id, prop::OFFSET, offset);
+                }
+            } else if let Some(([x, y], turn)) = track.motion(now, reduced_motion)
+                && let Some(n) = node_index.get(id).map(|&i| &nodes[i])
+            {
+                let playing = track.active(now);
+                let live = |p: crate::live::Property| n.live.iter().any(|b| b.property == p);
+                if !live(crate::live::Property::Offset) {
+                    let offset = rune_motion::Vec2::new(n.vis.offset[0] + x, n.vis.offset[1] + y);
+                    let due = if playing { (!scene.store().is_animating(*id, prop::OFFSET)).then(|| scene.get(*id, prop::OFFSET)).flatten() } else { scene.store().target(*id, prop::OFFSET) };
+                    if due != Some(offset) {
+                        scene.set(*id, prop::OFFSET, offset);
+                    }
+                }
+                if !live(crate::live::Property::Rotation) {
+                    let turn = n.vis.rotate + turn;
+                    let due = if playing { (!scene.store().is_animating(*id, prop::ROTATION)).then(|| scene.get(*id, prop::ROTATION)).flatten() } else { scene.store().target(*id, prop::ROTATION) };
+                    if due != Some(turn) {
+                        scene.set(*id, prop::ROTATION, turn);
+                    }
                 }
             }
         }
@@ -458,7 +538,7 @@ impl MotionState {
         self.reveals_kept = kept;
     }
 
-    /// Prunes loop, reveal, flying and launch entries for detached nodes.
+    /// Prunes loop, reveal, growth-stack, flying and launch entries for detached nodes.
     pub(in crate::runtime) fn prune_detached(
         &mut self,
         scene: &Scene,
@@ -469,9 +549,41 @@ impl MotionState {
             self.loops.retain(|id, _| scene.contains(*id));
         }
         self.cap_reveals(node_index, reveals_limit);
+        // A growth stack whose container left the window (a closed tab) goes, and its rows'
+        // tracks with it, so neither holds their paths' ids. One still drawing its exit stays.
+        if !self.stacks.is_empty() {
+            let grows = &mut self.grows;
+            self.stacks.retain(|id, stack| {
+                let keep = node_index.contains_key(id) || scene.contains(*id);
+                if !keep {
+                    for row in stack.order.iter().filter(|row| !node_index.contains_key(row)) { grows.remove(row); }
+                }
+                keep
+            });
+        }
         // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
         self.flying.retain(|(id, _)| node_index.contains_key(id));
         self.launches.keep(&self.flying);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn reveal_fps(&self) -> f32 {
+        self.reveal_fps
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_reveal_fps(&mut self, fps: f32) {
+        self.reveal_fps = crate::app::RuntimeConfig::<()>::normalize_reveal_fps(fps);
+    }
+
+    /// Whether any reveal still has fading words on a running clock.
+    #[inline]
+    pub(in crate::runtime) fn has_fading_reveals(&self, scene: &Scene) -> bool {
+        if self.reveals.is_empty() {
+            return false;
+        }
+        let store = scene.store();
+        self.reveals.iter().any(|(id, st)| st.fading() && store.node_time_scale(*id) > 0.0)
     }
 
     /// Advances all reveal phases against `scene`'s node clocks; returns whether any are still fading.
@@ -532,15 +644,40 @@ impl RuntimeCore {
         if self.scene.store().is_animating(id, prop) { self.scene.get(id, prop).unwrap_or(rest) } else { rest }
     }
 
-    /// Shadow `k` of node `id` with its geometry where its spring has it.
+    /// Shadow `k` of node `id` with its geometry where its spring and any `ShadowSequence` loop have it.
     pub(in crate::runtime) fn shadow_at(&self, id: NodeId, k: usize, sh: &crate::el::Shadow) -> crate::el::Shadow {
-        match P_SHADOW_GEO.get(k) {
+        let base = match P_SHADOW_GEO.get(k) {
             Some(&prop) if self.scene.store().active_len() > 0 && self.scene.store().is_animating(id, prop) => match self.scene.get(id, prop) {
                 Some(g) => crate::el::Shadow { x: g.x, y: g.y, blur: g.w.max(0.0), spread: g.h, ..*sh },
                 None => *sh,
             },
             _ => *sh,
+        };
+        if k == 0
+            && let Some(track) = self.motion.loop_track(id)
+            && let Some((beat, w)) = track.shadow_pose(self.scene.store().node_time(id), self.reduced_motion)
+        {
+            let lerp = |a: f32, b: f32| a + (b - a) * w;
+            return crate::el::Shadow {
+                x: lerp(base.x, beat.x),
+                y: lerp(base.y, beat.y),
+                blur: lerp(base.blur, beat.blur).max(0.0),
+                spread: lerp(base.spread, beat.spread),
+                ..base
+            };
         }
+        base
+    }
+
+    /// Alpha multiplier applied to shadow `k` of node `id` by a `ShadowSequence` loop (`1.0` otherwise).
+    pub(in crate::runtime) fn shadow_loop_alpha(&self, id: NodeId, k: usize) -> f32 {
+        if k == 0
+            && let Some(track) = self.motion.loop_track(id)
+            && let Some((beat, w)) = track.shadow_pose(self.scene.store().node_time(id), self.reduced_motion)
+        {
+            return (1.0 + (beat.alpha - 1.0) * w).clamp(0.0, 1.0);
+        }
+        1.0
     }
 
     pub(in crate::runtime) fn step_growth(&mut self, dt: f32) -> bool {
@@ -558,7 +695,9 @@ impl RuntimeCore {
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
             let n_rows = stack.order.len();
             let mut st_growing = !stack.pending_heights.is_empty();
-            let mut st_moving = st_growing;
+            // A row holding before its space closes draws nothing new, but the clock must stay
+            // awake through the hold: its own step starts the collapse when the hold expires.
+            let mut st_moving = st_growing || !stack.closing.is_empty();
             let (in_runs, run_grown) = MotionState::step_growth_runs(stack, &mut self.motion.grows, steps, spec);
             stack.grown += run_grown;
             for (k, id) in stack.order.iter().enumerate() {
@@ -652,7 +791,8 @@ impl RuntimeCore {
         // Motion reduced mid-ease: a wheel's ease lands where it was going, at once.
         let land_wheels = !self.wheel_glides();
         let mut moving = false;
-        for i in 0..self.tree.nodes.len() {
+        let lists = self.node_lists();
+        for &i in &lists.scrolls {
             let Some(sp) = self.tree.nodes[i].scroll else { continue };
             if self.subtree_exiting(i) { continue; }
             let id = self.tree.nodes[i].id;
@@ -661,40 +801,57 @@ impl RuntimeCore {
             // A horizontal viewport doesn't move vertically, even with content taller than it.
             let overflow = if axes.y() { self.scroll_overflow(i) } else { 0.0 };
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
+                if !active && sp.stick_bottom && self.pointer.touch_scroll().is_none()
+                    && let Some(st) = self.scroll.scrolls.get_mut(&id)
+                {
+                    st.land(true);
+                }
                 moving |= active;
                 continue;
             }
             let held = !self.scroll.requests.is_empty() && {
                 let path = &self.tree.nodes[i].path;
-                self.scroll.requests.owns(path)
-                    && self.scroll_stack(i).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|s| s.growing)
+                self.scroll.requests.owns(path) && self.viewport_growing(i)
             };
             let laid = if axes.y() { self.ease_to_shrunk_end(i, overflow) } else { None };
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
             st.max = overflow.max(0.0);
+            let was_pinned = st.pinned();
             match st.mode {
                 ScrollMode::Pinned(_) if sp.stick_bottom => {
+                    let before = st.offset;
                     // A reader stuck on a shrinking stack's end doesn't rise with its rows' last fraction.
                     st.offset = laid.filter(|&end| st.offset <= end + 1e-6).map_or(st.max, |end| st.max.min(end));
+                    if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
                 }
-                ScrollMode::Glide { .. } => moving |= scroll_bottom::glide(st, dt),
+                ScrollMode::Glide { direct, .. } => {
+                    let before = st.offset;
+                    moving |= scroll_bottom::glide(st, dt);
+                    if direct { st.moved(); }
+                    if (st.offset - before).abs() > 1e-6 {
+                        st.note_source(if direct { crate::ScrollSource::Direct } else { crate::ScrollSource::Programmatic });
+                    }
+                }
                 ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
+                    let before = st.offset;
                     // Exact for exponential decay, so a long frame carries the same distance as
                     // the short frames it stands for.
                     let decay = (-SCROLL_DECAY * dt).exp();
                     st.offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
                     let edge = st.offset <= 0.0 || st.offset >= st.max;
                     st.mode = if edge { st.mode.to_rest() } else { st.mode.to_momentum(v * decay) };
+                    if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Momentum); }
                     moving = true;
                 }
                 ScrollMode::Momentum { .. } => st.mode = st.mode.to_rest(),
                 ScrollMode::Wheel { mut curve, .. } => {
+                    let before = st.offset;
                     curve.follow(st.offset);
                     // An end that shrank under the ease takes its target with it; one that grew does
                     // too when the wheel was sent to the end of a viewport that follows its bottom
                     // (a reply streaming in), so it lands there and pins.
-                    if curve.target() > st.max || (sp.stick_bottom && curve.to_end() && curve.target() < st.max) { curve.retarget(st.max, scale); }
+                    if curve.target() > st.max || (sp.stick_bottom && curve.ends_at_end() && curve.target() < st.max) { curve.retarget(st.max, scale); }
                     if land_wheels { curve.advance(f64::INFINITY, false) } else { curve.advance(f64::from(dt), catch_up) }
                     // On whole device pixels, as Chromium's scroll offsets are: everything inside
                     // moves by the same whole pixels each frame and draws as it did, rather than
@@ -703,19 +860,28 @@ impl RuntimeCore {
                     curve.applied(st.offset);
                     // The hand moved it: the app hears a wheel's ease as the wheel.
                     st.moved();
+                    if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Direct); }
                     // An ease sent to a following viewport's end pins the frame it gets there, though
                     // the end growing under it restarts its segment every frame a reply grows.
-                    let pins = sp.stick_bottom && curve.to_end() && st.offset == st.max;
+                    let pins = sp.stick_bottom && curve.ends_at_end() && st.offset == st.max;
                     if curve.done() || pins { st.land(sp.stick_bottom) } else { st.mode = st.mode.to_wheel(curve); moving = true; }
                 }
                 ScrollMode::Pinned(_) | ScrollMode::Rest(_) => {}
             }
-            st.offset = st.offset.clamp(0.0, st.max);
+            let clamped = st.offset.clamp(0.0, st.max);
+            if (clamped - st.offset).abs() > 1e-6 {
+                // A reader who scrolled up and lands on the content's new end as it shrinks past
+                // them stays detached: the shrink moved them, not their hand.
+                if clamped < st.offset && !was_pinned { st.let_down = true; }
+                st.offset = clamped;
+                st.note_source(crate::ScrollSource::Programmatic);
+            }
+            if st.scrolling() || !matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5 { st.let_down = false; }
             // Landed on a shrinking stack's new end: stick once its rows are within half a point
             // of it, not while they're still short of it. A glide that reaches the end hands it
             // to the pin.
             let shrinking = laid.is_some_and(|end| end < st.max - 0.5 && st.offset < st.max - 1e-3);
-            if sp.stick_bottom && !held && !shrinking && st.glide().is_none() && st.mode.wheel().is_none() && st.offset >= st.max - 0.5 && st.coast().abs() <= 1.0 {
+            if sp.stick_bottom && !held && !shrinking && !st.let_down && st.glide().is_none() && st.mode.wheel().is_none() && st.offset >= st.max - 0.5 && st.coast().abs() <= 1.0 {
                 st.pin();
             }
             let _ = scroll_mode::step(&mut st.mode, ModeEvent::Laid(laid));
@@ -724,3 +890,7 @@ impl RuntimeCore {
         moving
     }
 }
+
+#[cfg(test)]
+#[path = "tracks_tests.rs"]
+mod tests;

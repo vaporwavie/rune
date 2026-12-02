@@ -38,6 +38,32 @@ pub struct HelpLook {
     pub(crate) row_gap: f32,
     /// The line of text the tooltip sits on (`HelpLook::sit_on_line`).
     pub(crate) line: Option<TextStyle>,
+    /// Default side of the element the tooltip opens on (`HelpLook::side`).
+    pub(crate) side: crate::Side,
+    /// Height in points of the pointer triangle facing the element (`HelpLook::arrow`); 0 draws none.
+    pub(crate) arrow: f32,
+}
+
+/// Function mapping a keycap label to an icon (`HelpLook::keycap_icon`), wrapped so
+/// `HelpLook` keeps `Copy`, `Debug`, and `PartialEq`.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyIconFn(pub(crate) fn(&str) -> Option<&'static crate::Icon>);
+
+impl KeyIconFn {
+    #[inline]
+    pub(crate) fn call(self, label: &str) -> Option<&'static crate::Icon> { (self.0)(label) }
+}
+
+impl std::fmt::Debug for KeyIconFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeyIconFn({:#x})", self.0 as usize)
+    }
+}
+
+impl PartialEq for KeyIconFn {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
 }
 
 /// How a tooltip draws its keycaps.
@@ -54,6 +80,8 @@ pub(crate) struct KeyCap {
     /// Points between the text and the first keycap.
     pub(crate) lead: f32,
     pub(crate) upper: bool,
+    pub(crate) icon: Option<KeyIconFn>,
+    pub(crate) icon_size: Option<f32>,
 }
 
 impl HelpLook {
@@ -93,9 +121,13 @@ impl HelpLook {
                 gap: 2.0,
                 lead: 6.0,
                 upper: false,
+                icon: None,
+                icon_size: None,
             },
             row_gap: 4.0,
             line: None,
+            side: crate::Side::Bottom,
+            arrow: 0.0,
         }
     }
     /// The tooltip sits on a line of `strut` text, as a web tooltip that is `display:
@@ -122,6 +154,22 @@ impl HelpLook {
     /// radius, `gap` points between two and `lead` points after the text.
     pub fn keycap_shape(mut self, height: f32, pad_x: f32, radius: f32, gap: f32, lead: f32) -> Self {
         self.key = KeyCap { height: height.max(0.0), pad_x: pad_x.max(0.0), radius: radius.max(0.0), gap: gap.max(0.0), lead: lead.max(0.0), ..self.key };
+        self
+    }
+    /// Maps a keycap's authored label (before `upper` uppercasing) to an [`Icon`](crate::Icon)
+    /// drawn inside that keycap in place of text. Per-key icons set via
+    /// [`HelpKey::icon`](crate::HelpKey::icon) take precedence over this resolver. Pass
+    /// [`HelpKey::modifier_icon`](crate::HelpKey::modifier_icon) to draw `⌘`, `⇧`, `⌥`, and `⌃`
+    /// with Rune's built-in vector icons.
+    pub fn keycap_icon(mut self, f: fn(&str) -> Option<&'static crate::Icon>) -> Self {
+        self.key.icon = Some(KeyIconFn(f));
+        self
+    }
+    /// Default icon side in points for icon keycaps in this tooltip look; `0.0` resets to the
+    /// default (`font.size.min(height)`). Overridden per key by
+    /// [`HelpKey::size`](crate::HelpKey::size).
+    pub fn keycap_icon_size(mut self, size: f32) -> Self {
+        self.key.icon_size = (size.is_finite() && size > 0.0).then_some(size);
         self
     }
     pub fn fill(mut self, c: Color) -> Self {
@@ -167,9 +215,10 @@ impl HelpLook {
         self
     }
     /// Seconds the pointer rests on an element before its tooltip shows, in place of the
-    /// runtime's `help_delay`.
+    /// runtime's `help_delay`. Per-element [`El::help_delay`](crate::El::help_delay) overrides
+    /// this. Negative or non-finite values clamp to `0.0`.
     pub fn delay(mut self, secs: f64) -> Self {
-        self.delay = Some(secs.max(0.0));
+        self.delay = Some(if secs.is_finite() && secs > 0.0 { secs } else { 0.0 });
         self
     }
     /// For this long (seconds) after a tooltip hides, the next element's shows at once, as
@@ -202,6 +251,32 @@ impl HelpLook {
         for (slot, s) in self.shadows.iter_mut().zip(layers.into_iter().filter(|s| !s.inset)) {
             *slot = Some(s);
         }
+        self
+    }
+    /// Default side of the element the tooltip opens on, flipping to the opposite side when there
+    /// is no room (and mirroring `Left` / `Right` in right-to-left layout). Per-element
+    /// [`El::help_side`](crate::El::help_side) and [`El::help_above`](crate::El::help_above)
+    /// override this. Defaults to [`Side::Bottom`](crate::Side::Bottom).
+    ///
+    /// ```
+    /// use rune::{HelpLook, Side};
+    /// let look = HelpLook::system(true).side(Side::Top);
+    /// ```
+    pub fn side(mut self, side: crate::Side) -> Self {
+        self.side = side;
+        self
+    }
+    /// Height in points of the pointer triangle drawn on the tooltip edge facing its element
+    /// (base width `2 * size`, clamped inside the flat span between corner radii, offsetting the
+    /// tooltip box by `size` so the tip keeps [`HelpLook::gap`] clear of the element). `0.0`
+    /// (the default) draws no pointer; negative or non-finite values clamp to `0.0`.
+    ///
+    /// ```
+    /// use rune::{HelpLook, Side};
+    /// let look = HelpLook::system(true).side(Side::Top).arrow(5.0);
+    /// ```
+    pub fn arrow(mut self, size: f32) -> Self {
+        self.arrow = if size.is_finite() { size.max(0.0) } else { 0.0 };
         self
     }
 }

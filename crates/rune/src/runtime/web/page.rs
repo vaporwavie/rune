@@ -32,7 +32,7 @@ impl RuntimeCore {
     /// with [`Self::set_page_scroll`]. The viewport stays the band's size.
     pub(crate) fn page_mode(&mut self) {
         self.host.page.get_or_insert_default().view = self.viewport.1;
-        self.host.fit_height = true;
+        self.host.set_fit_height(true);
         self.commit.relayout = true;
     }
 
@@ -50,12 +50,16 @@ impl RuntimeCore {
         let Some(mut page) = self.host.page else { return false };
         let (band, view) = (band.max(0.0), view.max(0.0));
         if page.band == band && page.view == view { return false; }
+        let view_changed = page.view != view;
         page.band = band;
         page.view = view;
         let top = self.band_top_for(&page, page.scroll).unwrap_or(page.top);
         let moved = top != page.top;
         page.top = top;
         self.host.page = Some(page);
+        if view_changed && self.commit.window_size_read() {
+            self.commit.relayout = true;
+        }
         moved
     }
 
@@ -117,15 +121,46 @@ impl RuntimeCore {
         if (st.x.offset - offset).abs() < 0.01 { return false; }
         st.x.offset = offset;
         st.x.motion = XMotion::Rest;
+        st.note_source(crate::ScrollSource::Direct);
         true
     }
 
-    /// What the root hands its subtree in the paint pass: the band's offset as a rigid scroll.
+    /// Vertical offset (in view points, on the device-pixel grid) applied to the root subtree:
+    /// `-page_offset()` in web document mode, or the resize-anchor alignment offset while a
+    /// `fit_content_height` window's viewport differs from the root's fitted target height.
+    #[inline]
+    pub(in crate::runtime) fn root_y_offset(&self) -> f32 {
+        if self.host.page.is_some() {
+            -self.page_offset()
+        } else {
+            self.fit_anchor_offset()
+        }
+    }
+
+    /// Node `i`'s layout box `[x0, y0, x1, y1]` in window points (with [`Self::root_y_offset`]
+    /// applied), for fallbacks before `paint.drawn` has populated `i`.
+    #[inline]
+    pub(in crate::runtime) fn target_box_in_window(&self, i: usize) -> [f32; 4] {
+        let t = self.tree.nodes[i].target;
+        let dy = self.root_y_offset();
+        [t[0], t[1] + dy, t[2], t[3] + dy]
+    }
+
+    /// Node `i`'s layout rect `[x, y, w, h]` in window points (with [`Self::root_y_offset`]
+    /// applied), for fallbacks before `paint.drawn` has populated `i`.
+    #[inline]
+    pub(in crate::runtime) fn target_rect_in_window(&self, i: usize) -> [f32; 4] {
+        let t = self.target_box_in_window(i);
+        [t[0], t[1], t[2] - t[0], t[3] - t[1]]
+    }
+
+    /// What the root hands its subtree in the paint pass: the band's offset (in page mode) or
+    /// the fitted-window anchor offset, as a rigid vertical translation.
     pub(in crate::runtime) fn root_inh(&self) -> Inh {
         let mut inh = Inh::default();
-        let dy = -self.page_offset();
+        let dy = self.root_y_offset();
         inh.dy = dy;
-        inh.snap.scroll(1, dy);
+        inh.scroll_rigid(1, dy);
         inh
     }
 

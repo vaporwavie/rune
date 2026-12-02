@@ -1,9 +1,9 @@
 use super::*;
 use std::time::Duration;
 
-const FRAME: Duration = Duration::from_micros(16_667);
+pub(super) const FRAME: Duration = Duration::from_micros(16_667);
 
-fn width_overlay(name: &'static str) -> Overlay<f32> {
+pub(super) fn width_overlay(name: &'static str) -> Overlay<f32> {
     fn view(width: &f32, _: &mut Cx<f32>) -> El {
         crate::el().child(crate::el().key("box").size(*width, 8.0))
     }
@@ -15,7 +15,7 @@ fn width_overlay(name: &'static str) -> Overlay<f32> {
 
 /// One `draw_frame` without a surface, paced by a display link: the frame step, then the
 /// idle bookkeeping after present.
-fn present<T: 'static>(overlay: &mut Overlay<T>, at: Instant) {
+pub(super) fn present<T: 'static>(overlay: &mut Overlay<T>, at: Instant) {
     present_paced(overlay, at, true);
 }
 
@@ -494,7 +494,7 @@ fn overlay_hidden_poll_can_show_and_animate_from_the_cached_pose() {
             // An app's original kick: a no-op update invalidates the prepared frame
             // before the hidden poll commits B and requests show.
             handle.update(|_, _| {});
-            let updates = std::mem::take(&mut *handle.shared.updates.lock().unwrap());
+            let updates = handle.shared.updates.lock().unwrap().take();
             overlay.apply_wake(false, updates);
             assert!(overlay.dirty);
         } else {
@@ -575,7 +575,7 @@ fn hiding_a_key_overlay_releases_the_modifiers_it_held() {
     let press = |overlay: &mut Overlay<_>, key| {
         overlay.presence = Presence::Shown { occluded: false };
         overlay.rt.window_focus(true);
-        overlay.rt.physical_with_fallback(PhysicalInput::Key { key, mods: Mods::default(), pressed: true, repeat: false }, None);
+        overlay.rt.physical_with_fallback(PhysicalInput::Key { key, mods: Mods::default(), pressed: true, repeat: false, text: None, consumed_mods: Default::default() }, None);
         overlay.advance();
     };
     press(&mut overlay, Code::AltRight);
@@ -771,6 +771,7 @@ fn missed_frame_in_turn_prevents_second_step_in_same_turn() {
         idle: false,
         retry: None,
         missed_this_turn: overlay.core.turn_frame.missed(),
+        held: false,
     }, || now);
     assert_eq!(decided, Turn::BackedOff);
 
@@ -784,6 +785,7 @@ fn missed_frame_in_turn_prevents_second_step_in_same_turn() {
         idle: false,
         retry: None,
         missed_this_turn: overlay.core.turn_frame.missed(),
+        held: false,
     }, || now);
     assert_eq!(next, Turn::Draw);
 }
@@ -815,7 +817,7 @@ fn overlay_idle_after_stays_awake_when_stale_or_live_pending() {
 
 #[test]
 fn overlay_render_registers_frame_wake_on_renderer() {
-    let Ok(gpu) = crate::render::Gpu::try_new(crate::render::Gpu::instance(), None) else { return };
+    let Some(gpu) = crate::render::Gpu::test_headless_or_noop() else { return };
     let mut overlay = width_overlay("frame-wake");
     overlay.rt.frame(0.0);
     let renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
@@ -875,8 +877,8 @@ fn clipboard_receive_marks_shown_overlay_dirty_without_advancing_and_advances_fr
         State::default(),
         &app_spec,
     );
-    let Overlay { mut core, rt, compositor, setup, shared } = overlay;
-    let mut app = app::TypedOverlayApp { rt, compositor, setup, shared };
+    let Overlay { mut core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot } = overlay;
+    let mut app = app::TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot };
     let clipboard = crate::clipboard::memory();
     app.rt.use_clipboard(&clipboard);
     app.rt.wall_start = None;
@@ -902,7 +904,7 @@ fn clipboard_receive_marks_shown_overlay_dirty_without_advancing_and_advances_fr
     assert!(app.rt.state.pasted.is_empty(), "paste handler must run in the drawn frame, not sync");
     app.rt.frame(0.0);
     assert!(!app.rt.has_pending_input());
-    assert_eq!(app.rt.state.polls, polls_before + 1, "drawn frame steps poll once");
+    assert_eq!(app.rt.state.polls, polls_before + 2, "drawn frame runs initial poll + post-paste follow-up poll");
     assert_eq!(app.rt.state.pasted, ["shown"]);
 
     // Fading out (still drawing, non-frameless): also leaves stepping to draw.
@@ -933,7 +935,7 @@ fn clipboard_receive_marks_shown_overlay_dirty_without_advancing_and_advances_fr
     core.clipboard_due(&mut app);
     assert!(core.dirty);
     assert!(!app.rt.has_pending_input(), "hidden overlay must drain the clipboard reply immediately");
-    assert_eq!(app.rt.state.polls, polls_before + 1, "hidden overlay advances once");
+    assert_eq!(app.rt.state.polls, polls_before + 2, "hidden overlay runs initial poll + post-paste follow-up poll");
     assert_eq!(app.rt.state.pasted, ["shown", "fading", "hidden"]);
 
     // Shown but occluded (frameless): advances immediately since no frame will draw while covered.
@@ -946,7 +948,7 @@ fn clipboard_receive_marks_shown_overlay_dirty_without_advancing_and_advances_fr
     core.clipboard_due(&mut app);
     assert!(core.dirty);
     assert!(!app.rt.has_pending_input(), "occluded overlay must drain the clipboard reply immediately");
-    assert_eq!(app.rt.state.polls, polls_before + 1, "occluded overlay advances once");
+    assert_eq!(app.rt.state.polls, polls_before + 2, "occluded overlay runs initial poll + post-paste follow-up poll");
     assert_eq!(app.rt.state.pasted, ["shown", "fading", "hidden", "occluded"]);
 }
 
@@ -958,4 +960,12 @@ fn overlay_rescale_clamps_to_max_texture_dimension() {
     assert_eq!(surface::overlay_rescale_size((0.0, -5.0), 2.0, 2048), (1, 1));
 }
 
-include!("more_tests.rs");
+#[test]
+fn overlay_initial_surface_size_clamps_to_max_texture_dimension() {
+    // A new surface takes the device's limit as a rescale does: an overlay laid out past it (a
+    // huge content size on a 2x display) makes a surface the driver accepts.
+    assert_eq!(surface::overlay_surface_size((400.0, 300.0), 2.0, 2048), (800, 600));
+    assert_eq!(surface::overlay_surface_size((2000.0, 3000.0), 2.0, 2048), (2048, 2048));
+    assert_eq!(surface::overlay_surface_size((0.0, 0.0), 2.0, 2048), (1, 1));
+    assert_eq!(surface::overlay_surface_size((300.5, 10.25), 1.0, 0), (1, 1), "a zero limit still yields 1x1");
+}

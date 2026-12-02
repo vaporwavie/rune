@@ -1,15 +1,19 @@
-//! Measuring text from a view, for views that place things themselves (table columns, diagram
-//! nodes). While a window's view runs, its measures use the window's own text system (`lend`).
-//! Elsewhere (a handler, another thread) each thread keeps one of its own, built from the fonts the
-//! most recent [`TextSystem`] was given: the app's `AppSpec::fonts` in an app, the built-in Inter
-//! in a test runtime. Same shaper, same fonts, same numbers.
+//! Measuring text from a view or setup callback, for code that places things itself (table
+//! columns, diagram nodes). While a window's or overlay's `setup` or view runs, its measures use
+//! the window's own text system (`lend`).
+//! Elsewhere each thread keeps one of its own, resolved in order: an active [`with_families`] or
+//! [`with_fonts`] guard on this thread, else the fonts and families this thread's own most recent
+//! [`TextSystem`] was given, else the process-wide ones from the latest unguarded [`TextSystem`]
+//! (so worker threads that never build a [`TextSystem`] still inherit the app's `AppSpec::fonts`
+//! and follow `Tx::set_font_families`). Same shaper, same fonts, same numbers.
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{RichLayoutOptions, Span, TextSystem};
+use super::fonts::script_fonts::ScriptFallbackMap;
+use super::{InlineBox, InlineBoxRun, RichLayoutOptions, Span, SpanStyle, TextSystem};
 
 mod ink;
 pub use ink::{TextInk, ink};
@@ -30,23 +34,27 @@ pub fn ascii_metrics(style: TextStyle) -> Option<([f32; 95], f32, bool)> {
 }
 
 struct Fonts {
-    /// Bumped by any change, of fonts or families.
+    /// Bumped by any change, of fonts, families, or preferred emoji family.
     generation: u64,
     /// The `generation` that last changed the fonts.
     fonts_generation: u64,
     fonts: Vec<&'static [u8]>,
     families: (String, String),
-    /// Zero for the process-wide state; a [`with_families`] scope's own number otherwise.
+    emoji_family: Option<String>,
+    script_fallbacks: ScriptFallbackMap,
+    /// Zero for the process-wide state; a thread's own [`THREAD_FONTS`] or a [`with_families`] /
+    /// [`with_fonts`] scope's own non-zero number otherwise.
     scope: u64,
 }
 
 static FONTS: Mutex<Option<Fonts>> = Mutex::new(None);
-/// Lock-free mirror of the global (non-overridden) font epoch so [`font_epoch`] never acquires
-/// `FONTS` on the render hot path.
+/// Lock-free mirror of the global (non-overridden, non-thread-local) font epoch so [`font_epoch`]
+/// never acquires `FONTS` on the render hot path.
 static GLOBAL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SCOPES: AtomicU64 = AtomicU64::new(1);
-/// Process-wide counter for `Fonts::fonts_generation` so a [`with_families`] scope that loads
-/// different fonts never collides with the global state's or another scope's font generation.
+/// Process-wide counter for `Fonts::fonts_generation` so a [`with_families`] or [`with_fonts`]
+/// scope (or another thread's `TextSystem`) that loads different fonts never collides with the
+/// global state's or another scope's font generation.
 static FONTS_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn next_fonts_generation() -> u64 {
@@ -65,17 +73,30 @@ struct Measurer {
 
 thread_local! {
     static MEASURER: RefCell<Option<Measurer>> = const { RefCell::new(None) };
-    /// This thread's [`with_families`] state: a private copy of `FONTS` that notes land in.
+    /// This thread's [`with_families`] or [`with_fonts`] state: a private copy that notes land in.
     static OVERRIDE: RefCell<Option<Fonts>> = const { RefCell::new(None) };
-    /// The text system of the window whose view is running on this thread (`lend`), if any.
+    /// The fonts and families this thread's own [`TextSystem`]s were built or updated with.
+    static THREAD_FONTS: RefCell<Option<Fonts>> = const { RefCell::new(None) };
+    /// The text system of the window or overlay whose setup or view is running on this thread (`lend`), if any.
     static LENT: RefCell<Option<TextSystem>> = const { RefCell::new(None) };
 }
 
-/// Runs `f` (a window's view) with [`measure`] and the rest using `text`, the window's own text
-/// system, rather than this thread's copy. The copy loads every font and fallback again (a title
-/// with one Arabic or emoji character costs 6-30 ms its first time), and its shapes aren't the ones
-/// the window lays out. Moves `text` into thread-local storage for the duration of `f` and restores
-/// it on return or unwind.
+/// Trims this thread's fallback measurement `TextSystem` (when one was created) at rest.
+pub(crate) fn rest() {
+    MEASURER.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(m) = slot.as_mut()
+        {
+            m.text.rest();
+        }
+    }).ok();
+}
+
+/// Runs `f` (a window's or overlay's `setup` or view) with [`measure`] and the rest using
+/// `text`, the runtime's own text system, rather than this thread's copy. The copy loads every
+/// font and fallback again (a title with one Arabic or emoji character costs 6-30 ms its first
+/// time), and its shapes aren't the ones the window lays out. Moves `text` into thread-local
+/// storage for the duration of `f` and restores it on return or unwind.
 #[doc(hidden)]
 pub fn lend<R>(text: &mut TextSystem, f: impl FnOnce() -> R) -> R {
     struct Restore<'a> {
@@ -96,29 +117,31 @@ pub fn lend<R>(text: &mut TextSystem, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Runs `f` on the state this thread measures with: its override when a [`with_families`]
-/// guard is alive, else the process-wide one.
-fn with_state<R>(f: impl FnOnce(&mut Option<Fonts>) -> R) -> R {
-    let scoped = OVERRIDE.with_borrow_mut(Option::take);
-    match scoped {
-        Some(fonts) => {
-            let mut slot = Some(fonts);
+fn with_global<R>(f: impl FnOnce(&mut Option<Fonts>) -> R) -> R {
+    match FONTS.lock() {
+        Ok(mut slot) => {
+            let before = slot.as_ref().map(epoch_of);
             let r = f(&mut slot);
-            OVERRIDE.with_borrow_mut(|o| *o = slot);
+            if let Some(after) = slot.as_ref().map(epoch_of) && Some(after) != before {
+                GLOBAL_EPOCH.store(after, Ordering::Release);
+            }
             r
         }
-        None => match FONTS.lock() {
-            Ok(mut slot) => {
-                let before = slot.as_ref().map(epoch_of);
-                let r = f(&mut slot);
-                if let Some(after) = slot.as_ref().map(epoch_of) && Some(after) != before {
-                    GLOBAL_EPOCH.store(after, Ordering::Release);
-                }
-                r
-            }
-            Err(_) => f(&mut None),
-        },
+        Err(_) => f(&mut None),
     }
+}
+
+/// Runs `f` on the effective state this thread measures with: its override when a
+/// [`with_families`] or [`with_fonts`] guard is alive, else this thread's own [`TextSystem`]
+/// state once it has built one, else the process-wide one.
+fn with_state<R>(f: impl FnOnce(&mut Option<Fonts>) -> R) -> R {
+    if OVERRIDE.with_borrow(Option::is_some) {
+        return OVERRIDE.with_borrow_mut(|slot| f(slot));
+    }
+    if THREAD_FONTS.with_borrow(Option::is_some) {
+        return THREAD_FONTS.with_borrow_mut(|slot| f(slot));
+    }
+    with_global(f)
 }
 
 fn ensure_fonts(slot: &mut Option<Fonts>) -> &mut Fonts {
@@ -126,68 +149,177 @@ fn ensure_fonts(slot: &mut Option<Fonts>) -> &mut Fonts {
         generation: 1,
         fonts_generation: next_fonts_generation(),
         fonts: Vec::new(),
-        families: ("Inter".to_owned(), "Inter".to_owned()),
+        families: ("Inter".to_owned(), "ui-monospace".to_owned()),
+        emoji_family: None,
+        script_fallbacks: ScriptFallbackMap::new(),
         scope: 0,
     })
 }
 
-fn apply_fonts(slot: &mut Option<Fonts>, fonts: &[&'static [u8]], families: (&str, &str)) {
+fn apply_fonts(
+    slot: &mut Option<Fonts>,
+    fonts: &[&'static [u8]],
+    families: (&str, &str),
+    emoji_family: Option<&str>,
+    script_fallbacks: &ScriptFallbackMap,
+    preferred_fg: Option<u64>,
+    new_scope: impl FnOnce() -> u64,
+) -> u64 {
     let same_fonts = slot.as_ref().is_some_and(|f| f.fonts == fonts);
-    if same_fonts && slot.as_ref().is_some_and(|f| f.families.0 == families.0 && f.families.1 == families.1) {
-        return;
+    if same_fonts
+        && slot.as_ref().is_some_and(|f| {
+            f.families.0 == families.0
+                && f.families.1 == families.1
+                && f.emoji_family.as_deref() == emoji_family
+                && f.script_fallbacks == *script_fallbacks
+        })
+    {
+        return slot.as_ref().expect("same_fonts implies Some").fonts_generation;
     }
     let generation = slot.as_ref().map_or(1, |f| f.generation + 1);
     let fonts_generation = match slot.as_ref() {
         Some(f) if same_fonts => f.fonts_generation,
-        _ => next_fonts_generation(),
+        _ => preferred_fg.unwrap_or_else(next_fonts_generation),
     };
-    let scope = slot.as_ref().map_or(0, |f| f.scope);
+    let scope = slot.as_ref().map_or_else(new_scope, |f| f.scope);
     let families = (families.0.to_owned(), families.1.to_owned());
-    *slot = Some(Fonts { generation, fonts_generation, fonts: fonts.to_vec(), families, scope });
+    let emoji_family = emoji_family.map(str::to_owned);
+    *slot = Some(Fonts {
+        generation,
+        fonts_generation,
+        fonts: fonts.to_vec(),
+        families,
+        emoji_family,
+        script_fallbacks: script_fallbacks.clone(),
+        scope,
+    });
+    fonts_generation
 }
 
 /// Called by every [`TextSystem::new`]; the next measurement uses these fonts.
 pub(crate) fn note_fonts(fonts: &[&'static [u8]], families: (&str, &str)) {
-    with_state(|slot| apply_fonts(slot, fonts, families));
+    let (_, scripts) = super::fonts::script_fonts::chosen_snapshot();
+    note_fonts_with_emoji(fonts, families, None, &scripts);
 }
 
-/// Called when faces a web app adds after its first frame arrive: the next measurement shapes
-/// with them.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn note_faces_arrived() {
-    with_state(|slot| {
-        if let Some(f) = slot.as_mut() {
-            f.generation += 1;
-            f.fonts_generation = next_fonts_generation();
-        }
+/// Called by [`TextSystem::for_window`]; the next measurement uses these fonts, families,
+/// chosen emoji family, and script fallbacks without double-bumping `font_epoch`.
+pub(crate) fn note_fonts_with_emoji(
+    fonts: &[&'static [u8]],
+    families: (&str, &str),
+    emoji_family: Option<&str>,
+    script_fallbacks: &ScriptFallbackMap,
+) {
+    if OVERRIDE.with_borrow(Option::is_some) {
+        OVERRIDE.with_borrow_mut(|slot| {
+            apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, None, || 0);
+        });
+        return;
+    }
+    let global_fg = with_global(|slot| apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, None, || 0));
+    THREAD_FONTS.with_borrow_mut(|slot| {
+        apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, Some(global_fg), || SCOPES.fetch_add(1, Ordering::Relaxed));
     });
+}
+
+fn apply_families(slot: &mut Option<Fonts>, sans: &str, mono: &str) {
+    let Some(f) = slot.as_mut() else { return };
+    if f.families.0 != sans || f.families.1 != mono {
+        f.generation += 1;
+        f.families = (sans.to_owned(), mono.to_owned());
+    }
 }
 
 /// Called by [`TextSystem::set_families`]; the next measurement uses these families.
 pub(crate) fn note_families(sans: &str, mono: &str) {
-    with_state(|slot| {
-        let Some(f) = slot.as_mut() else { return };
-        if f.families.0 != sans || f.families.1 != mono {
+    if OVERRIDE.with_borrow(Option::is_some) {
+        OVERRIDE.with_borrow_mut(|slot| apply_families(slot, sans, mono));
+        return;
+    }
+    THREAD_FONTS.with_borrow_mut(|slot| apply_families(slot, sans, mono));
+    with_global(|slot| apply_families(slot, sans, mono));
+}
+
+fn apply_emoji_family(slot: &mut Option<Fonts>, emoji_family: Option<&str>) {
+    let Some(f) = slot.as_mut() else { return };
+    if f.emoji_family.as_deref() != emoji_family {
+        f.generation += 1;
+        f.emoji_family = emoji_family.map(str::to_owned);
+    }
+}
+
+/// Called by [`TextSystem::set_emoji_family`]; the next measurement uses this emoji family.
+pub(crate) fn note_emoji_family(emoji_family: Option<&str>) {
+    if OVERRIDE.with_borrow(Option::is_some) {
+        OVERRIDE.with_borrow_mut(|slot| apply_emoji_family(slot, emoji_family));
+        return;
+    }
+    THREAD_FONTS.with_borrow_mut(|slot| apply_emoji_family(slot, emoji_family));
+    with_global(|slot| {
+        let f = ensure_fonts(slot);
+        if f.emoji_family.as_deref() != emoji_family {
             f.generation += 1;
-            f.families = (sans.to_owned(), mono.to_owned());
+            f.emoji_family = emoji_family.map(str::to_owned);
         }
     });
 }
 
-/// Changes whenever the fonts or families [`measure`] uses change, as when an app calls
-/// `Tx::set_font_families`. A cache of measured sizes mixes it into its key.
+fn apply_script_fallbacks_slot(slot: &mut Option<Fonts>, map: &ScriptFallbackMap) {
+    let Some(f) = slot.as_mut() else { return };
+    if f.script_fallbacks != *map {
+        f.generation += 1;
+        f.script_fallbacks = map.clone();
+    }
+}
+
+/// Called by [`TextSystem::set_script_fallback`] / [`crate::set_script_fonts`]; the next
+/// measurement uses these per-script fallback families.
+pub(crate) fn note_script_fallbacks(map: &ScriptFallbackMap) {
+    if OVERRIDE.with_borrow(Option::is_some) {
+        OVERRIDE.with_borrow_mut(|slot| apply_script_fallbacks_slot(slot, map));
+        return;
+    }
+    THREAD_FONTS.with_borrow_mut(|slot| apply_script_fallbacks_slot(slot, map));
+    with_global(|slot| {
+        let f = ensure_fonts(slot);
+        if f.script_fallbacks != *map {
+            f.generation += 1;
+            f.script_fallbacks = map.clone();
+        }
+    });
+}
+
+/// Changes whenever the fonts, families, or preferred emoji family [`measure`] uses on this thread
+/// change, as when an app calls [`crate::add_font`], `Tx::add_font`, `Tx::set_font_families`,
+/// `Tx::set_emoji_family`, or this thread builds a [`TextSystem`] with different fonts. A cache of
+/// measured sizes mixes it into its key.
 ///
-/// Under a [`with_families`] guard it is a different number from the one outside, so a cache
-/// keyed on it never mixes the scoped families with the others.
+/// A thread that has built its own [`TextSystem`] or holds a [`with_families`] or [`with_fonts`]
+/// guard has an epoch in its own scope, distinct from the process-wide epoch and from other
+/// guards, so caches keyed on it never mix scopes or invalidate on another thread's `TextSystem`.
 pub fn font_epoch() -> u64 {
-    OVERRIDE.with_borrow(|o| match o {
+    let faces = crate::fonts::full_faces::count() as u64;
+    let base = OVERRIDE.with_borrow(|o| match o {
         Some(f) => epoch_of(f),
-        None => GLOBAL_EPOCH.load(Ordering::Acquire),
-    })
+        None => THREAD_FONTS.with_borrow(|t| match t {
+            Some(f) => epoch_of(f),
+            None => GLOBAL_EPOCH.load(Ordering::Acquire),
+        }),
+    });
+    combine_face_epoch(base, faces)
 }
 
 fn epoch_of(f: &Fonts) -> u64 {
     if f.scope == 0 { f.generation } else { 1 << 63 | f.scope << 32 | (f.generation & 0xFFFF_FFFF) }
+}
+
+/// Mixes the process-wide runtime face count into `base` without colliding across scopes.
+fn combine_face_epoch(base: u64, faces: u64) -> u64 {
+    if base & (1 << 63) == 0 {
+        base.wrapping_add(faces) & 0x7FFF_FFFF_FFFF_FFFF
+    } else {
+        (base & 0xFFFF_FFFF_0000_0000) | (base.wrapping_add(faces) & 0xFFFF_FFFF)
+    }
 }
 
 /// Holds a thread-scoped family override; see [`with_families`].
@@ -201,7 +333,9 @@ pub struct FamiliesGuard {
 impl Drop for FamiliesGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
-        OVERRIDE.with_borrow_mut(|o| *o = previous);
+        // Fails only while this thread's locals are torn down: no measure can read the
+        // override after that, so there is nothing to restore.
+        OVERRIDE.try_with(|o| *o.borrow_mut() = previous).ok();
     }
 }
 
@@ -210,19 +344,26 @@ impl Drop for FamiliesGuard {
 /// guard lives, whatever the rest of the process has chosen. It is for tests: ones that switch
 /// families run in parallel threads without seeing each other's.
 ///
-/// ```ignore
-/// let _families = rune::text::with_families("Inter", "IBM Plex Mono");
-/// let (w, _) = rune::text::measure("let x = 1;", &[], style.mono(), None);
+/// ```
+/// # use rune_core::tok::TextStyle;
+/// # let style = TextStyle::new(14.0, 400.0);
+/// let _families = rune_text::with_families("Inter", "IBM Plex Mono");
+/// let (w, _) = rune_text::measure("let x = 1;", &[], style.mono(), None);
+/// # assert!(w > 0.0);
 /// ```
 ///
-/// - The fonts are the process's current ones; only the families are replaced.
-/// - Dropping the guard restores what was in force before it, so guards nest. Drop them in the
-///   reverse order they were made.
+/// - The fonts are this thread's current ones (its active guard, else its own [`TextSystem`]'s
+///   fonts, else the process-wide ones); only the families are replaced. Use [`with_fonts`] to
+///   replace the fonts as well.
+/// - Dropping the guard restores what was in force before it, so guards nest with each other and
+///   with [`with_fonts`]. Drop them in the reverse order they were made.
 /// - While it lives, anything on this thread that would change what `measure` uses lands in the
 ///   override and nowhere else: a headless window's `Tx::set_font_families` (or a
 ///   `TextSystem::new` or `set_families`) moves this thread's `measure` and `font_epoch`, and
-///   no other thread's. The window itself follows the families chosen for windows as it
-///   always does. Outside a guard, one switch still moves every thread.
+///   touches neither this thread's unscoped `TextSystem` state nor any other thread's. The window
+///   itself follows the families chosen for windows as it always does. Outside a guard, a switch
+///   updates this thread and the process-wide fallback seen by threads that never built a
+///   [`TextSystem`].
 /// - `font_epoch` differs from the unscoped epoch, and from that of every other guard, so
 ///   caches keyed on it stay apart.
 ///
@@ -237,6 +378,8 @@ pub fn with_families(sans: &str, mono: &str) -> FamiliesGuard {
             fonts_generation: f.fonts_generation,
             fonts: f.fonts.clone(),
             families: (sans.to_owned(), mono.to_owned()),
+            emoji_family: f.emoji_family.clone(),
+            script_fallbacks: f.script_fallbacks.clone(),
             scope,
         }
     });
@@ -244,10 +387,71 @@ pub fn with_families(sans: &str, mono: &str) -> FamiliesGuard {
     FamiliesGuard { previous, _not_send: PhantomData }
 }
 
-/// The size in points of `text` (with `spans`, as [`crate::rich`] takes them) set in `style`,
+/// Holds a thread-scoped font and family override; see [`with_fonts`].
+#[must_use = "the override ends when the guard is dropped"]
+pub struct FontsGuard {
+    previous: Option<Fonts>,
+    /// The override lives on one thread, so the guard must drop there.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for FontsGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        // Fails only while this thread's locals are torn down: no measure can read the
+        // override after that, so there is nothing to restore.
+        OVERRIDE.try_with(|o| *o.borrow_mut() = previous).ok();
+    }
+}
+
+/// Makes [`measure`], [`advance`], [`ink`] and [`font_epoch`] on this thread use `fonts` and
+/// `families` (the same arguments [`TextSystem::new`] takes: font slices replacing the built-in
+/// Inter when non-empty, and CSS family lists for the sans and mono slots) for as long as the
+/// returned guard lives, whatever the rest of the process has built. It is for tests and tools
+/// that measure without building a [`TextSystem`], or that want a temporary font scope that
+/// restores on return or panic.
+///
+/// ```
+/// # use rune_core::tok::TextStyle;
+/// # const MY_SANS: &[u8] = &[];
+/// # const MY_MONO: &[u8] = &[];
+/// # let style = TextStyle::new(14.0, 400.0);
+/// let _fonts = rune_text::with_fonts(&[MY_SANS, MY_MONO], ("My Sans", "My Mono"));
+/// let (w, _) = rune_text::measure("Hello", &[], style, None);
+/// # assert!(w >= 0.0);
+/// ```
+///
+/// - Dropping the guard restores what was in force before it, so guards nest with each other and
+///   with [`with_families`]. Drop them in the reverse order they were made.
+/// - While it lives, anything on this thread that would change what `measure` uses lands in the
+///   override and nowhere else: a `TextSystem::new`, `set_families`, or headless window's
+///   `Tx::set_font_families` moves this thread's `measure` and `font_epoch`, and touches neither
+///   this thread's unscoped `TextSystem` state nor any other thread's.
+/// - `font_epoch` differs from the unscoped epoch and from every other guard's, so caches keyed
+///   on it stay apart.
+pub fn with_fonts(fonts: &[&'static [u8]], families: (&str, &str)) -> FontsGuard {
+    let scope = SCOPES.fetch_add(1, Ordering::Relaxed);
+    let fonts_generation = with_state(|slot| match slot.as_ref() {
+        Some(f) if f.fonts == fonts => f.fonts_generation,
+        _ => next_fonts_generation(),
+    });
+    let seeded = Fonts {
+        generation: 1,
+        fonts_generation,
+        fonts: fonts.to_vec(),
+        families: (families.0.to_owned(), families.1.to_owned()),
+        emoji_family: None,
+        script_fallbacks: ScriptFallbackMap::new(),
+        scope,
+    };
+    let previous = OVERRIDE.with_borrow_mut(|o| o.replace(seeded));
+    FontsGuard { previous, _not_send: PhantomData }
+}
+
+/// The size in points of `text` (with `spans`, as `rune::rich` takes them) set in `style`,
 /// wrapped at `max_width` points when given, as the runtime will lay it out. Widths round up
 /// to a 64th of a point, as Chromium keeps a text run's width; heights are the lines' own, as a text lays out unless it asks for
-/// [`El::rounded_lines`](crate::El::rounded_lines). `max_width: Some(0.0)` gives the widest unbreakable run (CSS min-content).
+/// `El::rounded_lines`. `max_width: Some(0.0)` gives the widest unbreakable run (CSS min-content).
 ///
 /// The first call on a thread loads the fonts (a few milliseconds); later calls cost a hash
 /// lookup when the same text was measured recently, or one shaping pass when not.
@@ -255,8 +459,34 @@ pub fn measure(text: &str, spans: &[Span], style: TextStyle, max_width: Option<f
     measure_with(text, spans, style, max_width, RichLayoutOptions::default())
 }
 
-/// [`measure`] laid out with [`RichLayoutOptions`], so text that an [`El`](crate::El) draws with
-/// [`wrap_anywhere`](crate::El::wrap_anywhere) measures to the lines it will actually take:
+/// Visual lines of `text` laid out in `style` at `max_width` points: each line's UTF-8 byte
+/// range (without trailing line-break characters) and its baseline offset from the top in points.
+#[doc(hidden)]
+pub fn measure_lines(
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+) -> Vec<(std::ops::Range<usize>, f32)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    with_text(|t| {
+        let l = t.layout_rich_with(text, &[], style, 1.0, max_width, RichLayoutOptions::default());
+        l.lines()
+            .map(|line| {
+                let mut r = line.text_range();
+                let bytes = text.as_bytes();
+                while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b'\n' | b'\r')) {
+                    r.end -= 1;
+                }
+                (r, line.metrics().baseline)
+            })
+            .collect()
+    })
+}
+
+/// [`measure`] laid out with [`RichLayoutOptions`], so text that an `El` draws with
+/// `wrap_anywhere` measures to the lines it will actually take:
 /// `measure_with(text, &[], style, Some(w), RichLayoutOptions::new().wrap_anywhere())`.
 pub fn measure_with(
     text: &str,
@@ -265,9 +495,89 @@ pub fn measure_with(
     max_width: Option<f32>,
     options: RichLayoutOptions,
 ) -> (f32, f32) {
+    measure_styled(text, spans, &[], style, max_width, options)
+}
+
+/// Like [`measure_with`], applying per-range [`SpanStyle`] font family and OpenType feature
+/// overrides (matching `El::span_family` / `El::span_features` / `El::span_style`).
+pub fn measure_styled(
+    text: &str,
+    spans: &[Span],
+    span_styles: &[SpanStyle],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> (f32, f32) {
     with_text(|t| {
-        let l = t.layout_rich_with(text, spans, style, 1.0, max_width, options);
+        let l = t.layout_rich_styled(text, spans, span_styles, style, 1.0, max_width, options);
         // Spaces hanging past a wrapped line's end take no room, as the runtime measures them.
+        let w = if max_width.is_some() { l.width() } else { l.full_width() };
+        (crate::text_width(w), super::line_metrics::spec_height(&l, style, 1.0, true))
+    })
+}
+
+/// Like [`measure`], reserving fixed-size in-flow [`InlineBox`] slots at UTF-8 byte offsets
+/// `boxes`, matching `El::inline`.
+///
+/// ```
+/// use rune_core::tok::TextStyle;
+/// use rune_text::{InlineAlign, InlineBox, measure_inline};
+///
+/// let style = TextStyle::new(14.0, 400.0);
+/// let slot = InlineBox::new(40.0, 16.0).align(InlineAlign::TextCenter);
+/// let (w, h) = measure_inline("Open  and edit it.", &[], &[(5, slot)], style, Some(240.0));
+/// assert!(w > 40.0 && h >= 16.0);
+/// ```
+pub fn measure_inline(
+    text: &str,
+    spans: &[Span],
+    boxes: &[(usize, InlineBox)],
+    style: TextStyle,
+    max_width: Option<f32>,
+) -> (f32, f32) {
+    measure_inline_with(text, spans, boxes, style, max_width, RichLayoutOptions::default())
+}
+
+/// Like [`measure_inline`], laid out with [`RichLayoutOptions`] (alignment, `wrap_anywhere`,
+/// base direction).
+///
+/// ```
+/// use rune_core::tok::TextStyle;
+/// use rune_text::{InlineBox, RichLayoutOptions, measure_inline_with};
+///
+/// let style = TextStyle::new(14.0, 400.0);
+/// let slot = InlineBox::new(32.0, 16.0);
+/// let (w, h) = measure_inline_with(
+///     "Open  now",
+///     &[],
+///     &[(5, slot)],
+///     style,
+///     Some(120.0),
+///     RichLayoutOptions::new().wrap_anywhere(),
+/// );
+/// assert!(w > 0.0 && h >= 16.0);
+/// ```
+pub fn measure_inline_with(
+    text: &str,
+    spans: &[Span],
+    boxes: &[(usize, InlineBox)],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> (f32, f32) {
+    if boxes.is_empty() {
+        return measure_with(text, spans, style, max_width, options);
+    }
+    let runs: Vec<InlineBoxRun> = boxes
+        .iter()
+        .map(|&(at, slot)| InlineBoxRun {
+            at: at.min(u32::MAX as usize) as u32,
+            slot,
+            child: 0,
+        })
+        .collect();
+    with_text(|t| {
+        let l = t.layout_inline_with(text, spans, &runs, style, 1.0, max_width, options);
         let w = if max_width.is_some() { l.width() } else { l.full_width() };
         (crate::text_width(w), super::line_metrics::spec_height(&l, style, 1.0, true))
     })
@@ -277,15 +587,11 @@ pub fn measure_with(
 /// unrounded, as a browser's automatic table layout reads a cell: its widest unbreakable run,
 /// and its width on one line, neither counting the spaces that end a line.
 pub fn content_widths(text: &str, spans: &[Span], style: TextStyle) -> (f32, f32) {
-    with_text(|t| {
-        let min = t.layout_rich_with(text, spans, style, 1.0, Some(0.0), RichLayoutOptions::default()).width();
-        let max = t.layout_rich_with(text, spans, style, 1.0, None, RichLayoutOptions::default()).width();
-        (min, max)
-    })
+    with_text(|t| t.content_widths(text, spans, style))
 }
 
 /// The advance in points of `text` set on one line in `style`, unrounded: how much wider a row
-/// of [`El::advance_in`](crate::El::advance_in) cells gets for it, to within a device pixel.
+/// of `El::advance_in` cells gets for it, to within a device pixel.
 pub fn advance(text: &str, style: TextStyle) -> f32 {
     with_text(|t| t.layout_rich(text, &[], style, 1.0, None).full_width())
 }
@@ -304,13 +610,16 @@ pub fn line_starts(text: &str, size: f32, weight: f32, width: f32) -> Vec<usize>
 
 /// Runs `f` on this thread's text system, built from the fonts the app was given.
 pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
-    // A view's measures use its window's text system, unless a `with_families` guard asks for
-    // other families. Borrowed in place; a re-entrant call sees the active borrow and falls
-    // through to `MEASURER` instead of aliasing.
+    // A view's measures use its window's text system, unless a `with_families` or `with_fonts`
+    // guard asks for different ones. Borrowed in place; a re-entrant call sees the active borrow
+    // and falls through to `MEASURER` instead of aliasing.
     let f = if OVERRIDE.with_borrow(Option::is_none) {
         match LENT.with(|cell| match cell.try_borrow_mut() {
             Ok(mut slot) => match slot.as_mut() {
-                Some(text) => Ok(f(text)),
+                Some(text) => {
+                    text.follow_full_faces();
+                    Ok(f(text))
+                }
                 None => Err(f),
             },
             Err(_) => Err(f),
@@ -324,18 +633,25 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
     MEASURER.with_borrow_mut(|m| {
         let current = font_epoch();
         if m.as_ref().is_none_or(|m| m.generation != current) {
-            let (epoch, fonts_generation, fonts, (sans, mono)) = with_state(|slot| {
+            let faces = crate::fonts::full_faces::count() as u64;
+            let (base_epoch, fonts_generation, fonts, (sans, mono), emoji_family, script_fallbacks) = with_state(|slot| {
                 let f = ensure_fonts(slot);
-                (epoch_of(f), f.fonts_generation, f.fonts.clone(), f.families.clone())
+                (epoch_of(f), f.fonts_generation, f.fonts.clone(), f.families.clone(), f.emoji_family.clone(), f.script_fallbacks.clone())
             });
+            let epoch = combine_face_epoch(base_epoch, faces);
             match m.as_mut() {
-                // Only the families changed: the loaded fonts stay.
+                // Only the families, emoji family, script fallbacks, or runtime-added faces changed: the loaded fonts stay.
                 Some(m) if m.fonts_generation == fonts_generation => {
+                    m.text.follow_full_faces();
                     m.text.apply_families(&sans, &mono);
+                    m.text.apply_emoji_family(emoji_family.as_deref());
+                    m.text.apply_script_fallbacks(&script_fallbacks);
                     m.generation = epoch;
                 }
                 _ => {
-                    let text = TextSystem::new_local(&fonts, (&sans, &mono));
+                    let mut text = TextSystem::new_local(&fonts, (&sans, &mono));
+                    text.apply_emoji_family(emoji_family.as_deref());
+                    text.apply_script_fallbacks(&script_fallbacks);
                     *m = Some(Measurer { generation: epoch, fonts_generation, text, calls: 0 });
                 }
             }
@@ -350,197 +666,4 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn measures_text_and_wraps() {
-        let style = TextStyle::new(14.0, 400.0);
-        let (w, h) = measure("Hello world", &[], style, None);
-        assert!(w > 50.0 && h >= 17.0, "{w} {h}");
-        let (min, tall) = measure("Hello world", &[], style, Some(0.0));
-        assert!(min < w && tall > h, "min-content breaks at every opportunity: {min} {tall}");
-        let mut bold = Span::new(0, 5);
-        bold.weight = Some(700.0);
-        assert!(measure("Hello world", &[bold], style, None).0 > w);
-    }
-
-    #[test]
-    fn wrap_anywhere_measures_a_long_token_onto_more_lines() {
-        let style = TextStyle::new(14.0, 400.0);
-        let link = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let (plain_w, plain_h) = measure(link, &[], style, Some(120.0));
-        let (w, h) = measure_with(link, &[], style, Some(120.0), RichLayoutOptions::new().wrap_anywhere());
-        assert!(plain_w > 120.0, "without wrap_anywhere the token runs past the width: {plain_w}");
-        assert!(w <= 120.0 && h > plain_h * 2.0, "{w} {h} vs {plain_w} {plain_h}");
-        assert_eq!(measure(link, &[], style, Some(120.0)), measure_with(link, &[], style, Some(120.0), RichLayoutOptions::new()));
-    }
-
-    #[test]
-    fn lend_uses_lent_text_system_and_restores_on_return_and_panic() {
-        let style = TextStyle::new(14.0, 400.0);
-        let mut text = TextSystem::default();
-        assert_eq!(text.shaped, 0);
-
-        let (w, h) = lend(&mut text, || measure("Lend normal return", &[], style, None));
-        assert!(w > 50.0 && h >= 17.0, "{w} {h}");
-        assert!(text.shaped > 0, "measure inside lend should shape on the lent TextSystem");
-        let after_normal = text.shaped;
-
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            lend(&mut text, || {
-                let _ = measure("Lend panic unwind", &[], style, None);
-                panic!("boom");
-            });
-        }));
-        assert!(panicked.is_err());
-        assert!(text.shaped > after_normal, "lent TextSystem must be restored intact after panic unwind");
-        assert!(LENT.with_borrow(Option::is_none), "LENT slot must be cleared after unwind");
-        // Subsequent measure and lend still work cleanly.
-        let after_panic = text.shaped;
-        let _ = lend(&mut text, || measure("Lend after panic", &[], style, None));
-        assert!(text.shaped > after_panic);
-    }
-
-    #[test]
-    fn lend_nests_and_restores_outer_on_return_and_panic() {
-        let style = TextStyle::new(14.0, 400.0);
-        let mut outer = TextSystem::default();
-        let mut inner = TextSystem::default();
-
-        lend(&mut outer, || {
-            let _ = measure("Outer before", &[], style, None);
-            lend(&mut inner, || {
-                let _ = measure("Inner normal", &[], style, None);
-            });
-            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lend(&mut inner, || {
-                    let _ = measure("Inner panic", &[], style, None);
-                    panic!("inner boom");
-                });
-            }));
-            assert!(caught.is_err());
-            let _ = measure("Outer after", &[], style, None);
-        });
-
-        assert!(outer.shaped >= 2, "outer should receive both outer measures: {}", outer.shaped);
-        assert!(inner.shaped >= 2, "inner should receive both inner measures: {}", inner.shaped);
-        assert!(LENT.with_borrow(Option::is_none));
-    }
-
-    #[test]
-    fn with_text_reentrancy_and_override_bypass_lent() {
-        let style = TextStyle::new(14.0, 400.0);
-        let mut text = TextSystem::default();
-        let mut saw_nested = false;
-
-        lend(&mut text, || {
-            with_text(|outer| {
-                let before = outer.shaped;
-                // Re-entrant call sees active RefCell borrow and falls back to MEASURER without panicking.
-                let (w, _) = measure("Reentrant fallback", &[], style, None);
-                assert!(w > 50.0);
-                assert_eq!(outer.shaped, before, "re-entrant measure must not touch actively borrowed lent system");
-                saw_nested = true;
-            });
-            // A `with_families` override bypasses LENT without disturbing it.
-            let _guard = with_families("Inter", "IBM Plex Mono");
-            let (w, _) = measure("Override bypass", &[], style, None);
-            assert!(w > 50.0);
-        });
-
-        assert!(saw_nested);
-        assert_eq!(text.shaped, 0, "neither re-entrant nor overridden measure should shape on lent text");
-        assert!(LENT.with_borrow(Option::is_none));
-    }
-
-    #[test]
-    fn with_text_does_not_tag_measurer_with_newer_fonts_generation() {
-        const PLEX: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
-        let base = crate::fonts::default_fonts::DEFAULT_FONTS;
-        let with_plex = [base[0], base[1], base[2], PLEX];
-        let mono_style = TextStyle::new(14.0, 400.0).mono();
-        let expected_plex = TextSystem::new(&with_plex, ("Inter", "IBM Plex Mono"))
-            .layout_rich("iiiiiiiiii", &[], mono_style, 1.0, None)
-            .full_width();
-
-        // Race a thread building its measurer from default fonts against another thread registering
-        // a new font set. The measurer must never be tagged with the newer fonts_generation while
-        // still holding the older fonts.
-        for round in 0..24 {
-            note_fonts(&[], ("Inter", "Inter"));
-            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
-            let done = std::sync::Arc::new(std::sync::Barrier::new(2));
-            let writer_start = start.clone();
-            let writer_done = done.clone();
-            let writer = std::thread::spawn(move || {
-                writer_start.wait();
-                // Spin-wait (Windows sleep has coarse ~1-15ms granularity) so the update lands
-                // right inside TextSystem construction across rounds.
-                let delay = std::time::Duration::from_micros((round % 16) * 40);
-                let t0 = std::time::Instant::now();
-                while t0.elapsed() < delay {
-                    std::hint::spin_loop();
-                }
-                note_fonts(&with_plex, ("Inter", "IBM Plex Mono"));
-                let fg = with_state(|f| f.as_ref().map(|f| f.fonts_generation)).unwrap_or(0);
-                let ep = font_epoch();
-                writer_done.wait();
-                (fg, ep)
-            });
-
-            let reader = std::thread::spawn(move || {
-                start.wait();
-                with_text(|_| {});
-                done.wait();
-                let snapshot = MEASURER.with_borrow_mut(|m| {
-                    let m = m.as_mut().expect("measurer set");
-                    (m.generation, m.fonts_generation, m.text.font_cx.collection.family_id("IBM Plex Mono").is_some())
-                });
-                let _guard = with_families("Inter", "IBM Plex Mono");
-                let override_has_plex = with_state(|f| f.as_ref().is_some_and(|f| f.fonts == with_plex));
-                let adv = advance("iiiiiiiiii", mono_style);
-                let after_has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
-                (snapshot, override_has_plex, adv, after_has_plex)
-            });
-
-            let (plex_fg, plex_epoch) = writer.join().unwrap();
-            let ((m_gen, m_fg, before_has_plex), override_has_plex, adv, after_has_plex) = reader.join().unwrap();
-            if !before_has_plex {
-                assert_ne!(
-                    m_fg, plex_fg,
-                    "round {round}: measurer loaded older fonts but was tagged with newer fonts_generation {plex_fg}",
-                );
-                assert_ne!(
-                    m_gen, plex_epoch,
-                    "round {round}: measurer loaded older fonts but was tagged with newer epoch {plex_epoch}",
-                );
-            }
-            if override_has_plex {
-                assert!(after_has_plex, "round {round}: measurer kept stale fonts after with_families");
-                assert_eq!(adv, expected_plex, "round {round}: advance measured stale fonts");
-            }
-        }
-        note_fonts(&[], ("Inter", "Inter"));
-    }
-
-    #[test]
-    fn scoped_fonts_generations_do_not_collide_across_guards() {
-        const PLEX: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
-        let base = crate::fonts::default_fonts::DEFAULT_FONTS;
-        let with_plex = [base[0], base[1], base[2], PLEX];
-
-        {
-            let _g1 = with_families("Inter", "Inter");
-            note_fonts(&with_plex, ("Inter", "IBM Plex Mono"));
-            let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
-            assert!(has_plex);
-        }
-        {
-            let _g2 = with_families("Inter", "Inter");
-            note_fonts(&[base[0]], ("Inter", "Inter"));
-            let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
-            assert!(!has_plex, "second guard loaded different fonts and must not reuse the first guard's measurer");
-        }
-    }
-}
+mod tests;

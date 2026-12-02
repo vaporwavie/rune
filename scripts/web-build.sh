@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
-usage="usage: web-build.sh PACKAGE [--example NAME] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]"
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]"
 package=${1:?$usage}
 shift
 example=
@@ -11,9 +11,14 @@ dev=false
 watch=false
 html=true
 names=false
+# Cargo feature flags for the app's build, as cargo takes them: an app turns off for the web what
+# a browser can't do.
+features=()
 while (($#)); do
     case "$1" in
         --example) example=${2:?--example needs a name}; shift 2 ;;
+        --features) features+=(--features "${2:?--features needs a list}"); shift 2 ;;
+        --no-default-features) features+=(--no-default-features); shift ;;
         --out) out=${2:?--out needs a directory}; shift 2 ;;
         --opt) opt=true; shift ;;
         --dev) dev=true; shift ;;
@@ -124,7 +129,6 @@ $reload
 <script type="module">
 $import
 try {
-    if (!navigator.gpu) throw new Error('WebGPU requires a supported browser and HTTPS.');
     $load
     document.querySelector('#status').remove();
 } catch (error) {
@@ -141,7 +145,7 @@ HTML
 # and Make-escaped spaces); Cargo omits non-path (git/registry) crates from dep-info, so fall back to following
 # the package's resolved dependencies in cargo metadata when dep-info has no match.
 copy_inter_faces() {
-    local dep=$1 dest=$2 cut= dir= has_dep=0 full_meta= face=
+    local dep=$1 dest=$2 cut= dir= has_dep=0 need_meta=1 full_meta= face=
     local faces=(Inter-Regular.ttf Inter-Medium.ttf Inter-SemiBold.ttf)
     if [[ -f $dep ]]; then
         has_dep=1
@@ -166,10 +170,23 @@ copy_inter_faces() {
             dir=${cut%/first/Inter-Regular.ttf}
         fi
     fi
-    if [[ -z $dir ]]; then
-        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown); then
-            echo "failed to locate Rune Inter faces: cargo metadata failed" >&2
-            return 1
+    if [[ -z $dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
+        # Dep-info already covers every path dependency. Only fall back to `cargo metadata` when
+        # the lockfile contains a non-path (git/registry) `rune` crate; otherwise `cargo metadata`
+        # tries to resolve unrelated workspace members whose crates were never fetched.
+        need_meta=$(python3 -c '
+import sys, tomllib
+pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
+print("1" if any(p.get("name") == "rune" and p.get("source") for p in pkgs) else "0")
+' "$root/Cargo.lock") || return 1
+        need_meta=${need_meta%$'\r'}
+    fi
+    if [[ -z $dir && $need_meta == 1 ]]; then
+        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+                echo "failed to locate Rune Inter faces: cargo metadata failed" >&2
+                return 1
+            fi
         fi
         dir=$(python3 -c '
 import json, sys
@@ -232,7 +249,7 @@ sys.stdout.write(next(iter(dirs)))
 
 build_once() {
     local start=$SECONDS
-    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" "${args[@]}" || return 1
+    "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
     if [[ ! -f $artifact ]]; then
         echo "cargo finished but $artifact is missing. If cargo ran on another machine, set CARGO to a local cargo binary." >&2
         return 1
@@ -276,10 +293,15 @@ build_once() {
 (() => {
     const url = new URL('.stamp', document.currentScript?.src ?? location.href);
     let last;
-    setInterval(async () => {
+    const timer = setInterval(async () => {
         try {
             const stamp = await (await fetch(url, { cache: 'no-store' })).text();
-            if (last !== undefined && stamp !== last) location.reload();
+            if (last !== undefined && stamp !== last) {
+                clearInterval(timer);
+                try { window.__runeDevSave?.(); } catch {}
+                location.reload();
+                return;
+            }
             last = stamp;
         } catch {}
     }, 500);

@@ -20,7 +20,9 @@ impl TreeState {
 }
 
 impl RuntimeCore {
-    pub(crate) fn copy_virtual_text(&self, app: &dyn ViewDriver) -> Option<String> {
+    /// [`RuntimeCore::copy_content`] for a selection reaching unbuilt rows: its provider's text and
+    /// its HTML when it has `selection_copy_html`, else the drawn HTML as before.
+    pub(crate) fn copy_virtual_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let node_for = |e: EndRef| match e {
@@ -31,11 +33,15 @@ impl RuntimeCore {
         if let Some((p, copy_fn)) = self.tree.selection_copy_provider(n0, n1) {
             let sel = self.collect_virtual_selection(app, Some(p))?;
             if let Some(text) = copy_fn(&sel) {
-                return Some(text);
+                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
+                    Some(h) => h(&sel),
+                    None => self.copy_html(),
+                };
+                return Some((text, html));
             }
-            return Some(sel.text);
+            return Some((sel.text, self.copy_html()));
         }
-        self.collect_virtual_selection(app, None).map(|s| s.text)
+        self.collect_virtual_selection(app, None).map(|s| (s.text, self.copy_html()))
     }
 
     /// Builds an unmounted row `r` of `list_path` on demand (view only, no layout/mount/GPU) and
@@ -50,7 +56,7 @@ impl RuntimeCore {
     ) {
         let Some(v) = self.commit.virtuals.get(list_path) else { return };
         let Some(key) = v.keys.get(r) else { return };
-        let (group_path, inert) = (v.selection.scope.group_path.as_deref(), v.selection.scope.inert);
+        let (group_path, inert, off) = (v.selection.scope.group_path.as_deref(), v.selection.scope.inert, v.selection.scope.selection_off);
         match v.selection.pins.source() {
             Some(Source::Rebuild(rows)) => {
                 let state = app.states_ref();
@@ -58,11 +64,11 @@ impl RuntimeCore {
                 if !crate::input::key_diagnostics::clean(&row) {
                     let _ = crate::input::key_diagnostics::repair_at(&mut row, &format!("{list_path}/{key}"));
                 }
-                collect_virtual_row_selection(&row, list_path, key, r, group_path, inert, texts, providers);
+                collect_virtual_row_selection(&row, list_path, key, r, group_path, inert, off, texts, providers);
             }
             Some(Source::Stored) => {
                 if let Some(row) = v.selection.stored.get(&r) {
-                    collect_virtual_row_selection(row, list_path, key, r, group_path, inert, texts, providers);
+                    collect_virtual_row_selection(row, list_path, key, r, group_path, inert, off, texts, providers);
                 }
             }
             // Before the list's first commit there is nothing to build a row from, as dev's
@@ -103,14 +109,14 @@ impl RuntimeCore {
                     if a >= b || b > self.content_of(i).len() { return None; }
                     let piece = self.selected_piece(i, a..b, base);
                     let text = piece.text().to_owned();
-                    Some(TextSelection { texts: vec![piece], text, backward: self.selection_backward() })
+                    Some(TextSelection { texts: vec![piece], text, backward: self.selection_backward(), truncated: false })
                 }
                 EndRef::Offscreen(vi, ti) => {
                     let t = self.offscreen_text(vi, ti);
-                    if a >= b || b > t.spec.content.len() { return None; }
+                    if a >= b || b > t.spec.content_str().len() { return None; }
                     let piece = offscreen_piece(t, a..b, base_path);
                     let text = piece.text().to_owned();
-                    Some(TextSelection { texts: vec![piece], text, backward: self.selection_backward() })
+                    Some(TextSelection { texts: vec![piece], text, backward: self.selection_backward(), truncated: false })
                 }
             };
         }
@@ -131,23 +137,26 @@ impl RuntimeCore {
             let kept = v.selection.pins.texts();
             let row_key = &kept[ti0].row_key;
             if self.offscreen_text(vi1, ti1).row_key == *row_key {
-                let (mut texts, mut out) = (Vec::new(), CopyJoin::default());
+                let (mut texts, mut out, mut hit_cap) = (Vec::new(), CopyJoin::default(), false);
                 for (ti, t) in kept.iter().enumerate() {
                     if &t.row_key != row_key || t.group_path.as_deref() != Some(g_path) { continue; }
                     let end_ref = EndRef::Offscreen(vi0, ti);
                     let ord = self.tree_order(end_ref);
                     if ord < first_ord || ord > last_ord { continue; }
-                    let len = t.spec.content.len();
+                    let len = t.spec.content_str().len();
                     let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
                     let b = if end_ref == last_end { last_byte.min(len) } else { len };
                     if a >= b { continue; }
                     let piece = offscreen_piece(t, a..b, base_path);
-                    let hit_cap = out.push(&t.spec, a..b, piece.text(), t.tab_before, MAX_VIRTUAL_COPY_BYTES);
+                    let capped = out.push(&t.spec, a..b, piece.text(), t.tab_before, MAX_VIRTUAL_COPY_BYTES);
                     texts.push(piece);
-                    if hit_cap { break; }
+                    if capped {
+                        hit_cap = true;
+                        break;
+                    }
                 }
                 let text = out.finish();
-                return (!text.is_empty()).then_some(TextSelection { texts, text, backward: self.selection_backward() });
+                return (!text.is_empty()).then_some(TextSelection { texts, text, backward: self.selection_backward(), truncated: hit_cap });
             }
         }
 
@@ -205,7 +214,7 @@ impl RuntimeCore {
             let list_end = self.tree.subtree_end(list_node);
 
             for r in row_start..=row_end {
-                if v.range.contains(&r) {
+                if v.is_mounted(r) {
                     let row_path = crate::runtime::flatten::node_path(&list_path, Some(&v.keys[r]), 0);
                     let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path)
                     else { continue };
@@ -237,7 +246,7 @@ impl RuntimeCore {
                         if t.group_path.as_deref() != Some(g_path) { continue; }
                         let ord = (list_node * 2 + 1, r, t.order_in_row);
                         if ord < first_ord || ord > last_ord { continue; }
-                        let len = t.spec.content.len();
+                        let len = t.spec.content_str().len();
                         let a = if ord == first_ord { first_byte.min(len) } else { 0 };
                         let b = if ord == last_ord { last_byte.min(len) } else { len };
                         if a >= b { continue; }
@@ -258,6 +267,7 @@ impl RuntimeCore {
             if !hit_cap {
                 for j in (list_end + 1..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, g)).filter(|&j| self.member(j, g)) {
                     if append_mounted(j, &mut out, &mut texts, &mut prev_mounted) {
+                        hit_cap = true;
                         break;
                     }
                 }
@@ -265,7 +275,7 @@ impl RuntimeCore {
         }
 
         let text = out.finish();
-        (!text.is_empty()).then_some(TextSelection { texts, text, backward: self.selection_backward() })
+        (!text.is_empty()).then_some(TextSelection { texts, text, backward: self.selection_backward(), truncated: hit_cap })
     }
 
     /// Finds the first and last selectable texts inside mounted node `root` (including unbuilt rows
@@ -287,7 +297,7 @@ impl RuntimeCore {
 
         // 1. Find the first selectable text under `root`.
         let first_before = (root..list_node)
-            .filter(|&j| self.tree.is_descendant(j, root) && self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j))
+            .filter(|&j| self.tree.is_descendant(j, root) && self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
             .find(|&j| match &g_path {
                 Some(gp) => self.group_of(j).is_some_and(|g| &self.tree.nodes[g].path == gp),
                 None => true,
@@ -309,7 +319,7 @@ impl RuntimeCore {
                         .filter(|&j| {
                             (self.tree.nodes[j].path == row_path
                                 || self.tree.nodes[j].path.strip_prefix(&row_path).is_some_and(|s| s.starts_with('/')))
-                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j)
+                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j)
                         })
                         .find(|&j| match &g_path {
                             Some(gp) => self.group_of(j).is_some_and(|g| &self.tree.nodes[g].path == gp),
@@ -348,7 +358,7 @@ impl RuntimeCore {
         let last_after = (list_end + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.is_descendant(j, root))
             .filter(|&j| {
-                self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j)
+                self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j)
                     && self.group_of(j).is_some_and(|g| self.tree.nodes[g].path == gp)
             })
             .last()
@@ -368,7 +378,7 @@ impl RuntimeCore {
                         .filter(|&j| {
                             (self.tree.nodes[j].path == row_path
                                 || self.tree.nodes[j].path.strip_prefix(&row_path).is_some_and(|s| s.starts_with('/')))
-                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j)
+                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j)
                                 && self.group_of(j).is_some_and(|g| self.tree.nodes[g].path == gp)
                         })
                         .last()
@@ -429,7 +439,7 @@ impl RuntimeCore {
                     }
                 }
                 let texts = || (i..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, i))
-                    .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j));
+                    .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j));
                 let Some(first) = texts().next() else { return };
                 let last = match self.group_of(first) {
                     Some(g) => texts().filter(|&j| self.group_of(j) == Some(g)).last().unwrap_or(first),
@@ -484,7 +494,7 @@ impl RuntimeCore {
                     SelectRequest::Range(_, byte_range) => {
                         if let Some(t) = texts.iter().find(|t| t.path == selector || crate::flight::selects(selector, &t.path, t.key.as_deref())) {
                             let target_path = t.path.clone();
-                            let content = t.spec.content.clone();
+                            let content = t.spec.content_str().to_owned();
                             let (a, b) = (
                                 floor_boundary(&content, byte_range.start),
                                 floor_boundary(&content, byte_range.end.max(byte_range.start)),
@@ -509,7 +519,7 @@ impl RuntimeCore {
                         if let Some(&first_t) = matching.first() {
                             let gp = first_t.group_path.as_deref();
                             let last_t = match gp {
-                                Some(g) => matching.iter().copied().filter(|t| t.group_path.as_deref() == Some(g)).last().unwrap_or(first_t),
+                                Some(g) => matching.iter().copied().rfind(|t| t.group_path.as_deref() == Some(g)).unwrap_or(first_t),
                                 None => first_t,
                             };
                             let (p0, p1) = (first_t.path.clone(), last_t.path.clone());

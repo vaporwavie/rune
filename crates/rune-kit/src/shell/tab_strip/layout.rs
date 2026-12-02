@@ -6,7 +6,8 @@ use std::rc::Rc;
 use rune::{Color, El, Icon, ScrollFade, ScrollSpec, Spring, col, el, row};
 
 use super::drag::{Lane, TabDragState, TearOutSpec};
-use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, tab};
+use super::group::{GroupBindCtx, PreparedGroups, TabGroupCore};
+use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
 use crate::{IconButton, Kit, Spinner};
 
 pub(super) type Wrap<'a> = Box<dyn FnOnce(El, TabDensity) -> El + 'a>;
@@ -20,6 +21,7 @@ pub(super) struct TabBindCtx<'a> {
     pub closable: bool,
     pub select_early: bool,
     pub active: bool,
+    pub window_drag: bool,
     pub scroll_key: &'a str,
     pub auto: &'a Rc<auto_scroll::View>,
 }
@@ -31,6 +33,7 @@ pub(super) trait TabBind {
     fn bind_torn_anchor(&self, place: El) -> El;
     fn bind_close_button(&self, button: IconButton, id: String, lock: f32) -> IconButton;
     fn bind_tab(&self, slot: El, ctx: TabBindCtx<'_>) -> El;
+    fn bind_group_header(&self, header: El, ctx: GroupBindCtx<'_>) -> El;
 }
 
 pub(super) struct TabItemCore<'a> {
@@ -45,6 +48,7 @@ pub(super) struct TabItemCore<'a> {
     pub marked: bool,
     pub pulse_seq: u32,
     pub editor: Option<El>,
+    pub window_drag: bool,
     pub wrap: Option<Wrap<'a>>,
 }
 
@@ -62,9 +66,18 @@ impl<'a> TabItemCore<'a> {
             marked: false,
             pulse_seq: 0,
             editor: None,
+            window_drag: false,
             wrap: None,
         }
     }
+}
+
+/// A [`TabBreak`](super::TabBreak): what stands before tab `before` and is not a tab.
+pub(super) struct TabBreakCore {
+    pub key: String,
+    pub before: usize,
+    pub el: El,
+    pub length: f32,
 }
 
 /// What every tab of one strip shares while it builds.
@@ -108,6 +121,8 @@ pub(super) struct TabStripCore<'a> {
     pub orientation: TabOrientation,
     pub items: Vec<TabItemCore<'a>>,
     pub lazy: Option<(Vec<TabSlot<'a>>, Build<'a>)>,
+    pub breaks: Vec<TabBreakCore>,
+    pub groups: Vec<TabGroupCore>,
     pub active: Option<&'a str>,
     pub viewport: Option<f32>,
     pub overflow: Option<TabOverflow>,
@@ -136,6 +151,8 @@ impl<'a> TabStripCore<'a> {
             orientation,
             items: Vec::new(),
             lazy: None,
+            breaks: Vec::new(),
+            groups: Vec::new(),
             active: None,
             viewport: None,
             overflow: None,
@@ -174,12 +191,41 @@ impl<'a> TabStripCore<'a> {
         let count = slots.len();
         let pinned = slots.iter().filter(|t| t.pinned).count();
         let mut drag = self.drag.take().unwrap_or_default();
+        // The breaks in the strip's order, each before a tab that exists or after the last.
+        let mut breaks = std::mem::take(&mut self.breaks);
+        for b in &mut breaks {
+            b.before = b.before.min(count);
+        }
+        breaks.sort_by_key(|b| b.before);
+        // A break's length along the strip with the gaps it brings: one more gap in a horizontal
+        // row; down a sidebar the tabs reach half the gap toward it and it pads the other half,
+        // on each side something stands on.
+        let last_break = breaks.len().saturating_sub(1);
+        let pads: Vec<[f32; 2]> = breaks
+            .iter()
+            .enumerate()
+            .map(|(n, b)| if vertical { [if n > 0 || b.before > 0 { gap / 2.0 } else { 0.0 }, if n < last_break || b.before < count { gap / 2.0 } else { 0.0 }] } else { [0.0, gap] })
+            .collect();
+        // Which tabs a break stands before (at `count`: after the last tab), and the room they take.
+        let mut broken = vec![false; count + 1];
+        let mut room = vec![0.0f32; count + 1];
+        for (b, pad) in breaks.iter().zip(&pads) {
+            broken[b.before] = true;
+            room[b.before] += pad[0] + b.length + pad[1];
+        }
+        let prepared = PreparedGroups::prepare(std::mem::take(&mut self.groups), &slots, pinned, gap, vertical, &broken);
+        for (r, hr) in room.iter_mut().zip(&prepared.header_room) {
+            *r += *hr;
+        }
+        let visible_unpinned = (pinned..count).filter(|&i| !prepared.hidden[i]).count();
         let trailing = if self.trailing.is_some() { self.trailing_width + gap } else { 0.0 };
+        // What a horizontal strip's tabs don't share: the trailing action, breaks, and group headers.
+        let taken = trailing + room.iter().sum::<f32>();
         // A tab coming in from another strip takes its share already, so it lands in its gap as is.
         let incoming = usize::from(drag.incoming().is_some());
         let (tab_w, pinned_w) = match overflow {
             TabOverflow::ShrinkThenScroll { max_width, pinned_width, min_width, .. } => {
-                let w = self.viewport.map_or(max_width.max(min_width), |v| overflow.tab_width(v - trailing, count - pinned + incoming, pinned, gap));
+                let w = self.viewport.map_or(max_width.max(min_width), |v| overflow.tab_width(v - taken, visible_unpinned + incoming, pinned, gap));
                 (drag.width_lock.map_or(w, |l| l.max(min_width)), pinned_width)
             }
             TabOverflow::Scroll { .. } => (f32::INFINITY, f32::INFINITY),
@@ -191,11 +237,16 @@ impl<'a> TabStripCore<'a> {
             (false, false) => tab_w + gap,
             (true, _) => (if two_line { two_line_height } else { self.row_height }) + gap,
         };
-        let pitches: Vec<f32> = slots.iter().map(|t| pitch(t.pinned, t.two_line)).collect();
+        let pitches: Vec<f32> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, t)| if prepared.hidden[i] { 0.0 } else { pitch(t.pinned, t.two_line) })
+            .collect();
+        let group_layout = prepared.layout(&pitches, pinned, &broken, gap, self.tear);
         let auto = auto_scroll::view(&format!("{}-scroll", self.key));
         let mut landing = None;
         if let Some(point) = drag.incoming() {
-            let slot = landing_slot(&pitches, pinned, point, &auto, vertical);
+            let slot = landing_slot(&pitches, &room, pinned, point, &auto, vertical);
             landing = Some(slot);
             drag.open_gap(slot, pitch(false, false));
         }
@@ -235,7 +286,9 @@ impl<'a> TabStripCore<'a> {
             let mut start = 0.0;
             let mut built: Vec<bool> = pitches
                 .iter()
-                .map(|p| {
+                .zip(&room)
+                .map(|(p, before)| {
+                    start += before;
                     let near = start < hi && start + p > lo;
                     start += p;
                     near
@@ -243,7 +296,14 @@ impl<'a> TabStripCore<'a> {
                 .collect();
             let keep = [Some(0), Some(count - 1), slots.iter().position(|t| active == Some(t.id.as_ref())), st.drag.dragging()];
             let near_landing = landing.map(|s| [s.checked_sub(1), Some(s)]).unwrap_or_default();
-            for i in keep.into_iter().chain(near_landing).flatten().chain(slots.iter().enumerate().filter(|(_, t)| t.keep || t.pinned).map(|(i, _)| i)) {
+            let dragged_group = st.drag.dragging_group_range().into_iter().flatten();
+            for i in keep
+                .into_iter()
+                .chain(near_landing)
+                .flatten()
+                .chain(dragged_group)
+                .chain(slots.iter().enumerate().filter(|(_, t)| t.keep || t.pinned).map(|(i, _)| i))
+            {
                 if let Some(b) = built.get_mut(i) {
                     *b = true;
                 }
@@ -267,10 +327,63 @@ impl<'a> TabStripCore<'a> {
                 el.w(len - gap).h(st.row_height)
             });
         };
+        let group_colors: Vec<Option<Color>> = prepared.groups.iter().map(|g| g.color).collect();
+        let mut group_starts = vec![false; count + 1];
+        for g in &prepared.groups {
+            group_starts[g.range.start] = true;
+        }
+        let mut has_after = vec![false; count];
+        let mut seen_after = broken[count] || group_starts[count];
+        for i in (0..count).rev() {
+            has_after[i] = seen_after;
+            if !prepared.hidden[i] || broken[i] || group_starts[i] {
+                seen_after = true;
+            }
+        }
+        // The breaks, each wrapped to carry its gaps and to follow the tabs after a torn-out one.
+        let mut pending = breaks.into_iter().zip(pads).peekable();
+        let mut pending_groups = prepared
+            .groups
+            .into_iter()
+            .zip(prepared.pads)
+            .zip(group_layout.lanes)
+            .peekable();
+        let mut prev_visible_tab: Option<usize> = None;
+        let mut prev_was_tab = false;
+        let mut group_ghost_header: Option<El> = None;
+        let mut group_ghost_members: Vec<El> = Vec::new();
+        let mut place_breaks = |tabs: &mut Vec<El>, upto: usize, prev_was_tab: &mut bool| {
+            while let Some((b, pad)) = pending.next_if(|(b, _)| b.before <= upto) {
+                let shift = st.drag.break_shift(b.before, vertical);
+                let wrap = el().key(format!("{}-break-{}", st.list_key, b.key)).motion(rune_motion::motion::REFLOW).offset(shift[0], shift[1]).child(b.el);
+                tabs.push(if vertical { wrap.w_full().pt(pad[0]).pb(pad[1]) } else { wrap });
+                *prev_was_tab = false;
+            }
+        };
+        let mut place_groups = |tabs: &mut Vec<El>, upto: usize, prev_was_tab: &mut bool, ghost_header: &mut Option<El>| {
+            while let Some(((g, pad), lane)) = pending_groups.next_if(|((g, _), _)| g.range.start <= upto) {
+                let (header, gh) = group::build_header(g, pad, lane, vertical, &st, bind, k);
+                if gh.is_some() {
+                    *ghost_header = gh;
+                }
+                tabs.push(header);
+                *prev_was_tab = false;
+            }
+        };
         for i in 0..count {
+            if broken[i] || group_starts[i] {
+                space(&mut tabs, &mut run, i);
+                place_breaks(&mut tabs, i, &mut prev_was_tab);
+                place_groups(&mut tabs, i, &mut prev_was_tab, &mut group_ghost_header);
+            }
+            if prepared.hidden[i] {
+                continue;
+            }
             if shown.as_ref().is_some_and(|b| !b[i]) {
                 let (from, len) = run.unwrap_or((i, 0.0));
                 run = Some((from, len + pitches[i]));
+                prev_visible_tab = Some(i);
+                prev_was_tab = true;
                 continue;
             }
             space(&mut tabs, &mut run, i);
@@ -278,22 +391,43 @@ impl<'a> TabStripCore<'a> {
             let pin = slots[i].pinned;
             let width = (!vertical).then_some(if pin { pinned_w } else { tab_w });
             let (lo, hi) = if pin { (0, pinned) } else { (pinned, count) };
+            // A single-tab drag stops at breaks and group boundaries: tabs inside a group stay
+            // inside their group, and ungrouped tabs stay outside groups.
+            let barrier = |j: usize| broken[j] || prepared.boundaries[j];
+            let lo = (lo..=i).rev().find(|&j| barrier(j)).unwrap_or(lo);
+            let hi = (i + 1..hi).find(|&j| barrier(j)).unwrap_or(hi);
+            let owning_group = prepared.tab_group[i];
             let at = tab::Place {
                 index: i,
                 lane: Lane { index: i, lo, hi, pitch: pitches[i], pinned: pin, tear },
+                unit: group_layout.tab_unit[i],
+                in_group: owning_group.is_some(),
+                group_accent: owning_group.and_then(|gi| group_colors[gi]),
                 width,
                 density: if pin { TabDensity::IconOnly } else { width.map_or(TabDensity::Full, TabOverflow::density_for) },
                 active: quiet(i),
-                separator: !vertical && i > 0 && !quiet(i) && !quiet(i - 1),
+                separator: !vertical && prev_was_tab && !quiet(i) && prev_visible_tab.is_some_and(|p| !quiet(p)),
+                reach: [!tabs.is_empty() || run.is_some(), has_after[i]],
             };
-            let (tab, ghost) = tab::build(item, at, (i > 0).then(|| slots[i - 1].id.as_ref()), &st, bind, k);
-            if let (Some(layer), Some(ghost)) = (layer.as_deref_mut(), ghost) {
-                layer.push(ghost);
+            let (tab, ghost) = tab::build(item, at, prev_visible_tab.map(|p| slots[p].id.as_ref()), &st, bind, k);
+            if let Some(ghost) = ghost {
+                if st.drag.torn_group_offset().is_some() {
+                    group_ghost_members.push(ghost);
+                } else if let Some(layer) = layer.as_deref_mut() {
+                    layer.push(ghost);
+                }
             }
             at_child[i] = Some(tabs.len());
             tabs.push(tab);
+            prev_visible_tab = Some(i);
+            prev_was_tab = true;
         }
         space(&mut tabs, &mut run, count);
+        place_breaks(&mut tabs, count, &mut prev_was_tab);
+        place_groups(&mut tabs, count, &mut prev_was_tab, &mut group_ghost_header);
+        if let (Some(layer), Some(header), Some(offset)) = (layer, group_ghost_header, st.drag.torn_group_offset()) {
+            layer.push(group::build_ghost(header, group_ghost_members, offset, vertical, &st, k));
+        }
         // The incoming tab's place: an empty slot its own length, which the tabs after it make
         // room for on the reorder spring and the tab takes when it's let go.
         if let Some((slot, pitch)) = st.drag.gap() {
@@ -342,11 +476,15 @@ fn band(list_key: &str, scroll_key: &str, vertical: bool, step: f32, fallback: f
 /// The slot a tab dragged in from another strip lands in at `point` (view points): after each
 /// unpinned tab whose middle the point has passed, measured with each tab's own length (`pitches`)
 /// from where the strip's viewport drew and how far it has scrolled.
-fn landing_slot(pitches: &[f32], pinned: usize, point: [f32; 2], auto: &auto_scroll::View, vertical: bool) -> usize {
+fn landing_slot(pitches: &[f32], room: &[f32], pinned: usize, point: [f32; 2], auto: &auto_scroll::View, vertical: bool) -> usize {
     let a = usize::from(vertical);
     let along = point[a] - auto_scroll::rect(auto)[a] + auto_scroll::offset(auto, vertical);
     let mut start = 0.0;
-    for (i, pitch) in pitches.iter().enumerate() {
+    for (i, &pitch) in pitches.iter().enumerate() {
+        start += room[i];
+        if pitch == 0.0 {
+            continue;
+        }
         if i >= pinned && along < start + pitch / 2.0 {
             return i;
         }

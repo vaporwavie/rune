@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::app::SharedCore;
-use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 
@@ -11,110 +10,102 @@ use super::*;
 
 #[path = "headless/app.rs"]
 mod app;
+#[path = "headless/capture.rs"]
+mod capture;
 #[path = "headless/frame.rs"]
 mod frame;
-use app::{HeadlessApp, TypedHeadlessApp};
-pub(in crate::tooling) use frame::{step_window_frame, take_window_frame};
-use frame::{FrameShot, HeadlessFrame, HeadlessLoop};
+#[path = "headless/shared.rs"]
+mod shared;
+#[path = "headless/windows.rs"]
+mod windows;
+#[cfg(test)]
+use app::HeadlessApp;
+use capture::{OutputSink, rebind_capture_target, report_run_summary};
+use frame::{HeadlessFrame, HeadlessLoop};
+pub(crate) use windows::{HostedWindow, OpenedGuard};
+use windows::{WindowPool, await_key_in_pool, fire_in_pool};
 
 #[cfg(test)]
 pub(crate) use crate::render::surface_alpha::straight_alpha;
 
-struct HeadlessPrep {
-    source: Option<Value>,
-    script: Vec<Ev>,
-    timeline: Timeline,
-    scale: f32,
-    size: (f32, f32),
-    dark: bool,
-    writer: crate::tooling::record::Writer,
-}
+#[derive(Clone, Default)]
+pub(crate) struct HeadlessWake(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
 
-impl HeadlessPrep {
-    fn begin(args: &Args, spec_size: (f32, f32)) -> Self {
-        #[cfg(all(windows, feature = "frame-profile"))]
-        let _ = crate::frame::host_clock::cycles_per_ns();
-        crate::tooling::interaction::gate::headless();
-        let source = read_script(args);
-        let script = source.as_ref().map(load_script).unwrap_or_default();
-        let timeline = Timeline::of(args, &script).unwrap_or_else(|e| die(&e));
-        let scale = args.scale.unwrap_or(2.0);
-        let size = args.size.unwrap_or(spec_size);
-        // Check the encoder before app initialization or GPU work.
-        let mut writer = crate::tooling::record::Writer::new(((size.0 * scale).round() as u32, (size.1 * scale).round() as u32));
-        if let Some(path) = &args.video {
-            writer.video(path, timeline.fps).unwrap_or_else(|e| die(&e));
-        }
-        crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun {
-            script: args.script.clone(),
-            events: script.iter().map(Ev::public).collect(),
-            scale,
-            fps: timeline.fps,
-            size,
-            start: timeline.start_frame as f64 * timeline.dt,
-            frames: timeline.frames,
-            end: timeline.last_frame as f64 * timeline.dt,
-            desktop: None,
-            windows: Default::default(),
-        });
-        let dark = args.theme.as_deref() != Some("light");
-        Self { source, script, timeline, scale, size, dark, writer }
+impl HeadlessWake {
+    pub(super) fn waker(&self) -> crate::runtime::Waker {
+        let inner = self.0.clone();
+        Arc::new(move || {
+            let (lock, cvar) = &*inner;
+            if let Ok(mut notified) = lock.lock() {
+                *notified = true;
+                cvar.notify_one();
+            }
+        })
     }
-}
 
-struct HeadlessConfig {
-    launched: Instant,
-    state_ms: f64,
-    args: Args,
-    transparent: bool,
-    chrome: Chrome,
-    titlebar: Option<crate::Titlebar>,
-    fit_height: bool,
-    app_options: crate::WindowOptions,
-    min_size: Option<(f32, f32)>,
-    on_ready: Option<crate::app::OnWindow>,
-    on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
-    shared_core: Arc<SharedCore>,
-    shortcuts_core: Arc<crate::shortcuts::HubCore>,
-    shortcuts: crate::shortcuts::Guard,
-    menus: crate::native_menu::MenuGuard,
+    /// Waits up to `dur` for a wake notification, returning `true` when woken by a
+    /// notification (including one already pending) and `false` on timeout or a zero wait
+    /// with no pending notification.
+    pub(super) fn wait_timeout(&self, dur: std::time::Duration) -> bool {
+        let (lock, cvar) = &*self.0;
+        let Ok(mut notified) = lock.lock() else { return false };
+        if *notified {
+            *notified = false;
+            return true;
+        }
+        if dur.is_zero() {
+            return false;
+        }
+        let Ok((mut guard, _)) = cvar.wait_timeout(notified, dur) else { return false };
+        std::mem::replace(&mut *guard, false)
+    }
 }
 
 fn wait_for_profiler() -> Instant {
     // RUNE_HEADLESS_WAIT=SECS holds the run before it starts, so a sampling profiler can attach.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(secs) = rune_core::env::var("RUNE_HEADLESS_WAIT").and_then(|s| s.parse::<f64>().ok()) {
-        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+    if let Some(wait) = rune_core::env::var("RUNE_HEADLESS_WAIT").and_then(|s| s.parse::<f64>().ok()).and_then(|secs| std::time::Duration::try_from_secs_f64(secs).ok()) {
+        std::thread::sleep(wait);
     }
     crate::time::now()
 }
 
-fn single_window_list_only(args: &Args) -> bool {
-    if args.list_windows { println!("main"); return true; }
-    if args.window.as_deref().is_some_and(|key| key != "main") {
-        die("no such window; this app has only 'main'");
-    }
-    false
-}
-
-fn try_headless_multi(main: crate::AnyWindowSpec, windows: Vec<crate::AnyWindowSpec>, args: Args, accessory: bool) -> Result<(), String> {
+fn try_headless_multi(main: crate::AnyWindowSpec, windows: Vec<crate::AnyWindowSpec>, args: Args, accessory: bool) -> Result<(), StartError> {
     let displays = desktop(&args, read_script(&args).as_ref()).displays();
+    crate::window::displays::reset();
+    crate::window::displays::remember(&displays);
     headless_window(std::iter::once(main).chain(windows).collect(), &displays, args, crate::RunOptions { accessory })
 }
 
 pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
-    started(try_headless(app, args));
+    #[cfg(test)]
+    if let Err(error) = try_headless(app, args) {
+        panic!("{}", error.message());
+    }
+    #[cfg(not(test))]
+    finish_start(try_headless(app, args));
 }
 
-/// `headless`, returning the error when a window whose own arguments aren't headless can't open
-/// or when `--html` fails to read its template or write its output.
-pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), String> {
+/// `headless`, returning the error when GPU/renderer setup fails, when a window whose own
+/// arguments aren't headless can't open, or when `--html` fails to read its template or write.
+pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), StartError> {
     crate::render::discard_prewarm();
+    let _opened = OpenedGuard::new();
     if app.windows.is_empty() && args.desktop.is_none() {
-        if single_window_list_only(&args) { return Ok(()); }
         let scale = args.scale.unwrap_or(2.0);
+        let displays = desktop(&args, read_script(&args).as_ref()).displays();
+        crate::window::displays::reset();
+        crate::window::displays::remember(&displays);
+        if args.list_windows {
+            if args.scene.is_some() {
+                let main = crate::WindowSpec::from_app("main", app).into();
+                return list_windows_with_scene(vec![main], &args, scale);
+            }
+            println!("main");
+            return Ok(());
+        }
         let options = app.window_options.clone();
-        return headless_window_spec(app, options, args, scale);
+        return headless_window_spec_keyed("main".into(), app, options, None, false, args, scale);
     }
     let windows = std::mem::take(&mut app.windows);
     let accessory = app.accessory;
@@ -122,163 +113,260 @@ pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) 
     try_headless_multi(main, windows, args, accessory)
 }
 
-pub(crate) fn headless_window_spec<S: 'static>(mut app: crate::app::App<S>, options: crate::WindowOptions, args: Args, scale: f32) -> Result<(), String> {
-    if let Some((w, h)) = options.physical_size {
-        app.spec.size = (w as f32 / scale, h as f32 / scale);
+pub(crate) fn headless_window_spec_keyed<S: 'static>(
+    key: String,
+    mut app: crate::app::App<S>,
+    options: crate::WindowOptions,
+    handle: Option<crate::WindowHandle>,
+    secondary: bool,
+    args: Args,
+    scale: f32,
+) -> Result<(), StartError> {
+    let _opened = OpenedGuard::new();
+    let target_is_self = args.window.as_deref().is_none_or(|k| k == key);
+    if target_is_self {
+        if let Some((w, h)) = options.physical_size {
+            app.spec.size = (w as f32 / scale, h as f32 / scale);
+        }
+        if args.html.is_some() {
+            return crate::tooling::html::export(app, &args).map_err(StartError::Window);
+        }
+        if args.list_scenes {
+            for (n, _) in app.spec.scenes { println!("{n}"); }
+            return Ok(());
+        }
+        #[cfg(feature = "hot")]
+        if args.snap_on_patch.is_some() {
+            crate::hot::snap_window(app, args);
+            return Ok(());
+        }
+    } else if args.html.is_some() || args.list_scenes {
+        return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
     }
-    if args.html.is_some() {
-        return crate::tooling::html::export(app, &args);
+    let initial_size = args.size.unwrap_or(app.spec.size);
+    run_headless_pool(args, scale, initial_size, move |args, scale, dark, wake| {
+        vec![HostedWindow::from_app(key, app, options, handle, secondary, args, target_is_self, true, scale, dark, wake)]
+    })
+    .map_err(StartError::Headless)
+}
+
+/// Runs a headless session with one or more initial windows when `--window KEY` is waiting for
+/// a window opened dynamically via `rune::open_window`.
+pub(crate) fn run_headless_windows(windows: Vec<crate::AnyWindowSpec>, args: Args, scale: f32) -> Result<(), StartError> {
+    let _opened = OpenedGuard::new();
+    if args.html.is_some() || args.list_scenes {
+        return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
     }
-    let transparent = options.transparent;
-    app.window_options = options;
-    headless_configured(app, args, transparent);
+    let initial_size = args.size.unwrap_or((800.0, 600.0));
+    run_headless_pool(args, scale, initial_size, move |args, scale, dark, wake| {
+        windows
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| w.into_headless(args, false, i == 0, scale, dark, wake.clone()))
+            .collect()
+    })
+    .map_err(StartError::Headless)
+}
+
+/// Runs a headless session hosting all initial windows together when one or more windows share
+/// app state `S`, selecting `selected_index` as the capture target.
+pub(crate) fn run_headless_windows_selected(
+    windows: Vec<crate::AnyWindowSpec>,
+    selected_index: usize,
+    args: Args,
+    scale: f32,
+) -> Result<(), StartError> {
+    let _opened = OpenedGuard::new();
+    let initial_size = args.size.unwrap_or((800.0, 600.0));
+    let scene_index = if windows.get(selected_index).is_some_and(crate::AnyWindowSpec::is_shared) {
+        0
+    } else {
+        selected_index
+    };
+    run_headless_pool(args, scale, initial_size, move |args, scale, dark, wake| {
+        windows
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| {
+                w.into_headless(args, i == selected_index, i == scene_index, scale, dark, wake.clone())
+            })
+            .collect()
+    })
+    .map_err(StartError::Headless)
+}
+
+/// Lists static window keys plus any windows opened by `--scene` on window 0.
+pub(crate) fn list_windows_with_scene(windows: Vec<crate::AnyWindowSpec>, args: &Args, scale: f32) -> Result<(), StartError> {
+    let _opened = OpenedGuard::new();
+    let source = read_script(args);
+    let desktop = desktop(args, source.as_ref());
+    let dark = args.theme.as_deref() != Some("light");
+    let wake = HeadlessWake::default();
+    let hosted: Vec<HostedWindow> = windows
+        .into_iter()
+        .enumerate()
+        .map(|(i, w)| w.into_headless(args, false, i == 0, scale, dark, wake.clone()))
+        .collect();
+    let pool = WindowPool::new(hosted, args, &desktop, scale, dark, wake);
+    for w in &pool.windows {
+        println!("{}", w.key);
+    }
     Ok(())
 }
 
-pub(crate) fn headless_configured<S: 'static>(mut app: crate::app::App<S>, args: Args, transparent: bool) {
-    let launched = wait_for_profiler();
-    if args.list_scenes {
-        for (n, _) in app.spec.scenes { println!("{n}"); }
-        return;
+#[cfg(test)]
+pub(crate) fn headless_configured<S: 'static>(app: crate::app::App<S>, args: Args, transparent: bool) {
+    let options = crate::WindowOptions { transparent, ..app.window_options.clone() };
+    let scale = args.scale.unwrap_or(2.0);
+    if let Err(error) = headless_window_spec_keyed("main".into(), app, options, None, false, args, scale) {
+        panic!("{}", error.message());
     }
-    #[cfg(feature = "hot")]
-    if args.snap_on_patch.is_some() {
-        return crate::hot::snap_window(app, args);
-    }
-    let prep = HeadlessPrep::begin(&args, app.spec.size);
-    let (chrome, titlebar, fit_height) = (app.chrome, app.titlebar, app.fit_content_height);
-    let app_options = app.window_options.clone();
-    let comp = app.compositor.take();
-    let (on_reopen, on_open_url) = (app.on_reopen, app.on_open_url);
-    let on_ready = app.on_ready.take();
-    let on_frame_encoded = app.on_frame_encoded.take();
-    let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-    let (spec, state, shared, runtime) = app.into_parts(args.scene.as_deref());
-    let shortcuts = crate::shortcuts::Guard::attach(&shared, Arc::new(|| {}), true, false);
-    let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-    let state_ms = launched.elapsed().as_secs_f64() * 1000.0;
-    let mut rt = runtime_for(&spec, state, prep.size, Env::new(prep.dark, prep.scale), Arc::new(|| {}));
-    if let Some(attach) = attach_playground {
-        attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), false);
-    }
-    rt.configure(runtime);
-    let config = HeadlessConfig {
-        launched, state_ms, args, transparent, chrome, titlebar, fit_height, app_options,
-        min_size: spec.min_size, on_ready, on_frame_encoded,
-        shared_core: shared.core.clone(), shortcuts_core: shared.shortcuts.core.clone(), shortcuts, menus,
-    };
-    let mut typed = TypedHeadlessApp { rt, shared, comp, on_reopen, on_open_url };
-    run_headless(prep, config, &mut typed);
 }
 
-fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn HeadlessApp) {
-    let HeadlessPrep { source, script, timeline, scale, size, dark, mut writer } = prep;
-    let HeadlessConfig {
-        launched, state_ms, args, transparent, chrome, titlebar, fit_height, app_options,
-        min_size, on_ready, on_frame_encoded, shared_core, shortcuts_core, shortcuts, mut menus,
-    } = config;
-    // A `--realtime` run stands in for a window, so it starts the app's live work as one does.
-    let mut on_ready = on_ready.filter(|_| args.realtime);
-    let mut reports = crate::frame::encoded::FrameReports::new(on_frame_encoded, Some("main"));
-    app.rt_mut().headless_chrome(chrome, titlebar, app_options.borderless);
-    app.rt_mut().transparent = transparent;
-    app.rt_mut().host.fit_height = fit_height;
-    if let Some(bars) = args.scroll_bars { app.rt_mut().set_system_scroll_bars(bars); }
-    // Only limits the app set: the canvas opens at any size, below the default minimum too.
-    let limits = (app_options.min_size.or(min_size).unwrap_or((0.0, 0.0)), app_options.max_size);
-    if fit_height {
-        let height = crate::window::frame::clamp_size((size.0, app.content_height()), limits.0, limits.1).1;
-        app.rt_mut().set_viewport((size.0, height), scale);
+fn publish_run(args: &Args, script: &[Ev], timeline: &Timeline, scale: f32, size: (f32, f32)) {
+    crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun {
+        script: args.script.clone(),
+        events: script.iter().map(Ev::public).collect(),
+        scale,
+        fps: timeline.fps,
+        size,
+        start: timeline.start_frame as f64 * timeline.dt,
+        frames: timeline.frames,
+        end: timeline.last_frame as f64 * timeline.dt,
+        desktop: None,
+        windows: Default::default(),
+    });
+}
+
+fn dims_px(size: (f32, f32), scale: f32) -> (u32, u32) {
+    (((size.0 * scale).round() as u32).max(1), ((size.1 * scale).round() as u32).max(1))
+}
+
+fn run_headless_pool(
+    args: Args,
+    scale: f32,
+    fallback_size: (f32, f32),
+    build_initial: impl FnOnce(&Args, f32, bool, HeadlessWake) -> Vec<HostedWindow>,
+) -> Result<(), String> {
+    let launched = wait_for_profiler();
+    #[cfg(all(windows, feature = "frame-profile"))]
+    let _ = crate::frame::host_clock::cycles_per_ns();
+    crate::tooling::interaction::gate::headless();
+    let source = read_script(&args);
+    let script = source.as_ref().map(load_script).unwrap_or_default();
+    let timeline = Timeline::of(&args, &script).unwrap_or_else(|e| die(&e));
+    let dark = args.theme.as_deref() != Some("light");
+    if let Some(path) = &args.video {
+        crate::tooling::record::Container::of(path)?;
     }
-    if args.tree.is_some() { app.rt_mut().commit.enable_key_warnings(); }
-    let has_comp = app.has_compositor();
-    app.rt_mut().track_marks = has_comp;
-    let runtime_ms = launched.elapsed().as_secs_f64() * 1000.0 - state_ms;
+    publish_run(&args, &script, &timeline, scale, fallback_size);
 
     let desktop = desktop(&args, source.as_ref());
-    let opened = desktop.open_at(app_options.position, size);
-    app.rt_mut().set_window_origin((opened[0], opened[1]));
-    let Timeline { fps, dt, start_frame, frames, snap_frame, last_frame } = timeline;
-    reports.set_refresh(Some(fps));
+    let wake = HeadlessWake::default();
+    let initial = build_initial(&args, scale, dark, wake.clone());
+    let state_ms = launched.elapsed().as_secs_f64() * 1000.0;
+    let mut pool = WindowPool::new(initial, &args, &desktop, scale, dark, wake.clone());
+    let runtime_ms = launched.elapsed().as_secs_f64() * 1000.0 - state_ms;
 
+    let size = pool.capture.map_or(fallback_size, |i| pool.windows[i].size);
+    if size != fallback_size {
+        publish_run(&args, &script, &timeline, scale, size);
+    }
+    let (wp, hp) = dims_px(size, scale);
+    let mut writer = crate::tooling::record::Writer::new((wp, hp));
+    if pool.capture.is_some() && let Some(path) = &args.video {
+        writer.video(path, timeline.fps).unwrap_or_else(|e| die(&e));
+    }
+
+    let Timeline { fps, dt, start_frame, frames, snap_frame, ref tree_frames, last_frame } = timeline;
     let t0 = crate::time::now();
-    let features = app.compositor_features();
-    let gpu = Gpu::try_with_features(Gpu::instance_for(features), None, features).unwrap_or_else(|e| die(&e));
-    let srgb_blend = app.rt().srgb_blend();
-    let target_format = if srgb_blend { OFFSCREEN_FORMAT.remove_srgb_suffix() } else { OFFSCREEN_FORMAT };
-    let mut renderer = Renderer::new(&gpu.device, target_format);
+    let features = pool.compositor_features();
+    let cap_win = pool.capture.map(|i| &pool.windows[i]);
+    let srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
+    let transparent = cap_win.is_some_and(|w| w.transparent);
+    let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
+    let (gpu, mut renderer) = match pool.take_initial_gpu() {
+        Some(gpu) => {
+            if gpu.is_lost() {
+                return Err("the provided GPU device was lost before headless rendering started".into());
+            }
+            let renderer = Renderer::try_new_classified(&gpu.device, target_format).map_err(|e| e.message)?;
+            (gpu, renderer)
+        }
+        None => {
+            let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+                Renderer::try_new_classified(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)
+            }).map_err(|e| e.message)?;
+            (Arc::new(gpu), renderer)
+        }
+    };
+    renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(srgb_blend);
-    renderer.attach_text(&mut app.rt_mut().text.atlas);
-    let (wp, hp) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);
+    if let Some(cap) = pool.capture {
+        renderer.attach_text(&mut pool.windows[cap].app.rt_mut().text.atlas);
+    }
     let target = Offscreen::with_format(&gpu.device, wp, hp, target_format);
     let readback = crate::tooling::record::Readback::new(&gpu.device, &target, crate::tooling::record::DEPTH);
     let alpha = transparent.then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (wp, hp)));
-    let overlay = (args.keys.is_some() || args.pointer).then(|| {
+    let overlay = if args.keys.is_some() || args.pointer {
         let mut ov = crate::input::keycaps::Overlay::new(size, scale, args.keys, args.keys_theme, args.pointer);
         ov.set_srgb_blend(srgb_blend);
-        let mut ui = Renderer::new(&gpu.device, target_format);
+        let mut ui = Renderer::try_new(&gpu.device, target_format)?;
         ui.set_srgb_blend(srgb_blend);
-        (ov, ui)
-    });
+        Some((ov, ui))
+    } else {
+        None
+    };
     let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let trace = args.trace.as_ref().map(|p| {
-        let mut trace = Trace::open(p, size, fps, scale);
-        trace.all = args.trace_all;
-        trace
-    });
-    app.rt_mut().frame.enable_trace_channels(trace.is_some());
     let gate_out = std::env::var_os("RUNE_MOTION_GATE").map(std::path::PathBuf::from);
-    let gate = gate_out.as_ref().map(|_| app.new_gate(fps as f64));
-    app.rt_mut().scene.store_mut().audit_retargets(trace.is_some());
-    let mut strip: Vec<Vec<u8>> = Vec::new();
-    let crops_px: Vec<[u32; 4]> = args.crops.iter().map(|c| c.map(|v| (v * scale).round() as u32)).collect();
+    let (mut reports, trace, gate, limits, has_comp) = if let Some(cap) = pool.capture {
+        let w = &mut pool.windows[cap];
+        let mut reports = crate::frame::encoded::FrameReports::with_presented_seq(
+            w.on_frame_encoded.take(),
+            w.observability.wants_stages(),
+            Some(&w.key),
+        );
+        reports.set_refresh(Some(fps));
+        let trace = args.trace.as_ref().map(|p| {
+            let mut trace = Trace::open(p, w.size, fps, scale);
+            trace.all = args.trace_all;
+            trace
+        });
+        w.app.rt_mut().frame.enable_trace_channels(trace.is_some());
+        w.app.rt_mut().scene.store_mut().audit_retargets(trace.is_some());
+        let gate = gate_out.as_ref().map(|_| w.app.new_gate(fps));
+        (reports, trace, gate, w.limits, w.app.has_compositor())
+    } else {
+        let mut reports = crate::frame::encoded::FrameReports::with_presented_seq(None, false, None);
+        reports.set_refresh(Some(fps));
+        (reports, None, None, ((0.0, 0.0), None), false)
+    };
+    let _ = &mut reports;
+    let mut bound_capture = pool.capture;
+
+    let crops_px = strip::crops_px(&args.crops, scale, (wp, hp)).unwrap_or_else(|e| die(&e));
     let gap = (4.0 * scale) as u32;
     let wall = crate::time::now();
     let mut next_ev = 0;
-    let mut last_down = (0.0f32, 0.0f32);
-    // Events at t = 0 find keys and hit elements in a laid-out first frame, as input reaches a
-    // real window only once it has drawn. That frame mounts the initial state with any queued
-    // updates; frame 0 then draws the events' effects.
-    let take_requests = |app: &mut dyn HeadlessApp, menus: &mut crate::native_menu::MenuGuard| {
-        shortcuts.drain();
-        let requests = shared_core.take_window();
-        menus.drain();
-        let _receiving = shortcuts.receiving();
-        app.drain_updates(menus);
-        if let Some(p) = requests.position { app.rt_mut().set_window_origin(desktop.to_points(p)); }
-        requests.place
-    };
-    let mut frames_written = 0usize;
     let has_video = writer.has_video();
     let snap_crop = std::cell::Cell::new(None::<[u32; 4]>);
-    let cpu_boot = std::cell::RefCell::new(args.cpu_boot.clone().map(|dir| crate::render::cpu_boot::tool::Tool::new(dir, args.cpu_boot_threads, gpu.adapter.get_info().vendor)));
-    // Finished readbacks, in frame order.
-    let mut deliver = |FrameShot { shot, chrome }: FrameShot, mut px: Vec<u8>| {
-        if shot.snap && let Some(tool) = cpu_boot.borrow_mut().as_mut() { tool.gpu(&px, (wp, hp)); }
-        if let Some(chrome) = chrome
-            && let Some(lights) = chrome.traffic_light_rects_in(size.0, crate::labels::rtl())
-        {
-            paint_traffic_lights(&mut px, wp, hp, scale, &lights);
-        }
-        if shot.dump {
-            if args.strip.is_some() {
-                strip.push(tile(&px, wp, hp, &crops_px, gap));
-            }
-            if let Some(dir) = &args.out {
-                writer.png(dir.join(format!("frame_{:04}.png", shot.k - start_frame)), px.clone()).unwrap_or_else(|e| die(&e));
-            }
-        }
-        if shot.snap && let (Some(path), Some(r)) = (&args.snap, snap_crop.get()) {
-            write_png(path, r[2], r[3], &crop::crop(&px, wp, r)).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        } else if shot.snap {
-            writer.png(args.snap.clone().unwrap(), px.clone()).unwrap_or_else(|e| die(&e));
-        }
-        if shot.video {
-            frames_written += 1;
-            writer.frame(px).unwrap_or_else(|e| die(&e));
-        }
+    let cpu_boot = std::cell::RefCell::new(args.cpu_boot.clone().map(|dir| {
+        crate::render::cpu_boot::tool::Tool::new(dir, args.cpu_boot_threads, gpu.adapter.get_info().vendor)
+    }));
+    let mut sink = OutputSink {
+        args: &args,
+        scale,
+        start_frame,
+        gap,
+        writer,
+        strip: Vec::new(),
+        crops_px,
+        frames_written: 0,
+        snap_crop: &snap_crop,
+        cpu_boot: &cpu_boot,
     };
+
     let mut state = HeadlessLoop {
         launched,
         state_ms,
@@ -296,8 +384,8 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         start_frame,
         frames,
         snap_frame,
+        tree_frames: tree_frames.clone(),
         dt,
-        shared_core: &shared_core,
         desktop: &desktop,
         gpu: &gpu,
         target_format,
@@ -315,6 +403,8 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         idle: true,
         early_place: None,
         placed: None,
+        wake,
+        settle_outcome: None,
         snap_crop: &snap_crop,
         cpu_boot: &cpu_boot,
         loop_check: super::loop_check::Tally::default(),
@@ -324,52 +414,105 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         #[cfg(feature = "frame-profile")]
         profile: crate::frame::profile::Log::new(last_frame + 1),
     };
-    let mut resize_from = app.rt().window_viewport();
-    if script.iter().find(|e| !matches!(e.kind, Kind::Mark(_))).is_some_and(|e| e.t <= 1e-9) {
-        state.early_place = take_requests(app, &mut menus);
-        app.frame(0.0);
-        app.open_popup_headless();
+
+    if script.iter().find(|e| !matches!(e.kind, Kind::Mark(_) | Kind::SelectWindow(_))).is_some_and(|e| e.t <= 1e-9) {
+        if let Some(p) = pool.drain_all(&args, &desktop, 0.0, None) {
+            state.early_place = Some(p);
+        }
+        for w in &mut pool.windows {
+            w.app.frame(0.0);
+            w.app.open_popup_headless();
+        }
+        pool.drain_opened(&args, &desktop, None, false);
     }
 
     for k in 0..=last_frame {
-        #[cfg(feature = "frame-profile")]
-        let (alloc0, commits0, cpu0) = {
-            crate::frame::profile::take();
-            (procwatch::alloc::thread_allocations(), app.rt().stats.commits, crate::frame::profile::thread_cpu_mark())
-        };
         let real_t = k as f64 * dt;
         #[cfg(not(target_arch = "wasm32"))]
         if args.realtime {
-            let ahead = real_t - wall.elapsed().as_secs_f64();
-            if ahead > 0.0 { std::thread::sleep(std::time::Duration::from_secs_f64(ahead)); }
+            let deadline = std::time::Duration::try_from_secs_f64(real_t)
+                .ok()
+                .and_then(|wait| wall.checked_add(wait))
+                .unwrap_or_else(|| die(&format!("--realtime frame {k}: {real_t} s is beyond the clock")));
+            wait_realtime_tick(&state.wake, deadline, || {
+                if let Some(place) = pool.drain_all(&args, &desktop, real_t, Some(k)) {
+                    state.early_place = Some(place);
+                }
+            });
         }
-        let frame_start = crate::time::now();
+        let mut frame_start = crate::time::now();
         let script_before = next_ev;
         #[cfg(feature = "frame-profile")]
         let events0 = next_ev;
         while next_ev < script.len() && script[next_ev].t <= real_t + 1e-9 {
             let e = &script[next_ev];
             next_ev += 1;
-            if let Some(g) = state.gate.as_mut() && !matches!(e.kind, Kind::Mark(_)) { g.input("script"); }
-            let (x, y) = crate::tooling::script_point(app.rt(), e, last_down).unwrap_or_else(|msg| die(&format!("script: {msg}")));
+            if let Some(g) = state.gate.as_mut() && !matches!(e.kind, Kind::Mark(_) | Kind::AwaitKey { .. } | Kind::SelectWindow(_)) {
+                g.input("script");
+            }
+            if let Kind::SelectWindow(key) = &e.kind {
+                pool.select_window(key)?;
+                continue;
+            }
+            if let Kind::AwaitKey { key, wait_s } = &e.kind {
+                let waited = await_key_in_pool(&mut pool, &state.wake, &args, &desktop, real_t, k, key, *wait_s)
+                    .map_err(|msg| format!("script: {msg}"))?;
+                if waited {
+                    frame_start = crate::time::now();
+                }
+                continue;
+            }
+            let (target_idx, (x, y)) = pool.resolve_script_target(e).unwrap_or_else(|msg| die(&format!("script: {msg}")));
             match &e.kind {
                 Kind::Mark(name) if args.realtime => {
                     use std::io::Write as _;
                     println!("rune-mark {name} {}", e.t);
                     std::io::stdout().flush().ok();
                 }
-                Kind::Mark(_) => {}
-                // The one window always shows here.
-                Kind::Reopen => app.run_reopen(),
-                Kind::OpenUrl(url) => app.run_open_url(url),
-                Kind::Shortcut(shortcut) => shortcuts_core.fire(shortcut).unwrap_or_else(|e| die(&format!("script shortcut: {e}"))),
-                Kind::Menu(item) => menus.fire(item).unwrap_or_else(|e| die(&format!("script menu: {e}"))),
-                Kind::PopupMenu(picked) => app.resolve_popup(picked.as_deref()).unwrap_or_else(|e| die(&format!("script pop-up menu: {e}"))),
-                Kind::FileDialog(path) => app.rt_mut().resolve_file_dialog(path.clone()).unwrap_or_else(|e| die(&format!("script file dialog: {e}"))),
-                &Kind::Resize(dw, dh) => eased_input::step_resize(app.rt_mut(), &mut resize_from, (dw, dh), scale),
+                Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } => {}
+                Kind::Reopen => {
+                    for w in &mut pool.windows {
+                        if !w.finished() { w.app.run_reopen(); }
+                    }
+                }
+                Kind::Power(event) => {
+                    for w in &mut pool.windows {
+                        if !w.finished() { w.app.run_power(*event); }
+                    }
+                }
+                Kind::CloseRequest => { pool.windows[target_idx].close_requested(); }
+                Kind::QuitRequest(reason) => {
+                    let reason = reason.unwrap_or(crate::QuitReason::User);
+                    for w in &mut pool.windows {
+                        if !w.finished() && w.app.run_quit_request(reason) == crate::QuitResponse::Defer {
+                            break;
+                        }
+                    }
+                }
+                Kind::OpenUrl(url) => pool.windows[target_idx].app.run_open_url(url),
+                Kind::OpenFiles(paths) => pool.windows[target_idx].app.run_open_files(paths),
+                Kind::Shortcut(shortcut) => fire_in_pool(&pool, |w| w.shortcuts_core.fire(shortcut))
+                    .unwrap_or_else(|e| die(&format!("script shortcut: {e}"))),
+                Kind::Menu(item) => fire_in_pool(&pool, |w| w.menus.fire(item))
+                    .unwrap_or_else(|e| die(&format!("script menu: {e}"))),
+                Kind::PopupMenu(picked) => {
+                    let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().popup_menu().is_some()).unwrap_or(target_idx);
+                    pool.windows[i].app.resolve_popup(picked.as_deref()).unwrap_or_else(|e| die(&format!("script pop-up menu: {e}")));
+                }
+                Kind::FileDialog(path) => {
+                    let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().file_dialog().is_some()).unwrap_or(target_idx);
+                    pool.windows[i].app.rt_mut().resolve_file_dialog(path.clone()).unwrap_or_else(|e| die(&format!("script file dialog: {e}")));
+                }
+                Kind::FileDialogFiles(paths) => {
+                    let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().file_dialog().is_some()).unwrap_or(target_idx);
+                    pool.windows[i].app.rt_mut().resolve_file_dialog_files(Some(paths.clone())).unwrap_or_else(|e| die(&format!("script file dialog: {e}")));
+                }
+                &Kind::Resize(dw, dh) => {
+                    let w = &mut pool.windows[target_idx];
+                    eased_input::step_resize(w.app.rt_mut(), &mut w.resize_from, (dw, dh), scale);
+                }
                 kind => {
-                    if kind.is_down() { last_down = (x, y); }
-                    app.script_input(kind, (x, y));
+                    pool.windows[target_idx].app.script_input(kind, (x, y));
                 }
             }
             if let Some((ov, _)) = state.overlay.as_mut() {
@@ -383,93 +526,149 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                     _ => {}
                 }
             }
+            pool.drain_opened(&args, &desktop, Some(k), false);
         }
+
         // Frame 0 has drawn: a window runs `on_ready` after its first frame.
-        if k == 1 && let Some(mut ready) = on_ready.take() { ready(&crate::WindowHandle::new("main")); }
-        let requested_place = take_requests(app, &mut menus);
-        let mut host = HeadlessFrame {
-            state: &mut state,
-            app,
-            deliver: &mut deliver,
-            k,
-            real_t,
-            frame_start,
-            script_had_events: next_ev != script_before,
-            requested_place,
-            want_pixels: false,
-            first_pixels: false,
-            encoded_stamp: None,
+        let mut ran_ready = false;
+        for i in 0..pool.windows.len() {
+            let ready_now = match pool.windows[i].opened_on_frame {
+                None => k == 1,
+                Some(opened) => k == opened + 1,
+            };
+            if ready_now && pool.windows[i].on_ready.is_some() {
+                pool.windows[i].run_on_ready();
+                ran_ready = true;
+            }
+        }
+        if ran_ready {
+            pool.drain_opened(&args, &desktop, Some(k), false);
+        }
+
+        let mut requested_place = pool.drain_all(&args, &desktop, real_t, Some(k));
+        let mut bg = 0;
+        while bg < pool.windows.len() {
+            if pool.capture != Some(bg) {
+                let step = if k == 0 || pool.windows[bg].opened_on_frame == Some(k) { 0.0 } else { dt };
+                pool.windows[bg].step_background(step, real_t, scale, &desktop);
+            }
+            bg += 1;
+        }
+        if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k)) {
+            requested_place = Some(p);
+        }
+
+        if bound_capture != pool.capture
+            && let Some(cap) = pool.capture
+        {
+            rebind_capture_target(&mut state, &mut sink, &mut pool.windows[cap], &args, &script, &timeline, scale, fps, gate_out.as_ref());
+            bound_capture = Some(cap);
+        }
+
+        if let Some(cap) = pool.capture {
+            let win = &mut pool.windows[cap];
             #[cfg(feature = "frame-profile")]
-            fp_alloc0: alloc0,
-            #[cfg(feature = "frame-profile")]
-            fp_commits0: commits0,
-            #[cfg(feature = "frame-profile")]
-            fp_cpu0: cpu0,
-            #[cfg(feature = "frame-profile")]
-            fp_events: next_ev - events0,
-        };
-        crate::frame::host_step::run(&mut host);
+            let (alloc0, commits0, cpu0) = {
+                crate::frame::profile::take();
+                (procwatch::alloc::thread_allocations(), win.app.rt().stats.commits, crate::frame::profile::thread_cpu_mark())
+            };
+            let seq = state.reports.next_seq();
+            let _stage_scope = win.observability.scope_stages(seq);
+            let first_frame = k == 0 || win.opened_on_frame == Some(k);
+            let mut deliver = |shot, px| sink.deliver(shot, px);
+            let mut host = HeadlessFrame {
+                state: &mut state,
+                app: win.app.as_mut(),
+                shared_core: &win.shared_core,
+                shortcuts: &win.shortcuts,
+                menus: &mut win.menus,
+                deliver: &mut deliver,
+                k,
+                first_frame,
+                real_t,
+                frame_start,
+                script_had_events: next_ev != script_before,
+                requested_place,
+                want_pixels: false,
+                first_pixels: false,
+                encoded_stamp: None,
+                redraw_stage: crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Redraw),
+                #[cfg(feature = "frame-profile")]
+                fp_alloc0: alloc0,
+                #[cfg(feature = "frame-profile")]
+                fp_commits0: commits0,
+                #[cfg(feature = "frame-profile")]
+                fp_cpu0: cpu0,
+                #[cfg(feature = "frame-profile")]
+                fp_events: next_ev - events0,
+            };
+            crate::frame::host_step::run(&mut host);
+            win.limits = state.limits;
+            win.frame_anim = state.frame_anim;
+            win.idle = state.idle;
+            win.placed = state.placed.clone();
+            if win.app.rt_mut().take_user_close_request() {
+                win.close_requested();
+            }
+            if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k)) {
+                state.early_place = Some(p);
+            }
+            // Catch up any visible non-capture window dirtied by the capture window mutating shared `S`.
+            for _ in 0..4 {
+                let mut stepped = false;
+                let mut bg = 0;
+                while bg < pool.windows.len() {
+                    if pool.capture != Some(bg)
+                        && !pool.windows[bg].finished()
+                        && pool.windows[bg].visible()
+                        && pool.windows[bg].app.rt().needs_commit()
+                    {
+                        pool.windows[bg].step_background(0.0, real_t, scale, &desktop);
+                        stepped = true;
+                    }
+                    bg += 1;
+                }
+                if !stepped {
+                    break;
+                }
+                if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k)) {
+                    state.early_place = Some(p);
+                }
+            }
+        } else if (k == snap_frame && (args.snap.is_some() || args.tree.is_some()))
+            || tree_frames.iter().any(|&(f, _)| f == k)
+        {
+            return Err(pool.missing_window_error());
+        }
     }
-    for (shot, px) in state.readback.finish(&gpu.device) { deliver(shot, px); }
-    app.rt_mut().interaction_flush();
-    drop(deliver);
-    let written = frames_written;
-    if let Some(video) = writer.finish().unwrap_or_else(|e| die(&e)) {
+
+    if pool.capture.is_none() {
+        return Err(pool.missing_window_error());
+    }
+
+    for (shot, px) in state.readback.finish(&gpu.device) { sink.deliver(shot, px); }
+    for w in &mut pool.windows { w.app.rt_mut().interaction_flush(); }
+    let written = sink.frames_written;
+    if let Some(video) = sink.writer.finish().unwrap_or_else(|e| die(&e)) {
         eprintln!("rune: wrote {} ({written} frames at {fps} fps)", video.display());
     }
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
 
-    if let Some(p) = &args.strip { write_strip(p, &strip, (wp, hp), &crops_px, gap, args.cols); }
-    if let (Some(g), Some(p)) = (state.gate, &gate_out) {
+    if let Some(p) = &args.strip { write_strip(p, &sink.strip, (state.wp, state.hp), &sink.crops_px, gap, args.cols); }
+    if let (Some(g), Some(p)) = (state.gate.take(), &gate_out) {
         crate::motion_gate::evidence("", &g.rec, Some(p.display().to_string()));
         let text: String = crate::motion_gate::check(&g.rec).iter().map(|f| format!("{f}\n")).collect();
         std::fs::write(p, text).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
     }
 
-    if frames > 0 {
-        let wall = wall.elapsed().as_secs_f64();
-        eprintln!("rune: {} frames in {wall:.2} s wall ({:.1} frames/s)", last_frame + 1, (last_frame + 1) as f64 / wall);
+    if !report_run_summary(&mut state, &mut pool, fps, frames, last_frame, wall) {
+        std::process::exit(3);
     }
-    let loop_checked = state.loop_check.report();
-    let q = |v: &mut Vec<f64>, p: f64| {
-        v.sort_by(f64::total_cmp);
-        if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * p).round() as usize] }
-    };
-    let mut sorted = state.cpu_ms.clone();
-    #[cfg(feature = "frame-profile")]
-    state.profile.report();
-    let steady: Vec<f64> = state.cpu_ms.iter().skip(1).copied().collect();
-    let mean = if steady.is_empty() { state.cpu_ms[0] } else { steady.iter().sum::<f64>() / steady.len() as f64 };
-    eprintln!(
-        "rune: {} frames at {fps} fps, gpu init {init_ms:.1} ms, first frame {:.2} ms, frame cpu mean {mean:.3} ms p50 {:.3} p95 {:.3} max {:.3}, {} instances",
-        state.cpu_ms.len(),
-        state.cpu_ms[0],
-        q(&mut sorted, 0.5),
-        q(&mut sorted, 0.95),
-        q(&mut sorted, 1.0),
-        app.rt().instances.len()
-    );
-    let (a50, a95) = (q(&mut state.anim_ms, 0.5), q(&mut state.anim_ms, 0.95));
-    let (r50, r95) = (q(&mut state.rest_ms, 0.5), q(&mut state.rest_ms, 0.95));
-    eprintln!(
-        "rune: animating frames {} (cpu p50 {a50:.3} p95 {a95:.3} ms), at-rest frames {} (the window draws none; forced cpu p50 {r50:.3} p95 {r95:.3} ms), layout nodes {}, glyphs {}",
-        state.anim_ms.len(),
-        state.rest_ms.len(),
-        app.rt().stats.layout_nodes,
-        app.rt().stats.glyphs
-    );
-    if let Some(s) = app.compositor_summary(&gpu.device) {
-        eprintln!("{s}");
-    }
-    // A headless run opens no links (`Tx::open_url`): say which its handlers asked for.
-    for url in app.rt_mut().host.take_url_requests() {
-        eprintln!("rune: open_url {url} (headless: not opened)");
-    }
-    if !loop_checked { std::process::exit(3); }
+    Ok(())
 }
 
 /// Which frames a headless run renders and dumps.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Timeline {
     pub fps: f64,
     pub dt: f64,
@@ -477,6 +676,8 @@ pub(crate) struct Timeline {
     /// Frames dumped from `start_frame` (0 when nothing is dumped).
     pub frames: usize,
     pub snap_frame: usize,
+    /// `(frame, index)` pairs from `--tree-at`, in argument order.
+    pub tree_frames: Vec<(usize, usize)>,
     pub last_frame: usize,
 }
 
@@ -525,8 +726,13 @@ impl Timeline {
             script_end + 1.0
         });
         let snap_frame = (snap_t * fps).round() as usize;
-        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1);
-        Ok(Timeline { fps, dt, start_frame, frames, snap_frame, last_frame })
+        let tree_frames: Vec<(usize, usize)> = args.tree_at.iter().enumerate().map(|(i, spec)| {
+            let t = match spec { TreeTime::Seconds(s) => *s, TreeTime::Mark(m) => resolve(m)? };
+            Ok(((t * fps).round() as usize, i))
+        }).collect::<Result<Vec<_>, String>>()?;
+        let max_tree = tree_frames.iter().map(|&(f, _)| f).max().unwrap_or(0);
+        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1).max(max_tree);
+        Ok(Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame })
     }
 }
 
@@ -599,6 +805,39 @@ pub(super) fn traffic_light_overlaps(rt: &RuntimeCore, lights: &[[f32; 4]; 3]) -
     }).collect()
 }
 
+/// Maximum sleep interval between element checks while a keyed script event waits (`wait_s`).
+const AWAIT_KEY_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Waits up to `wait_s` wall seconds for an element with `key` to exist, pumping zero-dt frames
+/// with the clock stopped so queued updates and `poll` land deterministically. Checks `find`
+/// rather than `find_shown` so an element that exists but is clipped or scrolled out of view
+/// still reports its own visibility error in `script_point`. Returns `Ok(true)` if it waited,
+/// `Ok(false)` if the element was already present.
+#[cfg(test)]
+fn await_key(
+    app: &mut dyn HeadlessApp,
+    wake: &HeadlessWake,
+    mut pump: impl FnMut(&mut dyn HeadlessApp),
+    key: &str,
+    wait_s: f64,
+) -> Result<bool, String> {
+    if app.rt().find(key).is_some() {
+        return Ok(false);
+    }
+    let deadline = script::wait_until(crate::time::now(), wait_s)?;
+    loop {
+        pump(app);
+        if app.rt().find(key).is_some() {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(crate::time::now());
+        if remaining.is_zero() {
+            return Err(format!("no element with key {key:?} after {wait_s} s"));
+        }
+        wake.wait_timeout(remaining.min(AWAIT_KEY_POLL_STEP));
+    }
+}
+
 /// Lists visible text, icons and controls whose drawn rect comes within 4 pt of a traffic light.
 fn report_traffic_light_overlaps(rt: &RuntimeCore, lights: &[[f32; 4]; 3]) {
     let overlaps = traffic_light_overlaps(rt, lights);
@@ -607,3 +846,36 @@ fn report_traffic_light_overlaps(rt: &RuntimeCore, lights: &[[f32; 4]; 3]) {
     }
     eprintln!("rune: chrome: traffic lights at {:?}, {} overlapping elements", lights[0].map(r2), overlaps.len());
 }
+
+/// Waits until `deadline` on the wall clock for a `--realtime` frame tick, waking early on
+/// `wake` notifications to run `on_wake` (draining queued updates and requests) before waiting
+/// out whatever time remains until `deadline`.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_realtime_tick(
+    wake: &HeadlessWake,
+    deadline: Instant,
+    mut on_wake: impl FnMut(),
+) {
+    loop {
+        let remaining = deadline.saturating_duration_since(crate::time::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if wake.wait_timeout(remaining) {
+            on_wake();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "headless/await_key_tests.rs"]
+mod await_key_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/realtime_tests.rs"]
+mod realtime_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/open_window_tests.rs"]
+mod open_window_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "headless/shared_window_tests.rs"]
+mod shared_window_tests;

@@ -98,7 +98,7 @@ hash_rs_path.write_text(
     f'pub(super) const UBER_ABI_FNV64: u64 = 0x{(tmp / "abi.fnv64").read_text().strip()};\n'
     "#[cfg(all(test, target_os = \"macos\"))]\n"
     f'pub(super) const UBER_MSL_OPTIONS_FNV64: u64 = 0x{(tmp / "options.fnv64").read_text().strip()};\n'
-    "#[cfg(test)]\n"
+    "#[cfg(all(test, target_os = \"macos\"))]\n"
     f'pub(super) const UBER_MSL_BLAKE3: &str = "{msl_hash}";\n'
     "#[cfg(test)]\n"
     f"pub(super) const UBER_METALLIB_FNV64: u64 = 0x{h:016x};\n"
@@ -161,7 +161,11 @@ pathlib.Path(sys.argv[2]).write_text(
     "// precompiled pipeline's key, function, sized bindings, workgroup size and workgroup memory sizes,\n"
     "// sorted by key.\n"
     f"const SOURCES: &[&str] = &[\n{sources}];\n"
-    f"const FUNCTIONS: &[(&str, &str, &[(u32, u32)], [u32; 3], &[u32])] = &[\n{rows}];\n"
+    "/// A precompiled pipeline: its key, its function, the storage bindings whose sizes it reads,\n"
+    "/// its workgroup size and its `var<workgroup>` memory sizes.\n"
+    "type Function = (&'static str, &'static str, &'static [(u32, u32)], [u32; 3], &'static [u32]);\n"
+    "\n"
+    f"const FUNCTIONS: &[Function] = &[\n{rows}];\n"
 )
 print(f"wrote {sys.argv[2]} ({len(list(cap.glob('*.row')))} pipelines)")
 PY

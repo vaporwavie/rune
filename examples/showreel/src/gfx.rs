@@ -148,6 +148,10 @@ impl Compositor<State> for Gfx {
         true
     }
 
+    fn release_gpu(&mut self) {
+        self.fx = None;
+    }
+
     fn render(&mut self, f: &mut Frame<'_, State>) {
         let (device, queue, size) = (f.device, f.queue, f.size);
         let t = f.rt.t as f32;
@@ -180,7 +184,7 @@ impl Compositor<State> for Gfx {
         }
         let fx = &mut self.fx.as_mut().unwrap().fx;
         fx.set_srgb_blend(f.srgb_blend());
-        fx.prepare_with_slots(device, queue, &FxFrame { viewport: [size.0, size.1], scale: 1.0, layers: &layers, backdrop: None, sources: &[] }, &placements);
+        fx.prepare_with_encoder(device, queue, f.encoder, &FxFrame { viewport: [size.0, size.1], scale: 1.0, layers: &layers, backdrop: None, sources: &[] }, &placements);
         if fire {
             fx.simulate(queue, f.encoder, None);
         }

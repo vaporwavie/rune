@@ -380,9 +380,9 @@ fn link_fx_decos_scans_each_lines_end_once_and_matches_underline_edges() {
         for i in 0..n {
             src.push_str("a ");
             let start = src.len() as u32;
-            src.push_str("p");
+            src.push('p');
             let end = src.len() as u32;
-            pills.push(crate::text::PillChip { start, end, icon: None, bg: None, fg: None, bare: None });
+            pills.push(crate::text::PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -492,6 +492,7 @@ fn reference_link_decos(
                     out.push(PaintedDeco {
                         deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s },
                         ring,
+                        corners: None,
                         byte: b.saturating_sub(1),
                     });
                 }
@@ -511,6 +512,7 @@ fn reference_link_decos(
                     out.push(PaintedDeco {
                         deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 },
                         ring: None,
+                        corners: None,
                         byte: 0,
                     });
                 }
@@ -519,12 +521,13 @@ fn reference_link_decos(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn deco_snapshot(out: &[PaintedDeco]) -> Vec<([f32; 4], Color, f32, Option<(Color, f32)>, u32)> {
     out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte)).collect()
 }
 
 fn clone_decos(out: &[PaintedDeco]) -> Vec<PaintedDeco> {
-    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, byte: d.byte }).collect()
+    out.iter().map(|d| PaintedDeco { deco: d.deco, ring: d.ring, corners: d.corners, byte: d.byte }).collect()
 }
 
 #[test]
@@ -555,7 +558,7 @@ fn link_fx_decos_bg_and_underline_scans_scale_linearly_with_boxes() {
             let ps = src.len() as u32;
             src.push('p');
             let pe = src.len() as u32;
-            pills.push(crate::text::PillChip { start: ps, end: pe, icon: None, bg: None, fg: None, bare: None });
+            pills.push(crate::text::PillChip { start: ps, end: pe, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -718,15 +721,13 @@ fn link_fx_decos_matches_reference_for_split_rings_inline_code_and_overlaps() {
 
     // Exercise both single-entry (fast path) and multi-entry (indexed path), including duplicate
     // overlapping link paints that recolor a newly-pushed background/underline in place.
-    let cases = vec![
-        LinkFx(vec![(l1a as u32, l1b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 3.0, true)]),
+    let cases = [LinkFx(vec![(l1a as u32, l1b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 3.0, true)]),
         LinkFx(vec![(l2a as u32, l2b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 2.0, true)]),
         LinkFx(vec![
             (l1a as u32, l1b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 3.0, true),
             (l2a as u32, l2b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 2.0, true),
             (l2a as u32, l2b as u32, crate::text::LinkPaint::new().bg(bg_focus).ring(ring_col, 1.0).underline(Color::WHITE), 2.0, true),
-        ]),
-    ];
+        ])];
     for (idx, fx) in cases.iter().enumerate() {
         let mut got = clone_decos(&base_out);
         fx.decos(&layout, src.len(), scale, origin, &mut got);
@@ -939,3 +940,22 @@ third para";
     }
 }
 
+
+#[test]
+fn a_selectable_texts_link_shows_the_hand_unless_link_cursor_names_another_shape() {
+    use crate::Cursor;
+    fn view(plain: &bool, _: &mut Cx<bool>) -> El {
+        let t = text("read the docs before you start").key("words").selectable(true).link(Link::new(9..13, "docs"));
+        col().size(300.0, 100.0).child(if *plain { t.link_cursor(Cursor::Default) } else { t })
+    }
+    for (plain, over_link) in [(false, Cursor::Pointer), (true, Cursor::Default)] {
+        let mut rt = Runtime::new(plain, view, (300.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("docs").expect("the link is laid out");
+        rt.pointer_move(x, y);
+        assert_eq!(rt.cursor(), over_link, "over the link, link_cursor set: {plain}");
+        // Beside the link (inside "read", before it) the text is still selectable text.
+        rt.pointer_move(x - 40.0, y);
+        assert_eq!(rt.cursor(), Cursor::Text, "beside the link, link_cursor set: {plain}");
+    }
+}

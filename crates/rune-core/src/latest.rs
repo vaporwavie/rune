@@ -33,7 +33,36 @@ use pool::Pool;
 /// State outlives a closed window (see `App`), so an app that wants a close to stop
 /// its requests calls `cancel` from `App::on_close`.
 ///
-/// ```ignore
+/// ```no_run
+/// # mod rune {
+/// #     pub use rune_core::{Latest, tok::TextStyle};
+/// #     pub struct Cx<S>(std::marker::PhantomData<S>);
+/// #     pub struct Tx;
+/// #     impl Tx { pub fn instant(&mut self) {} }
+/// #     #[derive(Default)] pub struct TextEdit { pub text: String }
+/// #     pub struct El;
+/// #     impl El {
+/// #         pub fn on_edit<S>(self, _: impl Fn(&mut S) -> &mut TextEdit) -> Self { self }
+/// #         pub fn on_input_change<S>(self, _: impl Fn(&mut S, &mut Tx)) -> Self { self }
+/// #         pub fn child(self, _: El) -> Self { self }
+/// #         pub fn children(self, _: impl IntoIterator<Item = El>) -> Self { self }
+/// #     }
+/// #     pub fn col() -> El { El }
+/// #     pub fn text(_: impl Into<String>) -> El { El }
+/// #     pub fn text_input(_: &TextEdit, _: TextStyle) -> El { El }
+/// #     pub struct AppSpec<S> {
+/// #         pub setup: Option<fn(&mut S, rune_core::Waker)>,
+/// #         pub poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
+/// #         pub init: fn() -> S,
+/// #         pub view: fn(&S, &mut Cx<S>) -> El,
+/// #     }
+/// #     impl<S> AppSpec<S> {
+/// #         pub fn new(_: &str, _: (f32, f32), init: fn() -> S, view: fn(&S, &mut Cx<S>) -> El) -> Self {
+/// #             Self { setup: None, poll: None, init, view }
+/// #         }
+/// #     }
+/// #     pub fn run<S>(_: AppSpec<S>) {}
+/// # }
 /// use std::time::Duration;
 /// use rune::{AppSpec, Cx, El, Latest, TextEdit, TextStyle, Tx, col, text, text_input};
 ///
@@ -100,6 +129,8 @@ struct Slot<T> {
     key: Option<Box<dyn Any + Send>>,
     /// None once the `Latest` drops, so nothing wakes after.
     waker: Option<Waker>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    landings: usize,
 }
 
 /// The newest request: an answer lands only while this still holds its attempt.
@@ -131,6 +162,8 @@ impl<T> Slot<T> {
             driven: false,
             key: None,
             waker,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            landings: 0,
         }
     }
 
@@ -140,25 +173,25 @@ impl<T> Slot<T> {
     }
 
     /// A request that supersedes every earlier one, waiting until `due`; any answer not yet
-    /// taken is dropped.
+    /// taken is returned for the caller to drop once the slot is unlocked.
     #[cfg(not(target_arch = "wasm32"))]
-    fn wait(&mut self, due: crate::time::Instant, work: Box<dyn FnOnce() -> Option<T> + Send>) {
+    fn wait(&mut self, due: crate::time::Instant, work: Box<dyn FnOnce() -> Option<T> + Send>) -> Request<T> {
         let attempt = self.seq.next();
-        self.request = Request::Waiting(Job { attempt, due, work });
+        std::mem::replace(&mut self.request, Request::Waiting(Job { attempt, due, work }))
     }
 
     /// A request that supersedes every earlier one and runs in a task that holds its work.
     #[cfg(target_arch = "wasm32")]
-    fn run(&mut self) -> Attempt {
+    fn run(&mut self) -> (Attempt, Request<T>) {
         let attempt = self.seq.next();
-        self.request = Request::Running(attempt);
-        attempt
+        (attempt, std::mem::replace(&mut self.request, Request::Running(attempt)))
     }
 
-    /// Drops the newest request, running or not, and any answer not yet taken.
-    fn cancel(&mut self) {
-        self.request = Request::Settled(None);
+    /// Drops the newest request, running or not; any answer not yet taken is returned for the
+    /// caller to drop once the slot is unlocked.
+    fn cancel(&mut self) -> Request<T> {
         self.key = None;
+        std::mem::replace(&mut self.request, Request::Settled(None))
     }
 
     /// Starts the waiting request: its job, which now runs as `Running`.
@@ -176,17 +209,28 @@ impl<T> Slot<T> {
         }
     }
 
-    /// A request's outcome. Settles it if it's still the newest, and returns the waker to call
-    /// when an answer landed; a panic or a `None` settles with nothing to land.
-    fn land(&mut self, attempt: Attempt, out: Result<Option<T>, ()>) -> Option<Waker> {
+    /// A request's outcome. Settles it if it's still the newest, returning the waker to call
+    /// when an answer landed and any superseded answer to drop once unlocked; a panic or a
+    /// `None` settles with nothing to land.
+    fn land(&mut self, attempt: Attempt, out: Result<Option<T>, ()>) -> (Option<Waker>, Option<T>) {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            self.landings += 1;
+        }
         if !self.runs(attempt) {
-            return None;
+            return (None, out.ok().flatten());
         }
         let answer = out.ok().flatten();
         let landed = answer.is_some();
         self.request = Request::Settled(answer);
-        self.waker.clone().filter(|_| landed)
+        (self.waker.clone().filter(|_| landed), None)
     }
+}
+
+/// A slot's guard, recovered after a user key or answer panicked while dropping under it: the
+/// panic was the app's, and every later request, take, cancel and drop still runs.
+fn guard<T>(slot: &Mutex<Slot<T>>) -> std::sync::MutexGuard<'_, Slot<T>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl<T: Send + 'static> Default for Latest<T> {
@@ -219,11 +263,29 @@ impl<T: Send + 'static> Latest<T> {
     }
 
     /// A `Latest` on its own pool, for tests that count its threads.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     fn on(pool: Arc<Pool>, waker: Option<Waker>) -> Self {
         let mut latest = Self::with(waker);
         latest.pool = pool;
         latest
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn pending_due(&self) -> Option<crate::time::Instant> {
+        match &guard(&self.inner.slot).request {
+            Request::Waiting(job) => Some(job.due),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn land_probe(&self) -> LandProbe<T> {
+        LandProbe(self.inner.clone())
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn wait_landings(&self, target: usize) {
+        self.land_probe().wait(target);
     }
 
     /// Starts each request only after `wait` passes with no newer one. Zero (the default) starts
@@ -239,7 +301,7 @@ impl<T: Send + 'static> Latest<T> {
     /// of [`request_if_changed`](Latest::request_if_changed) all stay. A request that lands
     /// after the call wakes the new waker.
     pub fn set_waker(&self, waker: Waker) {
-        let old = self.inner.slot.lock().unwrap().waker.replace(waker);
+        let old = guard(&self.inner.slot).waker.replace(waker);
         drop(old);
     }
 
@@ -247,7 +309,7 @@ impl<T: Send + 'static> Latest<T> {
     /// answers, landed or not, are dropped unless taken already. Forgets the key of
     /// [`request_if_changed`](Latest::request_if_changed).
     pub fn request<K: Send + 'static>(&self, input: K, work: impl FnOnce(K) -> T + Send + 'static) {
-        let slot = self.inner.slot.lock().unwrap();
+        let slot = guard(&self.inner.slot);
         self.enqueue(slot, None, Box::new(move || Some(work(input))));
     }
 
@@ -256,7 +318,7 @@ impl<T: Send + 'static> Latest<T> {
     /// request still supersedes the older ones, so their answers stay dropped, and it stops
     /// being [pending](Latest::is_pending).
     pub fn request_opt<K: Send + 'static>(&self, input: K, work: impl FnOnce(K) -> Option<T> + Send + 'static) {
-        let slot = self.inner.slot.lock().unwrap();
+        let slot = guard(&self.inner.slot);
         self.enqueue(slot, None, Box::new(move || work(input)));
     }
 
@@ -271,16 +333,24 @@ impl<T: Send + 'static> Latest<T> {
     /// again after one of them. It is kept when the work panics, returns nothing, or lands:
     /// an unchanged key is never asked twice.
     ///
-    /// ```ignore
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use rune_core::Latest;
+    /// # struct Query { text: String }
+    /// # struct Index;
+    /// # impl Index { fn search(&self, q: &str) -> Vec<String> { vec![q.to_owned()] } }
+    /// # struct State { query: Query, results: Latest<Vec<String>> }
+    /// # let s = State { query: Query { text: "hi".into() }, results: Latest::default() };
+    /// # let index = Arc::new(Index);
     /// // poll: runs every frame the query could have changed.
-    /// s.results.request_if_changed(&s.query.text, |q| index.search(&q));
+    /// s.results.request_if_changed(&s.query.text, move |q| index.search(&q));
     /// ```
     pub fn request_if_changed<K: Clone + PartialEq + Send + 'static>(
         &self,
         key: &K,
         work: impl FnOnce(K) -> T + Send + 'static,
     ) {
-        let slot = self.inner.slot.lock().unwrap();
+        let slot = guard(&self.inner.slot);
         if slot.key.as_ref().and_then(|k| k.downcast_ref::<K>()).is_some_and(|last| last == key) {
             return;
         }
@@ -294,20 +364,32 @@ impl<T: Send + 'static> Latest<T> {
         key: Option<Box<dyn Any + Send>>,
         work: Box<dyn FnOnce() -> Option<T> + Send>,
     ) {
-        slot.key = key;
+        // A user key or answer may panic while dropping: replace without dropping it under the
+        // lock, so the slot never holds a value that panicked while dropping, and drop it once
+        // unlocked.
+        let old_key = std::mem::replace(&mut slot.key, key);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            slot.wait(crate::time::now() + self.debounce, work);
+            // A debounce past the clock's range waits a year rather than panicking.
+            let now = crate::time::now();
+            let horizon = std::time::Duration::from_secs(31_536_000);
+            let due = now.checked_add(self.debounce).or_else(|| now.checked_add(horizon)).unwrap_or(now);
+            let old_request = slot.wait(due, work);
             self.inner.changed.notify_all();
-            if !slot.driven {
-                slot.driven = true;
-                drop(slot);
-                self.pool.submit(self.inner.clone());
+            let submit = !slot.driven;
+            if submit { slot.driven = true; }
+            drop(slot);
+            if submit && !self.pool.submit(self.inner.clone()) {
+                // The OS refused a worker: the newest request waits for the next submit.
+                guard(&self.inner.slot).driven = false;
             }
+            // The new request is queued first: a panicking user Drop can't strand it undriven.
+            drop(old_key);
+            drop(old_request);
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let attempt = slot.run();
+            let (attempt, old_request) = slot.run();
             drop(slot);
             let (inner, debounce) = (self.inner.clone(), self.debounce);
             wasm_bindgen_futures::spawn_local(async move {
@@ -316,18 +398,20 @@ impl<T: Send + 'static> Latest<T> {
                 }
                 // On the task fibers, where work that waits on the network doesn't hold the page.
                 crate::task::spawn("latest", move || {
-                    if inner.slot.lock().unwrap().runs(attempt) {
+                    if guard(&inner.slot).runs(attempt) {
                         inner.land(attempt, Ok(work()));
                     }
                 }).ok();
             });
+            drop(old_key);
+            drop(old_request);
         }
     }
 
     /// The newest request's answer, once: `Some` the first time after it lands, then `None`
     /// until another does. Call it from `poll` and return whether it gave one.
     pub fn take(&self) -> Option<T> {
-        match &mut self.inner.slot.lock().unwrap().request {
+        match &mut guard(&self.inner.slot).request {
             Request::Settled(answer) => answer.take(),
             _ => None,
         }
@@ -336,22 +420,36 @@ impl<T: Send + 'static> Latest<T> {
     /// Whether the newest request is still waiting out its debounce or running: its answer
     /// hasn't landed, and it wasn't cancelled. For a spinner or a "Searching…" row.
     pub fn is_pending(&self) -> bool {
-        !matches!(self.inner.slot.lock().unwrap().request, Request::Settled(_))
+        !matches!(guard(&self.inner.slot).request, Request::Settled(_))
     }
 
     /// Drops every request and any answer not yet taken. A request already running finishes
     /// on its worker, but its answer never lands.
     pub fn cancel(&self) {
-        self.inner.slot.lock().unwrap().cancel();
+        let old = guard(&self.inner.slot).cancel();
         self.inner.changed.notify_all();
+        drop(old);
     }
 }
 
 impl<T: Send + 'static> Drop for Latest<T> {
     fn drop(&mut self) {
         self.cancel();
-        let waker = self.inner.slot.lock().unwrap().waker.take();
+        let waker = guard(&self.inner.slot).waker.take();
         drop(waker);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+struct LandProbe<T>(Arc<Inner<T>>);
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl<T> LandProbe<T> {
+    fn wait(&self, target: usize) {
+        let mut slot = guard(&self.0.slot);
+        while slot.landings < target {
+            slot = self.0.changed.wait(slot).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
 }
 
@@ -359,9 +457,16 @@ impl<T> Inner<T> {
     /// A request's outcome: its answer lands, waking once, if it's still the newest; a panic or
     /// a `None` settles it with nothing to land, and no wake.
     fn land(&self, attempt: Attempt, out: Result<Option<T>, ()>) {
-        let waker = self.slot.lock().unwrap().land(attempt, out);
+        let (waker, stale) = {
+            let mut slot = guard(&self.slot);
+            let res = slot.land(attempt, out);
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            self.changed.notify_all();
+            res
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stale))).ok();
         if let Some(wake) = waker {
-            wake();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).ok();
         }
     }
 }

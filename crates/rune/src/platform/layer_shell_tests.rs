@@ -1,17 +1,44 @@
-use super::{feed_compose, named_keysym, read_keymap_fd};
+use super::{feed_compose, modifier_keysym, named_keysym, read_keymap_fd};
 use crate::platform::layer_shell_machine::keyboard::MAX_KEYMAP_BYTES;
-use crate::Key;
+use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
+use crate::{Key, MediaKey};
 
 #[test]
 fn special_keysyms_are_named_keys() {
     for (symbol, key) in [
-        (0xff14, Key::ScrollLock), (0xff13, Key::Pause), (0xff6b, Key::Pause), (0xff67, Key::ContextMenu),
+        (0xffe5, Key::CapsLock), (0xff7f, Key::NumLock), (0xff14, Key::ScrollLock), (0xff7e, Key::ModeChange), (0xfe08, Key::GroupNext),
+        (0xff13, Key::Pause), (0xff6b, Key::Pause), (0xff67, Key::ContextMenu),
         (0xff61, Key::PrintScreen), (0xff15, Key::PrintScreen), (0xff63, Key::Insert),
         (0xffbe, Key::Function(1)), (0xffd5, Key::Function(24)), (0xff55, Key::PageUp),
+        (xkbcommon::xkb::keysyms::KEY_XF86Back, Key::BrowserBack),
+        (xkbcommon::xkb::keysyms::KEY_XF86Forward, Key::BrowserForward),
     ] {
         assert_eq!(named_keysym(symbol), Some(key), "keysym {symbol:#x}");
     }
+    for (symbol, media) in [
+        (xkbcommon::xkb::keysyms::KEY_XF86AudioPlay, MediaKey::Play),
+        (xkbcommon::xkb::keysyms::KEY_XF86AudioPause, MediaKey::Pause),
+        (xkbcommon::xkb::keysyms::KEY_XF86AudioNext, MediaKey::Next),
+        (xkbcommon::xkb::keysyms::KEY_XF86AudioPrev, MediaKey::Previous),
+        (xkbcommon::xkb::keysyms::KEY_XF86AudioStop, MediaKey::Stop),
+        (xkbcommon::xkb::keysyms::KEY_XF86AudioForward, MediaKey::FastForward),
+        (xkbcommon::xkb::keysyms::KEY_XF86AudioRewind, MediaKey::Rewind),
+    ] {
+        assert_eq!(named_keysym(symbol), Some(Key::Media(media)), "media keysym {symbol:#x}");
+    }
     assert_eq!(named_keysym(0x61), None);
+    for symbol in [0xfe03, 0xfe04, 0xfe05] {
+        assert_eq!(modifier_keysym(symbol, Some(symbol)), Some(crate::Modifier::AltGraph), "keysym {symbol:#x}");
+        assert_eq!(named_keysym(symbol), None, "AltGraph routes via ModifierKeys, not Key");
+    }
+    assert_eq!(modifier_keysym(0xffed, Some(0xffed)), Some(crate::Modifier::HyperLeft));
+    assert_eq!(modifier_keysym(0xffee, Some(0xffee)), Some(crate::Modifier::HyperRight));
+    assert_eq!(modifier_keysym(0xffe7, Some(0xffe7)), Some(crate::Modifier::MetaLeft));
+    assert_eq!(modifier_keysym(0xffe8, Some(0xffe8)), Some(crate::Modifier::MetaRight));
+    // Shifted Alt_L/Alt_R producing Meta_L/Meta_R must stay AltLeft/AltRight, not override to Meta.
+    assert_eq!(modifier_keysym(0xffe7, Some(0xffe9)), None);
+    assert_eq!(modifier_keysym(0xffe8, Some(0xffea)), None);
+    assert_eq!(modifier_keysym(0xffe9, Some(0xffe9)), None);
 }
 
 #[test]
@@ -105,35 +132,6 @@ fn read_keymap_fd_ignores_and_preserves_shared_file_offset() -> std::io::Result<
     assert_eq!(read_keymap_fd(shared.try_clone()?.into(), size + 1), None);
     assert_eq!(read_keymap_fd(shared.try_clone()?.into(), MAX_KEYMAP_BYTES + 1), None);
 
-    Ok(())
-}
-
-#[test]
-fn wait_for_configure_times_out_on_silent_socket_and_errors_on_hangup() -> std::io::Result<()> {
-    use std::os::unix::net::UnixStream;
-    use std::time::{Duration, Instant};
-    use wayland_client::Connection;
-    use crate::platform::layer_shell_machine::configure_wait::Outcome;
-
-    let (client, _server) = UnixStream::pair()?;
-    let Ok(conn) = Connection::from_socket(client) else { return Ok(()); };
-    let mut queue = conn.new_event_queue::<super::State>();
-    let mut state = super::State::default();
-    let started = Instant::now();
-    let outcome = super::wait_for_configure(&conn, &mut queue, &mut state, Duration::from_millis(40));
-    assert_eq!(outcome, Outcome::TimedOut);
-    assert!(started.elapsed() >= Duration::from_millis(30));
-    assert!(started.elapsed() < Duration::from_secs(2));
-
-    let (client, server) = UnixStream::pair()?;
-    drop(server);
-    let Ok(conn) = Connection::from_socket(client) else { return Ok(()); };
-    let mut queue = conn.new_event_queue::<super::State>();
-    let mut state = super::State::default();
-    let started = Instant::now();
-    let outcome = super::wait_for_configure(&conn, &mut queue, &mut state, Duration::from_secs(2));
-    assert_eq!(outcome, Outcome::Error);
-    assert!(started.elapsed() < Duration::from_secs(1));
     Ok(())
 }
 
@@ -238,17 +236,59 @@ fn xkb_compose_table_is_cached_per_locale_and_states_reset_independently() {
 }
 
 #[test]
+fn xkb_compose_table_compilations_tracks_only_calling_thread_and_its_workers() {
+    // This thread's off-thread warm worker must count into this thread's total once.
+    super::compose::clear_cache_for_test();
+    let before_warm = super::compose::table_compilations();
+    super::compose::warm_for_test("C");
+    let _ = super::compose::state_for_locale("C");
+    let after_warm = super::compose::table_compilations();
+    assert_eq!(after_warm, before_warm + 1, "calling thread's warm worker must count once");
+
+    // Compilations on another thread (both sync and off-thread warm) must not move this thread's count.
+    std::thread::spawn(|| {
+        super::compose::clear_cache_for_test();
+        let start = super::compose::table_compilations();
+        super::compose::warm_for_test("C");
+        let _ = super::compose::state_for_locale("C");
+        assert_eq!(super::compose::table_compilations(), start + 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        super::compose::table_compilations(),
+        after_warm,
+        "another thread's warm worker must not increment this thread's count",
+    );
+
+    std::thread::spawn(|| {
+        super::compose::clear_cache_for_test();
+        let start = super::compose::table_compilations();
+        let _ = super::compose::state_for_locale("C");
+        assert_eq!(super::compose::table_compilations(), start + 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        super::compose::table_compilations(),
+        after_warm,
+        "another thread's synchronous compile must not increment this thread's count",
+    );
+}
+
+#[test]
 #[allow(unsafe_code)]
-fn wayland_watch_wakes_for_prequeued_and_concurrent_reads_and_stops_cleanly() -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
+fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_closed() -> std::io::Result<()> {
+    use std::io::Read;
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::time::{Duration, Instant};
+    use std::ptr::NonNull;
     use wayland_backend::client::Backend;
     use wayland_client::protocol::wl_callback::{self, WlCallback};
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
+    use crate::el::Align;
+    use crate::overlay::{Placement, ScreenEdge};
+    use crate::OverlayOptions;
 
     #[derive(Default)]
     struct CbState(usize);
@@ -258,132 +298,145 @@ fn wayland_watch_wakes_for_prequeued_and_concurrent_reads_and_stops_cleanly() ->
         }
     }
 
-    fn send_callback_done(server: &mut UnixStream, id: u32, serial: u32) -> std::io::Result<()> {
-        let mut msg = [0u8; 12];
-        msg[0..4].copy_from_slice(&id.to_ne_bytes());
-        msg[4..8].copy_from_slice(&((12u32 << 16) | 0u32).to_ne_bytes());
-        msg[8..12].copy_from_slice(&serial.to_ne_bytes());
-        server.write_all(&msg)
-    }
-
-    fn make_waker() -> (Arc<(Mutex<usize>, Condvar)>, crate::runtime::Waker) {
-        let wakes = Arc::new((Mutex::new(0usize), Condvar::new()));
-        let w = wakes.clone();
-        let wake: crate::runtime::Waker = Arc::new(move || {
-            let (lock, cond) = &*w;
-            *lock.lock().unwrap() += 1;
-            cond.notify_all();
-        });
-        (wakes, wake)
-    }
-
-    fn wait_wakes(wakes: &(Mutex<usize>, Condvar), target: usize) -> bool {
-        let (lock, cond) = wakes;
-        let guard = lock.lock().unwrap();
-        let (guard, _) = cond.wait_timeout_while(guard, Duration::from_secs(2), |n| *n < target).unwrap();
-        *guard >= target
-    }
-
-    // 1. Events another reader already moved off the socket into the layer's queue wake the
-    //    watch immediately, and dropping the watch while blocked in poll finishes promptly.
+    // 1. A host Connection reading an event into a foreign guest queue makes
+    //    `guest_queue.prepare_read().is_none()` true until `dispatch_pending` drains it, and
+    //    checking an empty queue drops the guard without blocking the host's next read.
     {
         let (client, mut server) = UnixStream::pair()?;
         let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
-        // SAFETY: `host` owns the `wl_display` and outlives `guest` and `watch`.
+        // SAFETY: `host` owns the `wl_display` and outlives `guest`.
         let guest = Connection::from_backend(unsafe { Backend::from_foreign_display(host.backend().display_ptr()) });
-        let mut guest_queue = guest.new_event_queue::<CbState>();
-        let cb = guest.display().sync(&guest_queue.handle(), ());
-        send_callback_done(&mut server, cb.id().protocol_id(), 1)?;
-        if let Some(guard) = host.prepare_read() {
-            let _ = guard.read();
-        }
-
-        let (wakes, wake) = make_waker();
-        let watch = super::WaylandWatch::spawn(guest.clone(), wake).expect("spawn wayland watch");
-        assert!(wait_wakes(&wakes, 1), "pre-queued layer event must wake the loop");
-        let mut state = CbState::default();
-        guest_queue.dispatch_pending(&mut state).expect("dispatch guest queue");
-        assert_eq!(state.0, 1);
-        watch.turned();
-
-        let started = Instant::now();
-        drop(watch);
-        assert!(started.elapsed() < Duration::from_secs(1), "drop during poll must not stall");
-    }
-
-    // 2. While a sibling thread continuously reads the shared display (as winit does), layer
-    //    events still wake the watch, the sibling reader never stalls while the watch waits for a
-    //    turn, and dropping the watch during that wait returns promptly.
-    {
-        let (client, mut server) = UnixStream::pair()?;
-        let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
         let mut host_queue = host.new_event_queue::<CbState>();
-        // SAFETY: `host` owns the `wl_display` and outlives `guest`, `watch` and `reader`.
-        let guest = Connection::from_backend(unsafe { Backend::from_foreign_display(host.backend().display_ptr()) });
         let mut guest_queue = guest.new_event_queue::<CbState>();
 
-        let stop_reader = Arc::new(AtomicBool::new(false));
-        let reader_stop = stop_reader.clone();
-        let reader_host = host.clone();
-        let reader = std::thread::spawn(move || {
-            while !reader_stop.load(Ordering::Relaxed) {
-                let Some(guard) = reader_host.prepare_read() else {
-                    let _ = reader_host.backend().dispatch_inner_queue();
-                    continue;
-                };
-                let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                // SAFETY: `pfd.fd` is the live Wayland socket borrowed by `guard`.
-                let ret = unsafe { libc::poll(&mut pfd, 1, 10) };
-                if ret > 0 && pfd.revents & libc::POLLIN != 0 {
-                    let _ = guard.read();
-                } else {
-                    drop(guard);
+        assert!(guest_queue.prepare_read().is_some(), "empty foreign queue has no pending events");
+
+        let guest_cb = guest.display().sync(&guest_queue.handle(), ());
+        send_msg(&mut server, guest_cb.id().protocol_id(), 0, &1u32.to_ne_bytes())?;
+        host_read_once(&host);
+
+        assert!(guest_queue.prepare_read().is_none(), "host read into foreign queue must mark events pending");
+
+        let mut guest_state = CbState::default();
+        guest_queue.dispatch_pending(&mut guest_state).expect("dispatch guest queue");
+        assert_eq!(guest_state.0, 1);
+        assert!(guest_queue.prepare_read().is_some(), "drained foreign queue must report no pending events");
+
+        // Checking the drained queue immediately cancelled its read guard, so the host's next
+        // read completes without blocking.
+        let host_cb = host.display().sync(&host_queue.handle(), ());
+        send_msg(&mut server, host_cb.id().protocol_id(), 0, &2u32.to_ne_bytes())?;
+        host_read_once(&host);
+        let mut host_state = CbState::default();
+        host_queue.dispatch_pending(&mut host_state).expect("dispatch host queue");
+        assert_eq!(host_state.0, 1);
+    }
+
+    // 2. End-to-end `LayerSurface::has_pending_events` and `is_live` over a mock compositor:
+    //    false when idle, true after a host read queues an event until `dispatch` drains it,
+    //    and false once the compositor closes the surface even if another event is queued.
+    {
+        let (client, mut server) = UnixStream::pair()?;
+        let mut server_tx = server.try_clone()?;
+        let server_thread = std::thread::spawn(move || {
+            let mut registry_id = 0u32;
+            let mut shell_id = 0u32;
+            let mut header = [0u8; 8];
+            while server.read_exact(&mut header).is_ok() {
+                let sender_id = u32_at(&header, 0);
+                let word1 = u32_at(&header, 4);
+                let size = (word1 >> 16) as usize;
+                let opcode = (word1 & 0xffff) as u16;
+                if size < 8 { break; }
+                let mut payload = vec![0u8; size - 8];
+                if server.read_exact(&mut payload).is_err() { break; }
+                if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
+                    registry_id = u32_at(&payload, 0);
+                    let mut p1 = Vec::new();
+                    push_u32(&mut p1, 1);
+                    push_str(&mut p1, "wl_compositor");
+                    push_u32(&mut p1, 6);
+                    send_msg(&mut server, registry_id, 0, &p1).ok();
+                    let mut p2 = Vec::new();
+                    push_u32(&mut p2, 2);
+                    push_str(&mut p2, "zwlr_layer_shell_v1");
+                    push_u32(&mut p2, 4);
+                    send_msg(&mut server, registry_id, 0, &p2).ok();
+                } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
+                    let cb_id = u32_at(&payload, 0);
+                    send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
+                } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
+                    let name = u32_at(&payload, 0);
+                    let str_len = u32_at(&payload, 4) as usize;
+                    let str_padded = (str_len + 3) & !3;
+                    let new_id_off = 8 + str_padded + 4;
+                    if name == 2 && payload.len() >= new_id_off + 4 {
+                        shell_id = u32_at(&payload, new_id_off);
+                    }
+                } else if sender_id == shell_id && shell_id != 0 && opcode == 0 && payload.len() >= 4 {
+                    let layer_id = u32_at(&payload, 0);
+                    let mut cfg = Vec::new();
+                    push_u32(&mut cfg, 1);
+                    push_u32(&mut cfg, 200);
+                    push_u32(&mut cfg, 100);
+                    send_msg(&mut server, layer_id, 0, &cfg).ok();
                 }
             }
         });
 
-        let (wakes, wake) = make_waker();
-        let watch = super::WaylandWatch::spawn(guest.clone(), wake).expect("spawn wayland watch");
-        let guest_cb = guest.display().sync(&guest_queue.handle(), ());
-        send_callback_done(&mut server, guest_cb.id().protocol_id(), 2)?;
-        assert!(wait_wakes(&wakes, 1), "concurrent reader must not strand layer event");
-
-        // Watch is now waiting for `turned()` with no read guard held; host reads must proceed.
-        let host_cb = host.display().sync(&host_queue.handle(), ());
-        send_callback_done(&mut server, host_cb.id().protocol_id(), 3)?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut host_state = CbState::default();
-        while host_state.0 == 0 && Instant::now() < deadline {
-            host_queue.dispatch_pending(&mut host_state).expect("dispatch host queue");
-            if host_state.0 == 0 {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-        assert_eq!(host_state.0, 1, "host reads must not wait while layer watch waits for a turn");
-
-        let started = Instant::now();
-        drop(watch);
-        assert!(started.elapsed() < Duration::from_secs(1), "drop during turn wait must not stall");
-        let mut guest_state = CbState::default();
-        guest_queue.dispatch_pending(&mut guest_state).expect("dispatch guest queue");
-        assert_eq!(guest_state.0, 1);
-
-        stop_reader.store(true, Ordering::Relaxed);
-        reader.join().expect("join sibling reader");
-    }
-
-    // 3. Compositor hangup exits the watch loop cleanly without stalling drop.
-    {
-        let (client, server) = UnixStream::pair()?;
         let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
-        // SAFETY: `host` owns the `wl_display` and outlives `guest` and `watch`.
-        let guest = Connection::from_backend(unsafe { Backend::from_foreign_display(host.backend().display_ptr()) });
-        let (_wakes, wake) = make_waker();
-        let watch = super::WaylandWatch::spawn(guest, wake).expect("spawn wayland watch");
-        drop(server);
-        let started = Instant::now();
-        drop(watch);
-        assert!(started.elapsed() < Duration::from_secs(1), "drop after hangup must not stall");
+        let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+        ));
+        let placement = Placement { size: (200.0, 100.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Start, inset: 0.0 };
+        let options = OverlayOptions::default();
+        let mut layer = super::LayerSurface::new(display, "test-pending", placement, false, &options, None, false)
+            .expect("layer surface");
+        while !layer.is_configured() && layer.is_live() {
+            host_read_once(&host);
+            let _ = layer.dispatch();
+        }
+        assert!(layer.is_configured());
+        assert!(layer.is_live());
+        assert!(!layer.has_pending_events(), "idle layer surface must report no pending events");
+
+        // Host reads a wl_surface.preferred_buffer_scale event into the layer's foreign queue.
+        let surface_proto_id = layer.surface.id().protocol_id();
+        send_msg(&mut server_tx, surface_proto_id, 2, &2u32.to_ne_bytes())?;
+        host_read_once(&host);
+        assert!(layer.has_pending_events(), "queued event must make has_pending_events return true");
+
+        let changes = layer.dispatch();
+        assert_eq!(changes.scale, Some(crate::platform::layer_shell_machine::scale::SurfaceScale::Integer(2)));
+        assert!(!layer.has_pending_events(), "dispatch must clear pending events");
+
+        // Compositor closes the layer surface (zwlr_layer_surface_v1.closed opcode 1).
+        // It waits for a wl_display.sync roundtrip before reporting Closed so an unplug's
+        // wl_registry.global_remove can overtake it.
+        let layer_proto_id = layer.layer().id().protocol_id();
+        send_msg(&mut server_tx, layer_proto_id, 1, &[])?;
+        host_read_once(&host);
+        assert!(layer.has_pending_events());
+        let changes = layer.dispatch();
+        assert_eq!(changes.closed, None, "close waits for the sync sent after it");
+        assert!(layer.is_live(), "surface stays live while waiting for the close sync");
+        host_read_once(&host);
+        assert!(layer.has_pending_events(), "sync answer must register as pending");
+        let changes = layer.dispatch();
+        assert_eq!(changes.closed, Some(crate::platform::layer_shell_machine::readiness::CloseKind::Closed));
+        assert!(!layer.is_live());
+        assert_eq!(layer.close_reason(), None, "compositor close leaves close_reason None so overlay reports compositor closed");
+        assert!(!layer.has_pending_events(), "closed surface must never report pending events");
+
+        // Even if another event lands in the queue after close, has_pending_events stays false.
+        send_msg(&mut server_tx, surface_proto_id, 2, &3u32.to_ne_bytes())?;
+        host_read_once(&host);
+        assert!(!layer.has_pending_events());
+
+        drop(layer);
+        drop(host);
+        drop(server_tx);
+        server_thread.join().unwrap();
     }
     Ok(())
 }
@@ -393,18 +446,16 @@ fn watch_exits_after_one_wake_on_closed_socket() -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-    use std::time::Duration;
 
     let (client, server) = UnixStream::pair()?;
     drop(server);
     let wakes = Arc::new(AtomicUsize::new(0));
     let count = wakes.clone();
     let watch = super::Watch::spawn(client.as_raw_fd(), Arc::new(move || {
-        count.fetch_add(1, Ordering::Relaxed);
+        count.fetch_add(1, Ordering::SeqCst);
     }));
-    std::thread::sleep(Duration::from_millis(300));
-    drop(watch);
-    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    watch.join();
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
@@ -423,103 +474,85 @@ fn display_error_reports_dead_connection_and_none_when_live() -> std::io::Result
     let (client, server) = UnixStream::pair()?;
     drop(server);
     let Ok(dead) = Connection::from_socket(client) else { return Ok(()); };
-    let mut queue = dead.new_event_queue::<super::State>();
-    let mut state = super::State::default();
-    let _ = super::wait_for_configure(&dead, &mut queue, &mut state, std::time::Duration::from_secs(1));
+    let queue = dead.new_event_queue::<super::State>();
+    queue.flush().ok();
+    if let Some(guard) = queue.prepare_read() {
+        guard.read().ok();
+    }
     let dead_ptr = NonNull::new(dead.display().id().as_ptr().cast()).expect("wl_display");
     let err = super::display_error(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(dead_ptr)));
     assert!(err.is_some(), "expected socket error from dead display");
     Ok(())
 }
 
+fn spawn_mock_compositor(mut server: std::os::unix::net::UnixStream) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let shell_destroyed = Arc::new(AtomicBool::new(false));
+    let destroyed = shell_destroyed.clone();
+    let handle = std::thread::spawn(move || {
+        let mut registry_id = 0u32;
+        let mut shell_id = 0u32;
+        let mut header = [0u8; 8];
+        while server.read_exact(&mut header).is_ok() {
+            let sender_id = u32_at(&header, 0);
+            let word1 = u32_at(&header, 4);
+            let size = (word1 >> 16) as usize;
+            let opcode = (word1 & 0xffff) as u16;
+            if size < 8 { break; }
+            let mut payload = vec![0u8; size - 8];
+            if server.read_exact(&mut payload).is_err() { break; }
+            if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
+                registry_id = u32_at(&payload, 0);
+                let mut p1 = Vec::new();
+                push_u32(&mut p1, 1);
+                push_str(&mut p1, "wl_compositor");
+                push_u32(&mut p1, 6);
+                send_msg(&mut server, registry_id, 0, &p1).ok();
+                let mut p2 = Vec::new();
+                push_u32(&mut p2, 2);
+                push_str(&mut p2, "zwlr_layer_shell_v1");
+                push_u32(&mut p2, 4);
+                send_msg(&mut server, registry_id, 0, &p2).ok();
+            } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
+                let cb_id = u32_at(&payload, 0);
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
+            } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
+                let name = u32_at(&payload, 0);
+                let str_len = u32_at(&payload, 4) as usize;
+                let str_padded = (str_len + 3) & !3;
+                let new_id_off = 8 + str_padded + 4;
+                if name == 2 && payload.len() >= new_id_off + 4 {
+                    shell_id = u32_at(&payload, new_id_off);
+                }
+            } else if sender_id == shell_id && shell_id != 0 && opcode == 0 && payload.len() >= 4 {
+                let layer_id = u32_at(&payload, 0);
+                let mut cfg = Vec::new();
+                push_u32(&mut cfg, 1);
+                push_u32(&mut cfg, 200);
+                push_u32(&mut cfg, 100);
+                send_msg(&mut server, layer_id, 0, &cfg).ok();
+            } else if sender_id == shell_id && shell_id != 0 && opcode == 1 {
+                destroyed.store(true, Ordering::Release);
+            }
+        }
+    });
+    (shell_destroyed, handle)
+}
+
 #[test]
 fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_leak() -> std::io::Result<()> {
-    use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use wayland_client::{Connection, Proxy};
     use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
     use crate::el::Align;
     use crate::overlay::{Placement, ScreenEdge};
     use crate::OverlayOptions;
-
-    fn push_u32(buf: &mut Vec<u8>, v: u32) {
-        buf.extend_from_slice(&v.to_ne_bytes());
-    }
-    fn push_str(buf: &mut Vec<u8>, s: &str) {
-        let bytes = s.as_bytes();
-        push_u32(buf, (bytes.len() + 1) as u32);
-        buf.extend_from_slice(bytes);
-        buf.push(0);
-        while buf.len() % 4 != 0 {
-            buf.push(0);
-        }
-    }
-    fn send_msg(stream: &mut UnixStream, sender_id: u32, opcode: u16, payload: &[u8]) -> std::io::Result<()> {
-        let total = 8 + payload.len();
-        let mut msg = Vec::with_capacity(total);
-        push_u32(&mut msg, sender_id);
-        push_u32(&mut msg, ((total as u32) << 16) | u32::from(opcode));
-        msg.extend_from_slice(payload);
-        stream.write_all(&msg)
-    }
-    fn u32_at(buf: &[u8], offset: usize) -> u32 {
-        u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
-    }
-    fn spawn_mock_compositor(mut server: UnixStream) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
-        let shell_destroyed = Arc::new(AtomicBool::new(false));
-        let destroyed = shell_destroyed.clone();
-        let handle = std::thread::spawn(move || {
-            let mut registry_id = 0u32;
-            let mut shell_id = 0u32;
-            let mut header = [0u8; 8];
-            while server.read_exact(&mut header).is_ok() {
-                let sender_id = u32_at(&header, 0);
-                let word1 = u32_at(&header, 4);
-                let size = (word1 >> 16) as usize;
-                let opcode = (word1 & 0xffff) as u16;
-                if size < 8 { break; }
-                let mut payload = vec![0u8; size - 8];
-                if server.read_exact(&mut payload).is_err() { break; }
-                if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
-                    registry_id = u32_at(&payload, 0);
-                    let mut p1 = Vec::new();
-                    push_u32(&mut p1, 1);
-                    push_str(&mut p1, "wl_compositor");
-                    push_u32(&mut p1, 6);
-                    if send_msg(&mut server, registry_id, 0, &p1).is_err() { break; }
-                    let mut p2 = Vec::new();
-                    push_u32(&mut p2, 2);
-                    push_str(&mut p2, "zwlr_layer_shell_v1");
-                    push_u32(&mut p2, 4);
-                    if send_msg(&mut server, registry_id, 0, &p2).is_err() { break; }
-                } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
-                    let cb_id = u32_at(&payload, 0);
-                    if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() { break; }
-                } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
-                    let name = u32_at(&payload, 0);
-                    let str_len = u32_at(&payload, 4) as usize;
-                    let str_padded = (str_len + 3) & !3;
-                    let new_id_off = 8 + str_padded + 4;
-                    if name == 2 && payload.len() >= new_id_off + 4 {
-                        shell_id = u32_at(&payload, new_id_off);
-                    }
-                } else if sender_id == shell_id && shell_id != 0 && opcode == 0 && payload.len() >= 4 {
-                    let layer_id = u32_at(&payload, 0);
-                    let mut cfg = Vec::new();
-                    push_u32(&mut cfg, 1);
-                    push_u32(&mut cfg, 200);
-                    push_u32(&mut cfg, 100);
-                    if send_msg(&mut server, layer_id, 0, &cfg).is_err() { break; }
-                } else if sender_id == shell_id && shell_id != 0 && opcode == 1 {
-                    destroyed.store(true, Ordering::Release);
-                }
-            }
-        });
-        (shell_destroyed, handle)
-    }
 
     let placement = Placement { size: (200.0, 100.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Start, inset: 0.0 };
     let options = OverlayOptions::default();
@@ -534,9 +567,13 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
             NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
         ));
-        let mut layer = super::LayerSurface::new(display, "test-queued", placement, false, &options, None, None)
-            .expect("configured layer surface");
-        let conn_probe = layer.conn.clone();
+        let mut layer = super::LayerSurface::new(display, "test-queued", placement, false, &options, None, false)
+            .expect("layer surface");
+        while !layer.is_configured() && layer.is_live() {
+            host_read_once(&host);
+            let _ = layer.dispatch();
+        }
+        let conn_probe = layer.globals.conn().clone();
 
         // Requesting a second frame callback destroys the previous pending one immediately.
         layer.request_frame();
@@ -553,18 +590,20 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let cb2_proto_id = cb2_id.protocol_id();
         let surface_id = layer.surface.id();
         let surface_proto_id = surface_id.protocol_id();
-        let layer_id = layer.layer.id();
-        let shell_id = layer.shell.id();
-        let compositor_id = layer.compositor.id();
-        let registry_id = layer.globals.as_ref().unwrap().registry().id();
+        let layer_id = layer.layer().id();
+        let shell = layer.globals.layer_shell().expect("shell");
+        let shell_id = shell.id();
+        let compositor_id = layer.globals.compositor().id();
+        let registry_id = layer.globals.registry_id();
         let weaks = [
-            ("registry", Arc::downgrade(layer.globals.as_ref().unwrap().registry().object_data().unwrap())),
-            ("compositor", Arc::downgrade(layer.compositor.object_data().unwrap())),
-            ("shell", Arc::downgrade(layer.shell.object_data().unwrap())),
+            ("registry", layer.globals.registry_object_data().unwrap()),
+            ("compositor", Arc::downgrade(layer.globals.compositor().object_data().unwrap())),
+            ("shell", Arc::downgrade(shell.object_data().unwrap())),
             ("surface", Arc::downgrade(layer.surface.object_data().unwrap())),
-            ("layer", Arc::downgrade(layer.layer.object_data().unwrap())),
+            ("layer", Arc::downgrade(layer.layer().object_data().unwrap())),
             ("frame_callback", Arc::downgrade(cb2.object_data().unwrap())),
         ];
+        drop(shell);
         drop(cb2);
 
         // Queue `wl_callback.done` and `wl_surface.preferred_buffer_scale` into `EventQueueInner`
@@ -608,9 +647,9 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
             NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
         ));
-        let mut layer = super::LayerSurface::new(display, "test-pending-cb", placement, false, &options, None, None)
+        let mut layer = super::LayerSurface::new(display, "test-pending-cb", placement, false, &options, None, false)
             .expect("configured layer surface");
-        let conn_probe = layer.conn.clone();
+        let conn_probe = layer.globals.conn().clone();
         layer.request_frame();
         let cb = layer.state.frame_callback.as_ref().unwrap().1.clone();
         let cb_id = cb.id();
@@ -626,5 +665,231 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         server_thread.join().unwrap();
         assert!(shell_destroyed.load(Ordering::Acquire), "Drop must send zwlr_layer_shell_v1.destroy on v3+");
     }
+    Ok(())
+}
+
+#[test]
+fn layer_shell_maps_diagonal_and_bidirectional_resize_cursors() {
+    use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
+    use crate::el::Cursor;
+    assert_eq!(super::shape(Cursor::ResizeColumn), Shape::ColResize);
+    assert_eq!(super::shape(Cursor::ResizeRow), Shape::RowResize);
+    assert_eq!(super::shape(Cursor::ResizeEw), Shape::EwResize);
+    assert_eq!(super::shape(Cursor::ResizeNs), Shape::NsResize);
+    assert_eq!(super::shape(Cursor::ResizeNwse), Shape::NwseResize);
+    assert_eq!(super::shape(Cursor::ResizeNesw), Shape::NeswResize);
+    assert_eq!(super::shape(Cursor::ResizeN), Shape::NResize);
+    assert_eq!(super::shape(Cursor::ResizeE), Shape::EResize);
+    assert_eq!(super::shape(Cursor::ResizeS), Shape::SResize);
+    assert_eq!(super::shape(Cursor::ResizeW), Shape::WResize);
+    assert_eq!(super::shape(Cursor::Alias), Shape::Alias);
+    assert_eq!(super::shape(Cursor::Copy), Shape::Copy);
+    assert_eq!(super::shape(Cursor::Wait), Shape::Wait);
+    assert_eq!(super::shape(Cursor::AllScroll), Shape::AllScroll);
+}
+
+#[test]
+fn layer_surface_fail_connection_populates_close_reason_once() -> std::io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    use std::ptr::NonNull;
+    use wayland_client::{Connection, Proxy};
+    use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
+
+    let (client, server) = UnixStream::pair()?;
+    let (_destroyed, server_thread) = spawn_mock_compositor(server);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = crate::overlay::Placement {
+        size: (100.0, 40.0), edge: crate::ScreenEdge::Top, margin: 0.0, align: crate::Align::Center, inset: 0.0,
+    };
+    let options = crate::OverlayOptions::default();
+    let mut layer = super::LayerSurface::new(display, "test-close-reason", placement, false, &options, None, false)
+        .expect("configured layer surface");
+    assert_eq!(layer.close_reason(), None);
+    layer.fail_connection(Some("broken pipe".into()));
+    assert!(!layer.is_live());
+    assert_eq!(layer.close_reason(), Some("the display connection failed: broken pipe"));
+    // Repeated failure on an already-closed surface does not overwrite the initial reason.
+    layer.fail_connection(Some("later error".into()));
+    assert_eq!(layer.close_reason(), Some("the display connection failed: broken pipe"));
+    drop(layer);
+    drop(host);
+    server_thread.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface() -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::ptr::NonNull;
+    use std::sync::{Arc, Mutex};
+    use wayland_client::{Connection, Proxy};
+    use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
+    use crate::el::Align;
+    use crate::overlay::{Placement, ScreenEdge};
+    use crate::{KeyPolicy, OverlayOptions};
+
+    let (client, mut server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let recorded_serials = Arc::new(Mutex::new(Vec::new()));
+    let serials_out = recorded_serials.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        let mut registry_id = 0u32;
+        let mut shell_id = 0u32;
+        let mut activation_id = 0u32;
+        let mut token_id = 0u32;
+        let mut pending_serial: Option<(u32, u32)> = None;
+        let mut header = [0u8; 8];
+        while server.read_exact(&mut header).is_ok() {
+            let sender_id = u32_at(&header, 0);
+            let word1 = u32_at(&header, 4);
+            let size = (word1 >> 16) as usize;
+            let opcode = (word1 & 0xffff) as u16;
+            if size < 8 { break; }
+            let mut payload = vec![0u8; size - 8];
+            if server.read_exact(&mut payload).is_err() { break; }
+            if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
+                registry_id = u32_at(&payload, 0);
+                for (name, iface, ver) in [
+                    (1u32, "wl_compositor", 6u32),
+                    (2, "zwlr_layer_shell_v1", 4),
+                    (3, "wl_seat", 8),
+                    (4, "xdg_activation_v1", 1),
+                ] {
+                    let mut p = Vec::new();
+                    push_u32(&mut p, name);
+                    push_str(&mut p, iface);
+                    push_u32(&mut p, ver);
+                    send_msg(&mut server, registry_id, 0, &p).ok();
+                }
+            } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
+                let cb_id = u32_at(&payload, 0);
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
+            } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
+                let name = u32_at(&payload, 0);
+                let str_len = u32_at(&payload, 4) as usize;
+                let str_padded = (str_len + 3) & !3;
+                let new_id_off = 8 + str_padded + 4;
+                if payload.len() >= new_id_off + 4 {
+                    let new_id = u32_at(&payload, new_id_off);
+                    if name == 2 {
+                        shell_id = new_id;
+                    } else if name == 3 {
+                        // Pointer (1) | Keyboard (2) | Touch (4)
+                        send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes()).ok();
+                    } else if name == 4 {
+                        activation_id = new_id;
+                    }
+                }
+            } else if sender_id == shell_id && shell_id != 0 && opcode == 0 && payload.len() >= 4 {
+                let layer_id = u32_at(&payload, 0);
+                let mut cfg = Vec::new();
+                push_u32(&mut cfg, 1);
+                push_u32(&mut cfg, 200);
+                push_u32(&mut cfg, 100);
+                send_msg(&mut server, layer_id, 0, &cfg).ok();
+            } else if sender_id == activation_id && activation_id != 0 && opcode == 1 && payload.len() >= 4 {
+                token_id = u32_at(&payload, 0);
+                pending_serial = None;
+            } else if sender_id == token_id && token_id != 0 && opcode == 0 && payload.len() >= 8 {
+                pending_serial = Some((u32_at(&payload, 0), u32_at(&payload, 4)));
+            } else if sender_id == token_id && token_id != 0 && opcode == 3 {
+                serials_out.lock().unwrap().push(pending_serial.take());
+                let mut done = Vec::new();
+                push_str(&mut done, "mock-token");
+                send_msg(&mut server, token_id, 0, &done).ok();
+            }
+        }
+    });
+
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = Placement { size: (200.0, 100.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Start, inset: 0.0 };
+    let options = OverlayOptions { keys: KeyPolicy::Exclusive, ..OverlayOptions::default() };
+    let mut layer = super::LayerSurface::new(display, "test-activation", placement, true, &options, None, false)
+        .expect("layer surface");
+    while !layer.is_configured() && layer.is_live() {
+        host_read_once(&host);
+        let _ = layer.dispatch();
+    }
+    assert!(layer.is_configured());
+
+    let seat_id = layer.seat.as_ref().expect("bound wl_seat").id().protocol_id();
+    let keyboard_id = layer.state.keyboard.as_ref().expect("bound wl_keyboard").id().protocol_id();
+    let touch_id = layer.state.touch.as_ref().expect("bound wl_touch").id().protocol_id();
+    let surface_id = layer.surface.id().protocol_id();
+    let other_surface = layer.globals.compositor().create_surface(&layer.queue.handle(), ());
+    let other_surface_id = other_surface.id().protocol_id();
+
+    fn finish_token(host: &Connection, pending: &mut super::PendingActivationToken) -> Option<String> {
+        loop {
+            match pending.dispatch() {
+                crate::platform::layer_shell_machine::activation::TokenPoll::Done(token) => return token,
+                crate::platform::layer_shell_machine::activation::TokenPoll::Pending => host_read_once(host),
+            }
+        }
+    }
+
+    // 1. Before any focus or input event, no set_serial is sent.
+    let mut t1 = layer.start_activation_token().expect("started");
+    assert_eq!(finish_token(&host, &mut t1).as_deref(), Some("mock-token"));
+
+    // 2. wl_keyboard.enter on our surface before any press supplies its serial.
+    let mut enter_ours = Vec::new();
+    push_u32(&mut enter_ours, 41);
+    push_u32(&mut enter_ours, surface_id);
+    push_u32(&mut enter_ours, 0);
+    send_msg(&mut server_tx, keyboard_id, 1, &enter_ours)?;
+    host_read_once(&host);
+    let _ = layer.dispatch();
+    let mut t2 = layer.start_activation_token().expect("started");
+    assert_eq!(finish_token(&host, &mut t2).as_deref(), Some("mock-token"));
+
+    // 3. wl_keyboard.enter on another surface must not overwrite ours.
+    let mut enter_other = Vec::new();
+    push_u32(&mut enter_other, 42);
+    push_u32(&mut enter_other, other_surface_id);
+    push_u32(&mut enter_other, 0);
+    send_msg(&mut server_tx, keyboard_id, 1, &enter_other)?;
+    host_read_once(&host);
+    let _ = layer.dispatch();
+    let mut t3 = layer.start_activation_token().expect("started");
+    assert_eq!(finish_token(&host, &mut t3).as_deref(), Some("mock-token"));
+
+    // 4. wl_touch.down on our surface updates the activation serial.
+    let mut touch_down = Vec::new();
+    push_u32(&mut touch_down, 55);
+    push_u32(&mut touch_down, 100);
+    push_u32(&mut touch_down, surface_id);
+    push_u32(&mut touch_down, 0);
+    push_u32(&mut touch_down, 10 << 8);
+    push_u32(&mut touch_down, 12 << 8);
+    send_msg(&mut server_tx, touch_id, 0, &touch_down)?;
+    host_read_once(&host);
+    let _ = layer.dispatch();
+    let mut t4 = layer.start_activation_token().expect("started");
+    assert_eq!(finish_token(&host, &mut t4).as_deref(), Some("mock-token"));
+
+    assert_eq!(
+        *recorded_serials.lock().unwrap(),
+        vec![
+            None,
+            Some((41, seat_id)),
+            Some((41, seat_id)),
+            Some((55, seat_id)),
+        ],
+    );
+
+    other_surface.destroy();
+    drop(layer);
+    drop(host);
+    drop(server_tx);
+    server_thread.join().unwrap();
     Ok(())
 }

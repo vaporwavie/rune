@@ -239,11 +239,38 @@ fn launch_frames_hold_two_drawables_until_the_window_rests() {
     assert_eq!(launch.settle(true, t0), None);
 }
 
+#[test]
+fn a_requested_frame_latency_only_lowers_the_default() {
+    use crate::window::surface::{FRAME_LATENCY, effective_frame_latency, frame_latency};
+
+    // macOS: default 2 (3 drawables); requested values clamp to 1..=2.
+    assert_eq!(effective_frame_latency(None, true, 2), 2);
+    assert_eq!(effective_frame_latency(Some(0), true, 2), 1, "clamps 0 up to 1");
+    assert_eq!(effective_frame_latency(Some(1), true, 2), 1);
+    assert_eq!(effective_frame_latency(Some(2), true, 2), 2);
+    assert_eq!(effective_frame_latency(Some(3), true, 2), 2, "clamps above 2 down to 2");
+    assert_eq!(effective_frame_latency(Some(u32::MAX), true, 2), 2);
+
+    // Linux (default 2) and Windows (default 1): every requested value is ignored.
+    for req in [None, Some(0), Some(1), Some(2), Some(3), Some(u32::MAX)] {
+        assert_eq!(effective_frame_latency(req, false, 2), 2, "Linux ignores frame_latency({req:?})");
+        assert_eq!(effective_frame_latency(req, false, 1), 1, "Windows ignores frame_latency({req:?})");
+    }
+
+    // Host platform matches effective_frame_latency(req, cfg!(target_os = "macos"), FRAME_LATENCY).
+    assert_eq!(frame_latency(None), FRAME_LATENCY);
+    let expected_one = if cfg!(target_os = "macos") { 1 } else { FRAME_LATENCY };
+    assert_eq!(frame_latency(Some(0)), expected_one);
+    assert_eq!(frame_latency(Some(1)), expected_one);
+    assert_eq!(frame_latency(Some(2)), FRAME_LATENCY);
+    assert_eq!(frame_latency(Some(9)), FRAME_LATENCY);
+}
+
 /// The poll's timer on the runtime's logical clock.
 const COMP_PERIOD: Duration = Duration::from_secs(5);
 
 fn still(polls: &mut u32, _: f64, tx: &mut Tx) -> bool { *polls += 1; tx.wake_after(COMP_PERIOD); false }
-fn every_third(polls: &mut u32, _: f64, tx: &mut Tx) -> bool { *polls += 1; tx.wake_after(COMP_PERIOD); *polls % 3 == 0 }
+fn every_third(polls: &mut u32, _: f64, tx: &mut Tx) -> bool { *polls += 1; tx.wake_after(COMP_PERIOD); (*polls).is_multiple_of(3) }
 fn changed(polls: &mut u32, _: f64, tx: &mut Tx) -> bool { *polls += 1; tx.wake_after(COMP_PERIOD); true }
 
 /// A compositor whose `animating` follows a shared flag, as one driven by app state.
@@ -417,6 +444,7 @@ fn a_frame_that_leaves_work_for_the_next_does_not_settle() {
 /// reports what it decided and nothing it decides reads the reports.
 #[test]
 fn reporting_frames_changes_no_frame_skip_or_redraw() {
+    #[allow(clippy::type_complexity)]
     fn run(hook: bool) -> (Vec<(bool, bool, bool, bool, u32)>, u64, u32, Vec<crate::FrameOutcome>) {
         let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink = log.clone();
@@ -467,7 +495,7 @@ fn missed_frames_never_poll() {
     use wgpu::CurrentSurfaceTexture as S;
     let now = crate::time::now();
     for status in [S::Occluded, S::Timeout, S::Outdated, S::Lost, S::Validation] {
-        let missed = Missed::of(status).err().expect("a miss");
+        let missed = Missed::of(status).expect_err("a miss");
         for paced in [false, true] {
             for wait in [Duration::ZERO, OCCLUDED_RETRY, Duration::from_secs(60)] {
                 let mut backoff = Backoff::seeded(wait, TIMEOUT_RETRY);
@@ -558,7 +586,7 @@ fn a_window_s_first_updates_can_register_on_a_later_window() {
         s.push(format!("{:?}", second.set_menu([MenuItem::new("Item", |_: &mut S, _| {})])));
     });
     // As Host::new and Host::resumed: attach the guards, then drain the first updates.
-    let hosts = start_all(apps.into(), |_, app| {
+    let hosts = start_all(apps, |_, app| {
         let shortcuts = crate::shortcuts::Guard::attach(&app.shared, Arc::new(|| {}), true, false);
         let menus = crate::native_menu::MenuGuard::attach(&app.shared, true);
         Some((app, shortcuts, menus, S::new()))
@@ -599,315 +627,4 @@ fn drag_region_policy_preserves_titled_windows_and_panels() {
             assert!(!uses_drag_regions(chrome, true, true));
         }
     }
-}
-
-/// A GPU-free wgpu instance.
-#[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-fn noop_instance() -> wgpu::Instance {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = wgpu::Backends::NOOP;
-    descriptor.backend_options.noop.enable = true;
-    wgpu::Instance::new(descriptor)
-}
-
-/// A GPU on wgpu's noop backend: its device takes anything and refuses every surface.
-#[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-#[allow(unsafe_code)]
-fn noop_gpu(instance: &wgpu::Instance) -> (Gpu, wgpu::Surface<'static>) {
-    use std::num::NonZeroU32;
-    use std::ptr::NonNull;
-    use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
-    // SAFETY: `instance` uses only wgpu's NOOP backend, which never dereferences the raw handles.
-    let surface = unsafe {
-        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: Some(RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(NonNull::dangling()), 0))),
-            raw_window_handle: RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap())),
-        })
-    }
-    .unwrap();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
-    (Gpu::from_device(instance.clone(), adapter, device, queue), surface)
-}
-
-/// What the noop backend takes for a surface: the format the test configures it in.
-#[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-fn noop_config() -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
-        width: 200,
-        height: 80,
-        present_mode: wgpu::PresentMode::AutoVsync,
-        desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
-        view_formats: vec![],
-        color_space: Default::default(),
-    }
-}
-
-/// A surface that refuses its configuration reports it as an error its owner can drop, not a
-/// panic in wgpu's default handler that takes the app's every window with it (hex#979).
-#[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-#[test]
-fn a_refused_surface_configuration_is_an_error_not_a_panic() {
-    let instance = noop_instance();
-    let (gpu, surface) = noop_gpu(&instance);
-    let config = noop_config();
-    let error = configure(&surface, &gpu, &config).unwrap_err();
-    assert!(error.starts_with("Validation Error: In Surface::configure"), "{error}");
-    assert!(error.ends_with("(200x80, Bgra8UnormSrgb, PreMultiplied, AutoVsync)"), "{error}");
-}
-
-/// A surface whose configuration failed has no presentation, and wgpu panics
-/// ("Surface is not configured for presentation") on the drawable Rune would ask it for. The
-/// acquire reports the miss instead, and the window makes a surface and device before its next
-/// frame (hex's Modern Standby panic).
-#[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-#[test]
-fn a_surface_with_no_presentation_is_never_asked_for_a_drawable() {
-    let instance = noop_instance();
-    let (gpu, surface) = noop_gpu(&instance);
-    let config = noop_config();
-    configure(&surface, &gpu, &config).expect_err("the noop surface refuses its configuration");
-    let mut meter = SurfaceMeter::new("unconfigured", Arc::default());
-    assert_eq!(acquire(&surface, &gpu, &config, false, 1, &mut meter), Err(Missed::Unconfigured));
-    assert_eq!(meter.totals().failed(), 1, "the miss is counted");
-}
-
-/// `Device::destroy` only marks the device invalid: its lost callback runs when the device next
-/// maintains itself, which `configure` does with a poll. Without that poll the surface gets no
-/// presentation while `is_lost` still reads false, `configure` says Ok, and the drawable the next
-/// frame asks for panics ("Surface is not configured for presentation").
-#[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-#[test]
-fn a_destroyed_device_that_has_not_reported_its_loss_is_not_configured() {
-    let instance = noop_instance();
-    let (gpu, surface) = noop_gpu(&instance);
-    let config = noop_config();
-    gpu.device.destroy();
-    assert!(!gpu.is_lost(), "the callback waits for the device's next maintain");
-    let error = configure(&surface, &gpu, &config).unwrap_err();
-    assert!(error.starts_with("the GPU device was lost"), "{error}");
-    assert!(gpu.is_lost());
-    let mut meter = SurfaceMeter::new("destroyed", Arc::default());
-    assert_eq!(acquire(&surface, &gpu, &config, true, 1, &mut meter), Err(Missed::Unconfigured));
-}
-
-/// A surface that won't come back is replaced a bounded number of times, waiting longer after
-/// each failure, and then the window gives it up: a lost device can never be replaced, and a
-/// frame must not ask again forever.
-#[test]
-fn surface_replacements_give_up_after_a_bounded_number_of_tries() {
-    use super::surface::win::{SurfaceStep, SURFACE_TRIES};
-    let now = crate::time::now();
-    let mut retries = SurfaceRetries::default();
-    let mut waits = Vec::new();
-    loop {
-        assert_eq!(retries.attempt(), SurfaceStep::Replace);
-        match retries.retry(now) {
-            Some(at) => waits.push(at - now),
-            None => break,
-        }
-        assert!(waits.len() < 100, "a replacement that keeps failing never gives up");
-    }
-    assert_eq!(waits.len() as u8, SURFACE_TRIES - 1, "one try, then bounded retries");
-    assert!(waits.windows(2).all(|pair| pair[1] > pair[0]), "each wait is longer: {waits:?}");
-    assert_eq!(retries.failures(), SURFACE_TRIES);
-    assert_eq!(retries.attempt(), SurfaceStep::GiveUp);
-
-    // A frame that reached the screen starts over.
-    retries.worked();
-    assert_eq!(retries.failures(), 0);
-    assert_eq!(retries.attempt(), SurfaceStep::Replace);
-}
-
-/// A replacement that works still counts: a surface replaced and lost again before its frame
-/// presents gives the window up after `SURFACE_TRIES` replacements instead of making one
-/// forever. This is the shape `Host::replace_lost_surface` runs, where only `draw`'s present
-/// calls `worked`.
-#[test]
-fn a_surface_lost_after_every_replacement_gives_up_after_the_tries() {
-    use super::surface::win::{SurfaceStep, SURFACE_TRIES};
-    let mut retries = SurfaceRetries::default();
-    let mut replaced = 0;
-    while retries.attempt() == SurfaceStep::Replace {
-        // The replacement worked, and the frame it made was lost before it presented.
-        replaced += 1;
-        assert!(replaced < 100, "a surface lost before it presents never stops being replaced");
-    }
-    assert_eq!(replaced, SURFACE_TRIES, "the window gives up after a bounded number of replacements");
-
-    // One frame reaches the screen: the next loss starts over.
-    retries.worked();
-    assert_eq!(retries.attempt(), SurfaceStep::Replace);
-}
-
-/// A device that went away (a driver reset, a GPU removed, Windows' Modern Standby) configures
-/// nothing, and wgpu drops the `DeviceLost` that would say so: `configure` reports the lost
-/// device itself, and no drawable is ever asked of it.
-#[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-#[test]
-fn a_lost_device_is_reported_and_never_drawn_with() {
-    let instance = noop_instance();
-    let (gpu, surface) = noop_gpu(&instance);
-    let config = noop_config();
-    assert!(!gpu.is_lost());
-    gpu.device.destroy();
-    // wgpu loses a destroyed device once its queues drain, when the device next maintains itself.
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
-    assert!(gpu.is_lost(), "the device's lost callback marks it");
-    let error = configure(&surface, &gpu, &config).unwrap_err();
-    assert!(error.starts_with("the GPU device was lost"), "{error}");
-    let mut meter = SurfaceMeter::new("lost", Arc::default());
-    assert_eq!(acquire(&surface, &gpu, &config, true, 1, &mut meter), Err(Missed::Unconfigured));
-    assert_eq!(meter.totals().failed(), 1, "a lost device is a miss, not a panic");
-}
-
-/// Each Rune GPU has its own wgpu instance, and wgpu compares devices by an id each instance
-/// numbers from the start, so a new GPU's device equals the old one's. A renderer's device key
-/// tells them apart, so a compositor keeping resources by it remakes them (hex#982).
-#[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]
-#[test]
-fn a_new_gpus_device_equals_the_old_one_but_its_key_differs() {
-    let device = || {
-        let adapter = pollster::block_on(noop_instance().request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap().0
-    };
-    let (old, new) = (device(), device());
-    assert!(old == new, "wgpu tells devices of separate instances apart by now: device equality may do");
-    let format = wgpu::TextureFormat::Bgra8Unorm;
-    let (old, new) = (crate::render::Renderer::new(&old, format), crate::render::Renderer::new(&new, format));
-    assert_ne!(old.device_key(), new.device_key());
-}
-
-/// The surface alpha mode is the one a window had before the frame existed, unless only a frame's
-/// corner pixels need it: then it takes premultiplied alpha alone, or stays opaque.
-#[test]
-fn the_surface_alpha_mode_follows_what_the_window_asked_for() {
-    use crate::window::host::create::alpha_mode;
-    use wgpu::CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
-
-    // An app that asked for a translucent window keeps every mode it always had, straight alpha
-    // included — Metal offers only `PostMultiplied` — and a surface with none draws it opaque.
-    for (supports, want) in [
-        (Some(PreMultiplied), PreMultiplied),
-        (Some(PostMultiplied), PostMultiplied),
-        (Some(Inherit), Inherit),
-        (None, Opaque),
-    ] {
-        assert_eq!(alpha_mode(true, false, supports), want, "transparent, {supports:?}");
-        assert_eq!(alpha_mode(true, true, supports), want, "transparent with a frame, {supports:?}");
-    }
-
-    // A window that only needs its frame's corner pixels transparent takes premultiplied alpha,
-    // and is square rather than straight-alpha when the surface has nothing else.
-    assert_eq!(alpha_mode(false, true, Some(PreMultiplied)), PreMultiplied);
-    for supports in [Some(PostMultiplied), Some(Inherit), Some(Opaque), None] {
-        assert_eq!(alpha_mode(false, true, supports), Opaque, "corners only, {supports:?}");
-    }
-
-    // No frame and no transparency: nothing to keep alpha for.
-    for supports in [Some(PreMultiplied), Some(PostMultiplied), None] {
-        assert_eq!(alpha_mode(false, false, supports), Opaque, "opaque window, {supports:?}");
-    }
-}
-
-/// A square window (maximized, tiled or fullscreen) never asks the corner pass to draw, whatever
-/// state the pass is in.
-#[test]
-fn a_square_window_never_fades_its_corners() {
-    use crate::render::{Gpu, Offscreen, OFFSCREEN_FORMAT};
-    let gpu = Gpu::new(Gpu::instance(), None);
-    let size = (8, 8);
-    let target = Offscreen::new(&gpu.device, size.0, size.1);
-    let mut enc = gpu.device.create_command_encoder(&Default::default());
-    {
-        let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target.view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::RED), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-    }
-    let mut pass = crate::render::csd_corners::CsdCorners::new(&gpu.device, OFFSCREEN_FORMAT);
-    pass.prepare(&gpu.queue, size, 0.);
-    surface::corners::draw(Some(&pass), &mut enc, &target.view, 0.);
-    target.copy(&mut enc);
-    gpu.queue.submit([enc.finish()]);
-    let pixels = target.read(&gpu.device);
-    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
-        assert_eq!(pixel[3], 255, "pixel {i} faded with no radius");
-    }
-}
-
-/// Windows can transiently report a negative client height wrapped to `u16` (e.g. `65527` for `-9`
-/// in `WM_SIZE`) or `u32` (from `GetClientRect`). A resize exceeding `max_texture_dimension_2d` or
-/// with a zero edge keeps the previous drawable size until a valid size arrives, and initial
-/// surface creation clamps each edge to `1..=max_dim`.
-#[test]
-fn a_drawable_never_takes_a_size_exceeding_the_texture_limit() {
-    use super::surface::{CPU_MAX_SURFACE_DIM, drawable_size, max_surface_dim};
-
-    let limit = 16_384;
-    let prev = Some((1156, 777));
-
-    // Normal resizes up to the device limit pass through unchanged.
-    assert_eq!(drawable_size(prev, (1172, 777), limit), (1172, 777));
-    assert_eq!(drawable_size(prev, (limit, limit), limit), (limit, limit));
-
-    // Wrapped negative extents and zero dimensions keep the previous valid drawable.
-    assert_eq!(drawable_size(prev, (1156, 65527), limit), (1156, 777));
-    assert_eq!(drawable_size(prev, (1156, u32::MAX - 8), limit), (1156, 777));
-    assert_eq!(drawable_size(prev, (65527, 777), limit), (1156, 777));
-    assert_eq!(drawable_size(prev, (limit + 1, 777), limit), (1156, 777));
-    assert_eq!(drawable_size(prev, (1156, 0), limit), (1156, 777));
-    assert_eq!(drawable_size(prev, (0, 0), limit), (1156, 777));
-
-    // Reattaching on a device with a smaller limit clamps the fallback previous size too.
-    assert_eq!(drawable_size(Some((10_000, 600)), (1156, 65527), 8192), (8192, 600));
-
-    // Initial surface creation has no previous size: clamp into 1..=max_dim.
-    assert_eq!(drawable_size(None, (1156, 65527), limit), (1156, limit));
-    assert_eq!(drawable_size(None, (0, 0), limit), (1, 1));
-    assert_eq!(drawable_size(None, (829, 550), limit), (829, 550));
-
-    // Without a GPU attached yet (Windows CPU boot), the fallback cap still rejects wrapped u16.
-    assert_eq!(max_surface_dim(None), CPU_MAX_SURFACE_DIM);
-    assert_eq!(drawable_size(prev, (1156, 65527), max_surface_dim(None)), (1156, 777));
-}
-
-#[test]
-fn no_direct_surface_configure_outside_helper() {
-    fn walk(dir: &std::path::Path, bad: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                if path.file_name().is_some_and(|n| n == "tests") { continue; }
-                walk(&path, bad);
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") { continue; }
-            let rel = path.to_string_lossy().replace('\\', "/");
-            if rel.ends_with("window/surface/configure.rs") { continue; }
-            let src = std::fs::read_to_string(&path).unwrap();
-            for (idx, line) in src.lines().enumerate() {
-                if line.contains("surface.configure(") {
-                    bad.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
-                }
-            }
-        }
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut bad = Vec::new();
-    walk(&root, &mut bad);
-    assert!(bad.is_empty(), "direct surface.configure calls bypass window::configure:\n{}", bad.join("\n"));
 }

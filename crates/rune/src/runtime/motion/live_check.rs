@@ -220,19 +220,71 @@ impl NodePrint {
             }
         };
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 7] = [
+        let parts: [TextPart; 21] = [
             ("text", |t| key(|h| t.cold.live.is_none().then_some(&t.content).hash(h)), Some(snippet)),
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
+            ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),
+            ("vertical align", |t| t.cold.align_y as u64, Some(|t| format!("{:?}", t.cold.align_y))),
             ("pills", |t| key(|h| for p in &t.cold.pills {
-                (p.start, p.end, p.icon.map(|i| i.name), p.bg, p.fg).hash(h);
-                p.bare.as_ref().map(|b| (b.size.to_bits(), b.gap.to_bits(), b.radius.to_bits(), b.image.as_ref().map(crate::pixels::Pixels::signature), b.replace.map(|r| bits(&[r.width, r.ascent, r.descent, r.bleed])))).hash(h);
+                (
+                    p.start,
+                    p.end,
+                    p.icon.map(|i| i.name),
+                    p.icon_anim_rate,
+                    p.icon_playback,
+                    p.image.as_ref().map(crate::pixels::Pixels::signature),
+                    p.bg,
+                    p.fg,
+                    p.ring.map(|(c, w)| (c, w.to_bits())),
+                    p.radius.map(f32::to_bits),
+                    p.pad_x.map(f32::to_bits),
+                    p.margin_x.map(f32::to_bits),
+                ).hash(h);
+                p.bare.as_ref().map(|b| (b.size.to_bits(), b.gap.to_bits(), b.radius.to_bits(), b.image.as_ref().map(crate::pixels::Pixels::signature), b.replace.map(|r| bits(&[r.width, r.ascent, r.descent, r.rise, r.bleed])), b.label.as_deref(), b.help.as_deref())).hash(h);
             }), None),
             ("rings", |t| key(|h| for &(a, b, c, w) in &t.cold.rings { (a, b, c, w.to_bits()).hash(h) }), None),
             ("strikes", |t| key(|h| t.cold.strikes.hash(h)), None),
+            ("overlines", |t| key(|h| t.cold.overlines.hash(h)), None),
+            ("span boxes", |t| key(|h| for b in &t.cold.span_boxes {
+                (
+                    b.start,
+                    b.end,
+                    b.style.bg_color(),
+                    b.style.pad_left().to_bits(),
+                    b.style.pad_right().to_bits(),
+                    b.style.corner_radii().map(f32::to_bits),
+                    b.style.border_ring().map(|(c, w)| (c, w.to_bits())),
+                ).hash(h);
+            }), None),
+            ("inline boxes", |t| key(|h| for b in &t.cold.inline_boxes {
+                (
+                    b.at,
+                    b.slot.width().to_bits(),
+                    b.slot.height().to_bits(),
+                    b.slot.alignment(),
+                    b.slot.baseline_offset().map(f32::to_bits),
+                    b.child,
+                ).hash(h);
+            }), None),
+            ("trailing on last line", |t| key(|h| t.cold.trailing_last_line.map(|tr| (tr.gap.to_bits(), tr.child)).hash(h)), None),
+            ("line widgets", |t| key(|h| for w in &t.cold.line_widgets {
+                (w.at, w.height.to_bits(), w.child).hash(h);
+            }), None),
             ("highlights", |t| key(|h| for hl in &t.cold.highlights {
                 (hl.start, hl.end, hl.bg, hl.fg, hl.pad.to_bits(), &hl.key, hl.ring.map(|(c, w)| (c, w.to_bits()))).hash(h)
             }), None),
+            ("line fills", |t| key(|h| for f in &t.cold.line_fills {
+                (f.start, f.end, f.bg, f.left_bar.map(|(w, c)| (w.to_bits(), c)), f.radius.to_bits()).hash(h)
+            }), None),
+            ("no-wrap ranges", |t| key(|h| t.cold.no_wrap_ranges.hash(h)), None),
+            ("text stroke", |t| key(|h| t.cold.text_stroke.map(|s| (s.width.to_bits(), rgba(s.color))).hash(h)), None),
+            ("text shadows", |t| key(|h| for sh in &t.cold.text_shadows {
+                (sh.x.to_bits(), sh.y.to_bits(), sh.blur.to_bits(), rgba(sh.color)).hash(h);
+            }), None),
+            ("text gradient", |t| key(|h| t.cold.text_gradient.hash(h)), None),
+            ("span styles", |t| key(|h| t.cold.span_styles.hash(h)), None),
+            ("font features", |t| key(|h| t.cold.font_features.hash(h)), None),
         ];
         parts.iter().find(|(_, k, _)| k(a) != k(b)).map(|&(what, _, show)| Difference {
             path: self.path.clone(),

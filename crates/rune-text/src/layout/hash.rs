@@ -3,7 +3,7 @@
 //! measuring and re-breaking a long paragraph doesn't rehash its bytes.
 use std::hash::{Hash, Hasher};
 
-use crate::{PillChip, Span};
+use crate::{InlineBoxRun, PillChip, Span, SpanBoxRun, SpanStyle};
 use rune_core::tok::{OpticalSize, TextStyle};
 
 /// A fast, non-cryptographic hasher: bytes go through `rustc_hash`'s string hash and each word
@@ -60,8 +60,125 @@ pub fn shape_key(text: &str, spans: &[Span], style: TextStyle, scale: f32, wrap_
     let mut h = KeyHasher::default();
     (key, wrap_anywhere).hash(&mut h);
     for p in pills {
-        let replace = |r: &crate::Replace| [r.width, r.ascent, r.descent].map(f32::to_bits);
-        (p.start, p.end, p.icon.is_some(), p.bare.as_ref().map(|b| (b.size.to_bits(), b.gap.to_bits(), b.replace.as_ref().map(replace)))).hash(&mut h);
+        hash_pill_layout(p, &mut h);
+    }
+    h.finish()
+}
+
+/// Hashes every layout-affecting field of a [`PillChip`] into `h`, shared by [`shape_key`] and
+/// per-paragraph cache keying so both invalidate identically when a pill's geometry changes.
+pub(crate) fn hash_pill_layout(p: &PillChip, h: &mut impl Hasher) {
+    let nonneg_bits = |v: f32| (if v.is_finite() && v > 0.0 { v } else { 0.0 }).to_bits();
+    let finite_bits = |v: f32| (if v.is_finite() && v != 0.0 { v } else { 0.0 }).to_bits();
+    let replace = |r: &crate::Replace| [r.width, r.ascent, r.descent, r.rise].map(finite_bits);
+    (
+        p.start,
+        p.end,
+        p.has_lead_visual(),
+        p.pad_x.map(nonneg_bits),
+        p.margin_x.map(nonneg_bits),
+        p.bare.as_ref().map(|b| (b.size.to_bits(), b.gap.to_bits(), b.replace.as_ref().map(replace))),
+    )
+        .hash(h);
+}
+
+/// Mixes layout-affecting [`SpanBoxRun`] horizontal padding into a [`shape_key`]. Returns `key`
+/// unchanged when no box adds horizontal padding, keeping plain text keys identical.
+#[doc(hidden)]
+pub fn mix_span_boxes(key: u64, span_boxes: &[SpanBoxRun]) -> u64 {
+    if !span_boxes.iter().any(|b| b.style.has_padding()) {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x7370_616e_626f_7801u64).hash(&mut h);
+    for b in span_boxes {
+        if b.style.has_padding() {
+            (b.start, b.end, b.style.pad_left().to_bits(), b.style.pad_right().to_bits()).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Mixes per-range [`SpanStyle`] font family and OpenType feature overrides into a [`shape_key`].
+/// Returns `key` unchanged when no style has an effect, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_span_styles(key: u64, span_styles: &[SpanStyle]) -> u64 {
+    if !span_styles.iter().any(SpanStyle::has_effect) {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x7370_616e_7374_7901u64).hash(&mut h);
+    for s in span_styles {
+        if s.has_effect() {
+            s.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Mixes whole-element dynamic OpenType features into a [`shape_key`]. Returns `key` unchanged
+/// when empty, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_element_features(key: u64, features: &[([u8; 4], u16)]) -> u64 {
+    if features.is_empty() {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x656c_656d_6665_6174u64).hash(&mut h);
+    features.hash(&mut h);
+    h.finish()
+}
+
+/// Mixes no-wrap byte ranges into a [`shape_key`]. Returns `key` unchanged when
+/// `no_wrap_ranges` is empty, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_no_wrap_ranges(key: u64, no_wrap_ranges: &[(u32, u32)]) -> u64 {
+    if no_wrap_ranges.is_empty() {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x6e6f_7772_6170_0001u64).hash(&mut h);
+    for &(start, end) in no_wrap_ranges {
+        if start < end {
+            (start, end).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Mixes in-flow [`InlineBoxRun`] slots into a [`shape_key`]. Returns `key` unchanged when
+/// `inline_boxes` is empty, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_inline_boxes(key: u64, inline_boxes: &[InlineBoxRun]) -> u64 {
+    if inline_boxes.is_empty() {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x696e_6c69_6e65_6278u64).hash(&mut h);
+    for b in inline_boxes {
+        (
+            b.at,
+            b.slot.width().to_bits(),
+            b.slot.height().to_bits(),
+            b.slot.alignment(),
+            b.slot.baseline_offset().map(f32::to_bits),
+        )
+            .hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Mixes `El::line_widget` block-widget slots into a [`shape_key`]. Returns `key` unchanged when
+/// `line_widgets` is empty, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_line_widgets(key: u64, line_widgets: &[crate::LineWidgetRun]) -> u64 {
+    if line_widgets.is_empty() {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x6c69_6e65_7769_6467u64).hash(&mut h);
+    for w in line_widgets {
+        (w.at, w.height.to_bits()).hash(&mut h);
     }
     h.finish()
 }
@@ -77,14 +194,34 @@ pub fn directed(key: u64, base: parley::BaseDirection) -> u64 {
     }
 }
 
-/// A shaping broken at `max_width`, aligned and block-indented: the shape key itself when the
-/// layout is unwrapped, start-aligned and unindented.
-pub(crate) fn break_key(shape: u64, max_width: Option<f32>, align: parley::Alignment, blocks: Option<&[crate::Block]>) -> u64 {
-    if max_width.is_none() && align == parley::Alignment::Start && blocks.is_none() {
+/// Mixes byte-order (forced LTR without UAX #9 bidi reordering) into a [`shape_key`].
+/// Returns `key` unchanged when `byte_order` is false.
+#[doc(hidden)]
+pub fn byte_ordered(key: u64, byte_order: bool) -> u64 {
+    if byte_order { key ^ 0x510e_527f_ade6_82d1 } else { key }
+}
+
+/// A shaping broken at `max_width`, aligned and block- or first-line-indented: the shape key
+/// itself when the layout is unwrapped, start-aligned and unindented.
+pub(crate) fn break_key(shape: u64, max_width: Option<f32>, align: parley::Alignment, blocks: Option<&[crate::Block]>, text_indent: f32) -> u64 {
+    if max_width.is_none() && align == parley::Alignment::Start && blocks.is_none() && text_indent == 0.0 {
         return shape;
     }
+    let indent_bits = if text_indent == 0.0 { 0u32 } else { text_indent.to_bits() };
     let mut h = KeyHasher::default();
-    (shape, max_width.map(f32::to_bits), align as u8, blocks).hash(&mut h);
+    (shape, max_width.map(f32::to_bits), align as u8, blocks, indent_bits).hash(&mut h);
+    h.finish()
+}
+
+/// Mixes non-default [`CodeBlockLayout`] settings into a [`break_key`] when `blocks` contains
+/// [`crate::Block::Code`]. Returns `key` unchanged otherwise.
+pub(crate) fn mix_code_block(key: u64, code_block: crate::CodeBlockLayout, blocks: Option<&[crate::Block]>) -> u64 {
+    if code_block.is_default() || blocks.is_none_or(|b| !b.contains(&crate::Block::Code)) {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x636f_6465_626c_6b01u64).hash(&mut h);
+    code_block.hash_bits(&mut h);
     h.finish()
 }
 

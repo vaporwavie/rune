@@ -5,6 +5,8 @@
 
 use super::LayerSurface;
 use super::decoder::Facts;
+use super::state::{EosEvent, EosPhase, LayerChannel, LayerEvent, step_eos, step_layer};
+use crate::lock::lock;
 use crate::native_surface::ByteFrame;
 use crate::native_surface::windows::DecodedPlanes;
 use rune_core::time::Instant;
@@ -12,11 +14,20 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+/// A seek the UI asked the decoder to land: clip seconds, the generation its pictures carry,
+/// and whether to decode forward to `to` (`exact == true`) or keep the first keyframe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SeekAsk {
+    pub to: f64,
+    pub generation: u32,
+    pub exact: bool,
+}
+
 /// What the UI asks of the decoder and what the decoder hands back, under one lock.
 #[derive(Default)]
 pub(super) struct Inbox {
-    /// A seek to land: clip seconds and the generation its pictures carry.
-    pub seek: Option<(f64, u32)>,
+    /// A seek to land.
+    pub seek: Option<SeekAsk>,
     pub looping: bool,
     /// Play sound, at this gain (unmuted, and the clip has some).
     pub sound: Option<f32>,
@@ -25,25 +36,16 @@ pub(super) struct Inbox {
     pub touched: Option<Instant>,
     pub news: Vec<News>,
     pub frames: VecDeque<Decoded>,
-    /// The generation whose last picture is in the queue: the clip ended there.
-    pub ended: Option<u32>,
+    /// End-of-stream status for the current seek generation (open, video-only EOS, or clip EOS
+    /// with optional trailing audio drain time).
+    pub eos: EosPhase,
     /// Pictures dropped before they reached the surface (an earlier seek's, late ones, ones the
     /// layer showed): Rune never draws them, so no draw releases their textures. The decoder
     /// frees those itself (`Decoder::reclaim`).
     pub unread: Vec<Decoded>,
-    /// The window shows the clip on its own layer at this size (device pixels): while the clock
-    /// runs, the decoder presents each picture there itself (`layer`). None: the UI draws them.
-    pub layer: Option<(u32, u32)>,
-    /// The layer's id and DirectComposition surface handle, once made, for the window's visual.
-    pub layer_surface: Option<LayerSurface>,
-    /// The size of the last picture presented on the layer, and the generation it belongs to.
-    pub layer_shown: Option<((u32, u32), u32)>,
-    /// The newest picture the decoder presented on the layer: its time and its generation. It
-    /// outlives the layer, so the window can still ask what the layer showed last once it's gone.
-    pub layer_presented: Option<(f64, u32)>,
-    /// The clip can't have a layer (a rotated clip, software pictures, no video processor): the
-    /// UI keeps drawing it.
-    pub layer_refused: bool,
+    /// DirectComposition layer negotiation, surface handle, presentation status, and refusal
+    /// state shared between the UI thread and the decoder thread.
+    pub layer: LayerChannel<LayerSurface>,
 }
 
 pub(super) enum News {
@@ -96,11 +98,12 @@ impl Inbox {
         }
     }
 
-    /// A seek lands: its pictures replace the queue's, which go to `unread`, and the end is
-    /// ahead again.
+    /// A seek lands: its pictures replace the queue's, which go to `unread`, and EOS and
+    /// stale layer presentation state reset atomically.
     pub(super) fn flush(&mut self) {
         self.unread.extend(self.frames.drain(..));
-        self.ended = None;
+        step_eos(&mut self.eos, EosEvent::Reset);
+        step_layer(&mut self.layer, LayerEvent::Flush);
     }
 
     /// Queues a decoded picture; true when the queue was empty.
@@ -121,7 +124,10 @@ impl Inbox {
     /// queue (for when the window draws the clip itself again), and notes it as the one the
     /// layer shows. Presenting counts as being drawn, so the decoder doesn't park.
     pub(super) fn push_presented(&mut self, decoded: Decoded, now: Instant) {
-        self.layer_presented = Some((decoded.pts, decoded.generation));
+        step_layer(
+            &mut self.layer,
+            LayerEvent::NotePresented { pts: decoded.pts, generation: decoded.generation },
+        );
         self.push(decoded);
         self.keep_newest();
         self.touched = Some(now);
@@ -129,7 +135,7 @@ impl Inbox {
 
     /// The newest picture of `generation` the layer showed: its time.
     pub(super) fn presented(&self, generation: u32) -> Option<f64> {
-        self.layer_presented.filter(|(_, g)| *g == generation).map(|(pts, _)| pts)
+        self.layer.presented(generation)
     }
 }
 
@@ -143,7 +149,7 @@ impl Pipe {
         Arc::new(Pipe { inbox: Mutex::new(inbox), wake: Condvar::new() })
     }
     pub(super) fn lock(&self) -> MutexGuard<'_, Inbox> {
-        self.inbox.lock().unwrap()
+        lock(&self.inbox)
     }
     /// Tell the decoder something changed (a seek, a picture taken, a stop).
     pub(super) fn poke(&self) {
@@ -154,18 +160,18 @@ impl Pipe {
     /// unlocked, since the UI thread locks it in every frame that draws the clip and for every
     /// seek it asks for. A seek asked for meanwhile is landed next, before the caller reads
     /// anything for the one before it, so only the newest is decoded.
-    pub(super) fn land_seeks<'a, E>(&'a self, mut inbox: MutexGuard<'a, Inbox>, mut seek: impl FnMut(f64, u32) -> Result<(), E>) -> Result<MutexGuard<'a, Inbox>, E> {
-        while let Some((to, generation)) = inbox.seek.take() {
+    pub(super) fn land_seeks<'a, E>(&'a self, mut inbox: MutexGuard<'a, Inbox>, mut seek: impl FnMut(SeekAsk) -> Result<(), E>) -> Result<MutexGuard<'a, Inbox>, E> {
+        while let Some(ask) = inbox.seek.take() {
             inbox.flush();
             drop(inbox);
-            seek(to, generation)?;
+            seek(ask)?;
             inbox = self.lock();
         }
         Ok(inbox)
     }
     /// The decoder sleeps until it's poked or `patience` passes.
     pub(super) fn wait<'a>(&self, inbox: MutexGuard<'a, Inbox>, patience: Duration) -> MutexGuard<'a, Inbox> {
-        self.wake.wait_timeout(inbox, patience).unwrap().0
+        self.wake.wait_timeout(inbox, patience).unwrap_or_else(|e| e.into_inner()).0
     }
 }
 

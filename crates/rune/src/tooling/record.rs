@@ -208,8 +208,10 @@ pub(crate) fn ffmpeg_args(path: &Path, size: (u32, u32), fps: f64) -> Result<Vec
 
 /// Where finished frames go, off the render thread: ffmpeg's stdin, PNG files, or both.
 pub(crate) struct Writer {
+    #[allow(clippy::type_complexity)]
     video: Option<(mpsc::SyncSender<Vec<u8>>, std::thread::JoinHandle<Result<(), String>>, PathBuf)>,
-    pngs: Option<(mpsc::SyncSender<(PathBuf, Vec<u8>)>, Vec<std::thread::JoinHandle<Result<(), String>>>)>,
+    #[allow(clippy::type_complexity)]
+    pngs: Option<(mpsc::SyncSender<(PathBuf, (u32, u32), Vec<u8>)>, Vec<std::thread::JoinHandle<Result<(), String>>>)>,
     size: (u32, u32),
 }
 
@@ -228,6 +230,10 @@ impl Drop for Encoder {
 impl Writer {
     pub(crate) fn new(size: (u32, u32)) -> Writer {
         Writer { video: None, pngs: None, size }
+    }
+
+    pub(crate) fn set_size(&mut self, size: (u32, u32)) {
+        self.size = size;
     }
 
     /// Starts ffmpeg; fails when it isn't installed or the extension is unknown.
@@ -284,7 +290,7 @@ impl Writer {
     pub(crate) fn png(&mut self, path: PathBuf, pixels: Vec<u8>) -> Result<(), String> {
         let size = self.size;
         let (tx, _) = self.pngs.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>)>(DEPTH * 2);
+            let (tx, rx) = mpsc::sync_channel::<(PathBuf, (u32, u32), Vec<u8>)>(DEPTH * 2);
             let rx = Arc::new(Mutex::new(rx));
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
             let threads = (0..workers).map(|_| {
@@ -292,14 +298,14 @@ impl Writer {
                 std::thread::spawn(move || {
                     loop {
                         let job = rx.lock().unwrap().recv();
-                        let Ok((path, px)) = job else { return Ok(()) };
+                        let Ok((path, size, px)) = job else { return Ok(()) };
                         crate::render::write_png(&path, size.0, size.1, &px).map_err(|e| format!("{}: {e}", path.display()))?;
                     }
                 })
             }).collect();
             (tx, threads)
         });
-        if tx.send((path, pixels)).is_err() {
+        if tx.send((path, size, pixels)).is_err() {
             self.finish_inner()?;
             return Err("PNG writers disconnected".into());
         }
@@ -386,7 +392,7 @@ mod tests {
 
     #[test]
     fn pipelined_readbacks_match_serial_pixels_in_order_across_wraps() {
-        let gpu = crate::render::Gpu::headless();
+        let Some(gpu) = crate::render::Gpu::test_headless() else { return };
         // An odd width exercises row-padding removal as well as ring reuse and final draining.
         let target = Offscreen::new(&gpu.device, 37, 23);
         let mut ring = Readback::new(&gpu.device, &target, DEPTH);
@@ -468,7 +474,7 @@ mod tests {
     fn in_flight_paces_gpu_submissions_before_exceeding_depth() {
         use std::sync::atomic::AtomicUsize;
 
-        let gpu = crate::render::Gpu::headless();
+        let Some(gpu) = crate::render::Gpu::test_headless() else { return };
         let target = Offscreen::new(&gpu.device, 32, 32);
         let mut ring = InFlight::new(DEPTH);
         let completed = Arc::new(AtomicUsize::new(0));

@@ -2,11 +2,10 @@
 //! device.
 
 use super::{
-    BatchBind, Instance, Kind, Renderer, backdrop_blur, breaker, dxbc, fill, layers, pass::Backdrop,
-    upload, variant,
+    BatchBind, Instance, Kind, Renderer, backdrop_blur, breaker, dxbc, effect_warm, fill, layers, pass::Backdrop,
+    shader_check, upload, variant,
 };
 
-#[cfg(any(target_os = "windows", target_arch = "wasm32"))]
 use super::damaged;
 
 /// The `Send` state of a [`Renderer`]: every field except `surfaces` (the lazy native surface
@@ -14,6 +13,8 @@ use super::damaged;
 /// Prewarm and warm-up threads construct and transfer a `WarmRenderer` directly so `Send` is
 /// proved by the compiler without `unsafe`, then attach it via [`Renderer::from_warm`].
 pub(super) struct WarmRenderer {
+    pub(super) effect_warm: effect_warm::EffectWarm,
+    pub(super) first_frame_submitted: std::sync::atomic::AtomicBool,
     pub(super) surfaces_building: Option<crate::native_surface::Building>,
     pub(super) pipeline: wgpu::RenderPipeline,
     pub(super) format: wgpu::TextureFormat,
@@ -48,13 +49,15 @@ pub(super) struct WarmRenderer {
     pub(super) backdrop_used: bool,
     pub(super) backdrop_blur: Option<backdrop_blur::BackdropBlur>,
     pub(super) breakers: breaker::Breakers,
+    pub(super) uber_check: shader_check::UberCheck,
+    pub(super) uber_check_seq: crate::machine::Seq,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) uber_check_wake: shader_check::WakeSlot,
     pub(super) uploads: upload::Uploads,
     pub(super) fills: std::sync::Mutex<Option<fill::PendingFills>>,
     pub(super) device_key: crate::compose::DeviceKey,
     pub(super) max_texture_dim: u32,
-    #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
     pub(super) clear_quad: std::sync::OnceLock<wgpu::Buffer>,
-    #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
     pub(super) damage: std::sync::Mutex<damaged::DamageState>,
 }
 
@@ -69,6 +72,8 @@ impl Renderer {
     /// Attaches a `WarmRenderer` as a `Renderer` with no native surface renderer.
     pub(super) fn from_warm(warm: WarmRenderer) -> Renderer {
         let WarmRenderer {
+            effect_warm,
+            first_frame_submitted,
             surfaces_building,
             pipeline,
             format,
@@ -103,17 +108,22 @@ impl Renderer {
             backdrop_used,
             backdrop_blur,
             breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
             uploads,
             fills,
             device_key,
             max_texture_dim,
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             clear_quad,
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             damage,
         } = warm;
         Renderer {
+            effect_warm,
+            first_frame_submitted,
             surfaces: None,
+            surface_importer: None,
             fade_stops: [0.0; 2],
             surfaces_building,
             pipeline,
@@ -149,13 +159,16 @@ impl Renderer {
             backdrop_used,
             backdrop_blur,
             breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
             uploads,
             fills,
             device_key,
+            gpu_host: None,
             max_texture_dim,
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             clear_quad,
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             damage,
         }
     }
@@ -173,8 +186,7 @@ impl Renderer {
         self.image_batches.clear();
         self.count = 0;
         self.effects.clear();
-        #[cfg(target_os = "windows")]
-        { *self.damage.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default(); }
+        *self.damage.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
@@ -183,11 +195,14 @@ impl Renderer {
     /// the calling thread and returns `None` otherwise.
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub(super) fn into_warm(self) -> Option<WarmRenderer> {
-        if self.surfaces.is_some() {
+        if self.surfaces.is_some() || self.surface_importer.is_some() {
             return None;
         }
         let Renderer {
+            effect_warm,
+            first_frame_submitted,
             surfaces: _,
+            surface_importer: _,
             fade_stops: _,
             surfaces_building,
             pipeline,
@@ -223,16 +238,21 @@ impl Renderer {
             backdrop_used,
             backdrop_blur,
             breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
             uploads,
             fills,
             device_key,
+            gpu_host: _,
             max_texture_dim,
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             clear_quad,
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             damage,
         } = self;
         Some(WarmRenderer {
+            effect_warm,
+            first_frame_submitted,
             surfaces_building,
             pipeline,
             format,
@@ -267,19 +287,22 @@ impl Renderer {
             backdrop_used,
             backdrop_blur,
             breakers,
+            uber_check,
+            uber_check_seq,
+            #[cfg(target_arch = "wasm32")]
+            uber_check_wake,
             uploads,
             fills,
             device_key,
             max_texture_dim,
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             clear_quad,
-            #[cfg(any(target_os = "windows", target_arch = "wasm32"))]
             damage,
         })
     }
 }
 
 /// A window's or overlay's surface draws with `gpu`, which `warm_gpu` then leaves alone.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn surface_gpu(gpu: &std::sync::Arc<super::Gpu>) {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::surface_gpu(gpu);
@@ -289,6 +312,15 @@ pub(crate) fn surface_gpu(gpu: &std::sync::Arc<super::Gpu>) {
 
 /// A hidden overlay's device and renderer, its surface dropped, for the next window's or
 /// overlay's surface to take (`warm::park`). macOS drops them: its prewarmed panels keep theirs.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn take_parked_gpu_for_test() -> Option<(super::Gpu, super::Renderer)> {
+    #[cfg(not(target_os = "macos"))]
+    { super::prewarm::take() }
+    #[cfg(target_os = "macos")]
+    { None }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn park_gpu(gpu: super::Gpu, renderer: super::Renderer) {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::park(gpu, renderer, super::prewarm::PARKED);
@@ -321,6 +353,55 @@ pub fn warm_gpu_with(features: wgpu::Features, prepare: impl FnOnce(&wgpu::Devic
     let _ = (features, prepare);
 }
 
+/// `prewarm_gpu`, then `prepare` on a thread of its own with a [`GpuHandle`](crate::compose::GpuHandle)
+/// to the prewarmed device as soon as it exists, so an app builds its pipelines and uploads while
+/// the window is made and its first frame finds them. Called once the device exists, `prepare`
+/// gets it at once. The handle is the one `Frame::gpu_handle` gives the first window's frames
+/// when that window draws with the prewarmed device: compare its `key` with `Frame::device_key`.
+/// When the window doesn't (an app choosing another backend should call `prewarm_gpu_on` first;
+/// a compositor wanting features the device lacks), the device is dropped, the handle reports
+/// `is_lost`, and the app builds on `Frame::gpu_handle` as without this. Only on macOS, as
+/// `prewarm_gpu`; elsewhere `prepare` never runs.
+///
+/// ```no_run
+/// rune::prewarm_gpu_with(|gpu| {
+///     // Build pipelines on this thread; hand them to the compositor with `gpu.key()`.
+///     let _ = gpu.with(|device, _queue| device.features());
+/// });
+/// // rune::run(...)
+/// ```
+pub fn prewarm_gpu_with(prepare: impl FnOnce(crate::compose::GpuHandle) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    super::prewarm::prepare(Box::new(prepare));
+    #[cfg(not(target_os = "macos"))]
+    let _ = prepare;
+    super::device::prewarm_gpu();
+}
+
+/// App-attributed form of [`warm_gpu_with`] used by [`crate::AppHandle::warm_gpu_with`].
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(crate) fn warm_gpu_with_owner(
+    features: wgpu::Features,
+    owner: Option<std::sync::Arc<super::loss_latch::GpuLossLatch>>,
+    prepare: Box<dyn FnOnce(&wgpu::Device) + Send>,
+) {
+    super::prewarm::warm_with_owner(features, owner, Some(prepare));
+}
+
+/// `warm_gpu` for a window that opened on the CPU: on a thread, once the device and renderer
+/// wait for the window's surface, `frame` draws with them, then `done` runs; with no device,
+/// only `done` (`window::linux::handover`).
+#[cfg(target_os = "linux")]
+pub(crate) fn warm_gpu_then(features: wgpu::Features, frame: impl FnOnce(&super::Gpu, &mut Renderer) + Send + 'static, done: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    super::prewarm::warm_then(features, frame, done)
+}
+
+/// Whether `warm_gpu_then` left a device for the window's surface (or another surface's lives).
+#[cfg(target_os = "linux")]
+pub(crate) fn warm_gpu_made() -> bool {
+    super::prewarm::made()
+}
+
 /// Makes what a window's GPU frames start from (the device, the renderer's pipelines for a
 /// window's swap chain, the pipelines pinned to one kind each) in a process that shows nothing,
 /// and returns once the driver has compiled them. Direct3D keeps what the driver compiled, and
@@ -335,4 +416,22 @@ pub fn warm_gpu_cache() -> Result<(), String> {
     return crate::window::warm_gpu_cache();
     #[cfg(not(target_os = "windows"))]
     Ok(())
+}
+
+/// Cancels any in-flight GPU warm-up (`prewarm_gpu`, `warm_gpu`, or window GPU handover)
+/// and waits with a bounded timeout for its worker threads to exit cleanly.
+///
+/// Normal exits through [`AppHandle::quit`](crate::AppHandle::quit) or
+/// [`Tx::quit`](crate::Tx::quit) already drain GPU warm-up automatically. Call this before
+/// calling [`std::process::exit`] directly so platform driver `atexit` destructors (for
+/// example Vulkan/NVIDIA on Linux) never tear down underneath an active GPU init thread.
+///
+/// Returns `true` when all background GPU warm-up workers finished cleanly (or none were
+/// running, including on `wasm32`), and `false` if a worker did not finish within the
+/// shutdown timeout.
+pub fn shutdown_gpu() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    { matches!(super::device::shutdown_prewarm(), super::warm_machine::ShutdownOutcome::Drained) }
+    #[cfg(target_arch = "wasm32")]
+    { true }
 }

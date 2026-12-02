@@ -1,33 +1,18 @@
 //! Desktop development only. Use `scripts/rune-dev`: it validates edits before dx sees them.
 //! Long-lived state belongs to Runtime, never to tip-crate statics or cached view trait objects.
 
+use std::any::Any;
 use std::path::Path;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
-use crate::tooling::{AppSpec, Args, initial_state, runtime_for, tree_json_core};
-use crate::{Cx, El, KeyEvent, Tx};
-use std::any::Any;
-
-// The hot tip crate owns only these thin typed adapters. Runtime<HostState>, layout,
-// shell and headless loop are instantiated in the stable rune library, not recompiled per app edit.
-// Any's vtable supplies type_id/drop only; no patchable behavior is cached in it.
-pub(crate) struct HostState {
-    pub(crate) value: Box<dyn Any>,
-    spec: Box<dyn Any>,
-    view: fn(&HostState, &mut Cx<HostState>) -> El,
-    poll: fn(&mut HostState, f64, &mut Tx) -> bool,
-    setup: fn(&mut HostState, Waker),
-    key: fn(&mut HostState, &KeyEvent, &mut Tx) -> bool,
-}
+use crate::tooling::{AppSpec, Args, runtime_for_configured, tree_json_core};
 
 thread_local! {
-    static INITIAL: std::cell::RefCell<Option<HostState>> = const { std::cell::RefCell::new(None) };
     static ORIGINAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -47,109 +32,104 @@ pub(crate) fn originals_only() -> bool {
     ORIGINAL_ONLY.get()
 }
 
-fn view_adapter<S: 'static>(host: &HostState, cx: &mut Cx<HostState>) -> El {
-    let spec = host.spec.downcast_ref::<AppSpec<S>>().unwrap();
-    let state = host.value.downcast_ref::<S>().unwrap();
-    view_or_original(spec.view, state, cx, |state, typed| subsecond::HotFn::current(spec.view).call((state, typed)))
+/// Reuses one callback argument across a patched call and its startup fallback if the patched
+/// body panics:
+/// - `&mut T` reborrows for the patched attempt and hands the same mutable reference to the fallback;
+/// - any `T: Clone` (`Copy` values, shared references, or owned `Clone` types such as
+///   [`crate::FieldMenuRequest`]) clones for the patched attempt and moves the original into the
+///   fallback on panic.
+///
+/// Inherent methods on `HotArg<&mut T>` take precedence over [`HotCloneArg`] via method
+/// resolution, without `unsafe` or specialization.
+pub(crate) struct HotArg<T>(pub(crate) T);
+
+impl<'a, T: ?Sized> HotArg<&'a mut T> {
+    #[inline(always)]
+    pub(crate) fn attempt(&mut self) -> &mut T {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn fallback(self) -> &'a mut T {
+        self.0
+    }
 }
 
-fn view_or_original<S>(original: fn(&S, &mut Cx<S>) -> El, state: &S, cx: &mut Cx<HostState>, patched: impl FnOnce(&S, &mut Cx<S>) -> El) -> El {
-    let mut typed = cx.retype();
-    if ORIGINAL_ONLY.get() {
-        let tree = original(state, &mut typed);
-        cx.settings_from(typed);
-        return tree;
+pub(crate) trait HotCloneArg {
+    type Output;
+    fn attempt(&mut self) -> Self::Output;
+    fn fallback(self) -> Self::Output;
+}
+
+impl<T: Clone> HotCloneArg for HotArg<T> {
+    type Output = T;
+
+    #[inline(always)]
+    fn attempt(&mut self) -> T {
+        self.0.clone()
     }
-    let tree = match catch_unwind(AssertUnwindSafe(|| patched(state, &mut typed))) {
-        Ok(tree) => tree,
-        Err(_) => {
-            eprintln!("rune-hot: view panicked; rendering the original view");
-            // Discard context writes from the failed view and bypass the patch table.
-            typed = cx.retype();
-            original(state, &mut typed)
-        }
-    };
-    cx.settings_from(typed);
-    tree
+
+    #[inline(always)]
+    fn fallback(self) -> T {
+        self.0
+    }
+}
+
+/// Binds arguments against `f`'s parameter types so `&mut` places (such as `self.state`)
+/// reborrow automatically before wrapping each argument in [`HotArg`].
+#[inline(always)]
+pub(crate) fn wrap_args_1<A0, R>(_: fn(A0) -> R, a0: A0) -> (HotArg<A0>,) {
+    (HotArg(a0),)
+}
+
+#[inline(always)]
+pub(crate) fn wrap_args_2<A0, A1, R>(_: fn(A0, A1) -> R, a0: A0, a1: A1) -> (HotArg<A0>, HotArg<A1>) {
+    (HotArg(a0), HotArg(a1))
+}
+
+#[inline(always)]
+pub(crate) fn wrap_args_3<A0, A1, A2, R>(_: fn(A0, A1, A2) -> R, a0: A0, a1: A1, a2: A2) -> (HotArg<A0>, HotArg<A1>, HotArg<A2>) {
+    (HotArg(a0), HotArg(a1), HotArg(a2))
 }
 
 /// Calls `f` through the patch table; if the patched code panics, calls the startup `f` once
 /// instead, as a panicking view renders the original. Side effects of the panicked call stay.
+///
+/// Each argument expression is evaluated once into a [`HotArg`] so owned non-`Copy` `Clone`
+/// arguments (such as [`crate::FieldMenuRequest`]) work alongside `&mut T` and `Copy` arguments.
 macro_rules! patched_or_original {
-    ($what:literal, $f:expr, $($arg:expr),* $(,)?) => {{
+    ($what:literal, $f:expr, $a0:expr $(,)?) => {
+        $crate::hot::patched_or_original!(@invoke $what, $f, wrap_args_1, (a0), ($a0))
+    };
+    ($what:literal, $f:expr, $a0:expr, $a1:expr $(,)?) => {
+        $crate::hot::patched_or_original!(@invoke $what, $f, wrap_args_2, (a0, a1), ($a0, $a1))
+    };
+    ($what:literal, $f:expr, $a0:expr, $a1:expr, $a2:expr $(,)?) => {
+        $crate::hot::patched_or_original!(@invoke $what, $f, wrap_args_3, (a0, a1, a2), ($a0, $a1, $a2))
+    };
+    (@invoke $what:literal, $f:expr, $wrap:ident, ($($id:ident),+), ($($arg:expr),+)) => {{
+        use $crate::hot::HotCloneArg as _;
+        $crate::hot::HotArg(()).attempt();
         let f = $f;
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| subsecond::HotFn::current(f).call(($($arg,)*)))) {
+        let ($(mut $id,)+) = $crate::hot::$wrap(f, $($arg),+);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            subsecond::HotFn::current(f).call(($($id.attempt(),)+))
+        })) {
             Ok(value) => value,
             Err(_) => {
                 eprintln!(concat!("rune-hot: patched ", $what, " panicked; calling the original"));
-                f($($arg),*)
+                f($($id.fallback()),+)
             }
         }
     }};
 }
 pub(crate) use patched_or_original;
 
-fn poll_adapter<S: 'static>(host: &mut HostState, t: f64, tx: &mut Tx) -> bool {
-    let spec = host.spec.downcast_ref::<AppSpec<S>>().unwrap();
-    let Some(f) = spec.poll else { return false };
-    patched_or_original!("poll", f, host.value.downcast_mut::<S>().unwrap(), t, &mut *tx)
-}
-
-fn setup_adapter<S: 'static>(host: &mut HostState, waker: Waker) {
-    let spec = host.spec.downcast_ref::<AppSpec<S>>().unwrap();
-    if let Some(f) = spec.setup { f(host.value.downcast_mut::<S>().unwrap(), waker); }
-}
-
-fn key_adapter<S: 'static>(host: &mut HostState, key: &KeyEvent, tx: &mut Tx) -> bool {
-    let spec = host.spec.downcast_ref::<AppSpec<S>>().unwrap();
-    let Some(f) = spec.on_key else { return false };
-    patched_or_original!("on_key", f, host.value.downcast_mut::<S>().unwrap(), key, &mut *tx)
-}
-
-pub(crate) fn run<S: 'static>(spec: AppSpec<S>, args: Args) {
-    run_app(crate::App::new(spec), args);
-}
-
-pub(crate) fn run_app<S: 'static>(app: crate::App<S>, mut args: Args) {
-    if args.list_scenes {
-        for (name, _) in app.spec.scenes { println!("{name}"); }
-        return;
-    }
-    let frame = (app.chrome, app.titlebar);
-    let scene = args.scene.take();
-    let (spec, state, _, runtime) = app.into_parts(scene.as_deref());
-    let value = Box::new(state);
-    let shell = AppSpec {
-        title: spec.title, size: spec.size, min_size: spec.min_size, fonts: spec.fonts, families: spec.families,
-        scenes: &[], init: || INITIAL.with(|s| s.borrow_mut().take().expect("hot initial state")),
-        view: |s: &HostState, cx| (s.view)(s, cx),
-        poll: Some(|s: &mut HostState, t, tx| (s.poll)(s, t, tx)),
-        setup: Some(|s: &mut HostState, wake| (s.setup)(s, wake)),
-        on_key: Some(|s: &mut HostState, key, tx| (s.key)(s, key, tx)),
-    };
-    let state = HostState { value, spec: Box::new(spec), view: view_adapter::<S>, poll: poll_adapter::<S>, setup: setup_adapter::<S>, key: key_adapter::<S> };
-    run_host(shell, state, args, runtime.retype_settings(), frame);
-}
-
-#[inline(never)]
-fn run_host(spec: AppSpec<HostState>, state: HostState, args: Args, runtime: crate::app::RuntimeConfig<HostState>, frame: (crate::Chrome, Option<crate::Titlebar>)) {
-    INITIAL.with(|slot| { assert!(slot.borrow().is_none()); *slot.borrow_mut() = Some(state); });
-    if args.snap_on_patch.is_some() {
-        let state = initial_state(&spec, args.scene.as_deref());
-        return headless(&spec, state, args, runtime);
-    }
-    let mut app = crate::App::new(spec);
-    app.runtime = runtime;
-    // The window's frame is the app's, as without hot reload.
-    (app.chrome, app.titlebar) = frame;
-    if args.headless() { crate::tooling::headless(app, args); }
-    else if let Err(error) = crate::window::run(app, args) { panic!("{error}"); }
-}
-
-/// `--snap-on-patch` for a window from `run_windows*`, `WindowSpec::from_app` or `App::window`:
-/// the same typed `Runtime<S>` a native window builds, so its view, poll and on_key patch the
-/// way they do on screen.
+/// `--snap-on-patch` for a window from `rune::run`, `App::run`, `run_windows*`,
+/// `WindowSpec::from_app` or `App::window`: the same typed `Runtime<S>` a native window
+/// builds, so its view and callbacks patch the way they do on screen.
 pub(crate) fn snap_window<S: 'static>(app: crate::App<S>, args: Args) {
+    crate::credentials::note_headless_runtime();
     let (spec, state, _, runtime) = app.into_parts(args.scene.as_deref());
     headless(&spec, state, args, runtime);
 }
@@ -161,8 +141,14 @@ pub(crate) fn enable() {
     if let Some(path) = std::env::var_os("RUNE_HOT_PARK") {
         // Desk mode: another Mac runs this binary. The build Mac's copy only reports where dx
         // built it, and exits before it can connect and take the patches meant for the desk.
-        let exe = std::env::current_exe().expect("rune-hot: current exe");
-        atomic_write(Path::new(&path), exe.as_os_str().as_encoded_bytes());
+        let Ok(exe) = std::env::current_exe() else {
+            eprintln!("rune-hot: cannot name this binary; the desk Mac has nothing to run");
+            std::process::exit(1);
+        };
+        if let Err(error) = atomic_write(Path::new(&path), exe.as_os_str().as_encoded_bytes()) {
+            eprintln!("rune-hot: could not park {} at {}: {error}", exe.display(), path.to_string_lossy());
+            std::process::exit(1);
+        }
         eprintln!("rune-hot: parked {}; the desk Mac runs it", exe.display());
         std::process::exit(0);
     }
@@ -281,11 +267,29 @@ impl Drop for Session {
     fn drop(&mut self) { self.hub.wakers.lock().unwrap().retain(|(id, _)| *id != self.id); }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) {
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).unwrap(); }
+/// Writes `bytes` to `path` through a temporary file, so a reader sees all of it or none.
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
     let temp = path.with_extension("tmp");
-    std::fs::write(&temp, bytes).unwrap();
-    std::fs::rename(temp, path).unwrap();
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(temp, path)
+}
+
+/// Publishes one snapshot's PNG and the JSON tree beside it, through a temporary PNG so a
+/// reader never sees half a frame. A dev tool's write failing (a disk filling, a folder
+/// removed) is reported, not a panic: the app keeps running and the next request retries.
+fn publish_snapshot(png: &Path, pixels: &[u8], tree: &Value, (w, h): (u32, u32)) -> Result<(), String> {
+    let temp = png.with_extension("tmp.png");
+    if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?; }
+    let file = std::fs::File::create(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fastest);
+    encoder.write_header().map_err(|e| format!("{}: {e}", temp.display()))?.write_image_data(pixels).map_err(|e| format!("{}: {e}", temp.display()))?;
+    std::fs::rename(&temp, png).map_err(|e| format!("{}: {e}", png.display()))?;
+    let json = serde_json::to_vec_pretty(tree).map_err(|e| format!("{}: {e}", png.display()))?;
+    atomic_write(&png.with_extension("json"), &json).map_err(|e| format!("{}: {e}", png.with_extension("json").display()))
 }
 
 #[cfg(test)]
@@ -318,13 +322,14 @@ fn control_input_core(core: &mut RuntimeCore, app: &mut dyn AppDriver, command: 
 /// `{"id":3,"pause":true}`, `{"id":4,"step":0.05}`, or `{"id":5,"quit":true}`.
 /// Every request and patch publishes a PNG + JSON tree, then a flushed completion marker.
 #[inline]
-fn headless<S: 'static>(spec: &AppSpec<S>, state: S, args: Args, runtime: crate::app::RuntimeConfig<S>) {
+fn headless<S: 'static>(spec: &AppSpec<S>, state: S, args: Args, mut runtime: crate::app::RuntimeConfig<S>) {
     assert!(enabled(), "--snap-on-patch requires --hot or RUNE_HOT=1 (use scripts/rune-dev)");
+    runtime.respect_user_font_smoothing = false;
+    if let Some(mode) = args.font_smoothing { runtime.font_smoothing = mode; }
     let size = args.size.unwrap_or(spec.size);
     let scale = args.scale.unwrap_or(2.0);
     let (wake, sleep) = std::sync::mpsc::channel();
-    let mut rt = runtime_for(spec, state, size, Env { system_dark: args.theme.as_deref() != Some("light"), scale }, Arc::new(move || { wake.send(()).ok(); }));
-    rt.configure(runtime);
+    let mut rt = runtime_for_configured(spec, state, size, Env { system_dark: args.theme.as_deref() != Some("light"), scale }, Arc::new(move || { wake.send(()).ok(); }), Some(runtime));
     let state_addr = format!("{:p}", crate::runtime::handler_state_ref(&rt.state) as *const dyn Any as *const ());
     let (core, mut app) = rt.split_mut();
     headless_core(core, &mut app, state_addr, size, scale, args, sleep);
@@ -340,10 +345,13 @@ fn headless_core(
     sleep: std::sync::mpsc::Receiver<()>,
 ) {
     if let Some(bars) = args.scroll_bars { core.set_system_scroll_bars(bars); }
-    let gpu = Gpu::new(Gpu::instance(), None);
     let srgb_blend = core.srgb_blend();
-    let target_format = if srgb_blend { OFFSCREEN_FORMAT.remove_srgb_suffix() } else { OFFSCREEN_FORMAT };
-    let mut renderer = Renderer::new(&gpu.device, target_format);
+    let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
+    let (gpu, mut renderer) = Gpu::for_headless_setup(wgpu::Features::empty(), |gpu| {
+        Renderer::try_new_classified(&gpu.device, target_format)
+            .map_err(crate::render::SurfaceSetupError::from_shader)
+    })
+    .unwrap_or_else(|e| panic!("{}", e.message));
     renderer.set_srgb_blend(srgb_blend);
     let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);
     let mut target = Offscreen::with_format(&gpu.device, w, h, target_format);
@@ -387,34 +395,32 @@ fn headless_core(
         let generation = core.frame.hot().unwrap().seen;
         if first || requested || before != generation {
             if renderer.srgb_blend() != core.srgb_blend() {
-                let format = if core.srgb_blend() { OFFSCREEN_FORMAT.remove_srgb_suffix() } else { OFFSCREEN_FORMAT };
+                let format = if core.srgb_blend() { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
                 crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, format, core);
                 target = Offscreen::with_format(&gpu.device, w, h, format);
             }
             renderer.upload_images(&gpu.device, &gpu.queue, &mut core.images);
             renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
             renderer.set_fade_stops(core.fade_stops());
+            renderer.set_element_shaders(core.element_shaders());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, core.clear_color());
             target.copy(&mut enc);
             gpu.queue.submit([enc.finish()]);
             let pixels = target.read(&gpu.device);
-            let pixels_ns = crate::time::system_now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-            let temp = png.with_extension("tmp.png");
-            if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).unwrap(); }
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&temp).unwrap()), w, h);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Fastest);
-            encoder.write_header().unwrap().write_image_data(&pixels).expect("hot snapshot");
-            std::fs::rename(temp, png).expect("publish hot snapshot");
+            let pixels_ns = crate::time::system_now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
             let mut tree = tree_json_core(core, core.clock);
             tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": state_addr, "request": command["id"], "pixels_ns": pixels_ns, "scrolls": core.hot_scrolls(), "motion": core.tree.hot_motion(&core.scene)});
-            atomic_write(&png.with_extension("json"), &serde_json::to_vec_pretty(&tree).unwrap());
-            println!("rune-hot-pixels {}", tree["hot"]);
-            use std::io::Write;
-            std::io::stdout().flush().unwrap();
+            crate::tooling::apply_tree_hook(&mut tree);
+            match publish_snapshot(png, &pixels, &tree, (w, h)) {
+                Ok(()) => {
+                    use std::io::Write as _;
+                    println!("rune-hot-pixels {}", tree["hot"]);
+                    std::io::stdout().flush().ok();
+                }
+                Err(error) => eprintln!("rune-hot: could not publish {}: {error}", png.display()),
+            }
             first = false;
         }
         // The patch callback wakes immediately; control files are checked at a bounded cadence.

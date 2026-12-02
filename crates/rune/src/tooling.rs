@@ -22,16 +22,27 @@ pub struct AppSpec<S: 'static> {
     pub init: fn() -> S,
     pub view: fn(&S, &mut Cx<S>) -> El,
     /// Named states for snapshots: each modifies the initial state.
+    #[allow(clippy::type_complexity)]
     pub scenes: &'static [(&'static str, fn(&mut S))],
     /// Font files replacing the built-in Inter (empty keeps it), and the sans/mono family names
-    /// (CSS lists; `ui-monospace` stands for [`Family::SystemMono`](crate::Family::SystemMono)'s
-    /// families, so mono spans can be SF Mono).
+    /// (CSS lists; defaults to `("Inter", "ui-monospace")` on native, where `ui-monospace` stands
+    /// for [`Family::SystemMono`](crate::Family::SystemMono)'s families loaded lazily on first
+    /// mono use, and `("Inter", "IBM Plex Mono")` on web when `fonts` is empty).
     pub fonts: &'static [&'static [u8]],
     pub families: (&'static str, &'static str),
-    /// Called once with a waker other threads use when new data arrives.
+    /// Called once at startup with a waker other threads use when new data arrives.
+    /// With `rune/hot` enabled, also re-runs through the patch table after each live edit
+    /// before the view recommits so theme and font edits take effect without a restart.
     pub setup: Option<fn(&mut S, Waker)>,
-    /// Called at the start of every frame with seconds since start (virtual when headless);
-    /// true when state changed.
+    /// Called at the start of every frame with seconds since start (virtual when headless;
+    /// skipped when a resting timer's poll already stood for it) so background data and timers
+    /// can update the tree before input routes. Queued input and event handlers then run;
+    /// whenever a non-`live_only` handler runs, `poll` runs again at the same frame clock before
+    /// the view commits, alternating with any input `poll` itself queues (`Tx::send_key`) up to
+    /// 4 follow-up rounds so work queued in a turn never waits for the next mouse move or wake.
+    /// Idle frames, animation-only frames, `Tx::live_only` handlers, layout observers, and apps
+    /// without `poll` run no extra poll; call `Tx::request_poll` from a `live_only` handler or
+    /// outside a frame when one is still needed. Return true when state changed.
     pub poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     /// Keys unhandled by the focused control, or every key while nothing has focus
     /// (`Tx::focused` tells which); true consumes the key. The rune README's "Key routing"
@@ -51,7 +62,7 @@ impl<S: 'static> AppSpec<S> {
             view,
             scenes: &[],
             fonts: &[],
-            families: ("Inter", "Inter"),
+            families: ("Inter", "ui-monospace"),
             setup: None,
             poll: None,
             on_key: None,
@@ -119,11 +130,52 @@ impl Default for Chrome {
     }
 }
 
+type TreeHook = std::sync::Arc<dyn Fn(&mut Value) + Send + Sync>;
+
 static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static APP_ID: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static TREE_HOOK: std::sync::RwLock<Option<TreeHook>> = std::sync::RwLock::new(None);
 
-/// The application id the window reports to the desktop (Wayland `app_id`, X11 `WM_CLASS`), so
-/// compositors match it to the app's `.desktop` entry, icon and window rules. Call before `run`.
+/// Registers a hook that runs on each element tree JSON (`--tree`, `--tree-at`, `--desktop --tree`)
+/// right before it is written, so a host can attach its own state (such as app-managed focus) to
+/// the dump. Calling this again replaces the previous hook.
+pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) {
+    *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(f));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_tree_hook() {
+    *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(crate) fn apply_tree_hook(tree: &mut Value) {
+    let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(hook) = hook { hook(tree); }
+}
+
+/// Output path for `--tree-at` entry `index`: `<stem>.<index>.json` when `base` ends with
+/// `.json`, otherwise `<base>.<index>.json`.
+pub(crate) fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
+    if base.extension().is_some_and(|ext| ext == "json") {
+        base.with_extension(format!("{index}.json"))
+    } else {
+        let mut s = base.as_os_str().to_os_string();
+        s.push(format!(".{index}.json"));
+        PathBuf::from(s)
+    }
+}
+
+pub(crate) fn write_tree_file(path: &std::path::Path, text: &str) {
+    if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(path, text).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+}
+
+/// The default application id windows report to the desktop (Wayland `app_id`, X11 `WM_CLASS`),
+/// so compositors match them to the app's `.desktop` entry, icon and window rules. Call before
+/// `run`. Override per window with [`App::app_id`](crate::App::app_id) or
+/// [`WindowSpec::app_id`](crate::WindowSpec::app_id).
 pub fn set_app_id(id: &'static str) {
     APP_ID.set(id).ok();
 }
@@ -136,14 +188,27 @@ pub(crate) fn app_id() -> Option<&'static str> {
 /// Command-line arguments Rune didn't recognise, in order, for the app to interpret. Ready
 /// before any window: called before `run` (to pick the file a window opens, say), it reads
 /// Rune's flags from the process's arguments as `run` will, `--help` and a malformed flag
-/// included. The first read wins, so an app that passes `App::args` reads this after `run`
-/// starts.
+/// included. In a release build without Rune's `tooling` feature, Rune parses no process flags
+/// and returns every argument untouched. The first read wins, so an app that passes `App::args`
+/// reads this after `run` starts.
 pub fn extra_args() -> &'static [String] {
     if EXTRA.get().is_none() { Args::parse(); }
     EXTRA.get().map_or(&[], |v| v.as_slice())
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
 pub(crate) fn runtime_for<S: 'static>(spec: &AppSpec<S>, state: S, size: (f32, f32), env: Env, waker: Waker) -> Runtime<S> {
+    runtime_for_configured(spec, state, size, env, waker, None)
+}
+
+pub(crate) fn runtime_for_configured<S: 'static>(
+    spec: &AppSpec<S>,
+    state: S,
+    size: (f32, f32),
+    env: Env,
+    waker: Waker,
+    config: Option<crate::app::RuntimeConfig<S>>,
+) -> Runtime<S> {
     crate::marks::mark("text.begin");
     let text = TextSystem::for_window(spec.fonts, spec.families);
     crate::marks::mark("text.fonts");
@@ -152,18 +217,44 @@ pub(crate) fn runtime_for<S: 'static>(spec: &AppSpec<S>, state: S, size: (f32, f
     rt.on_key = spec.on_key;
     rt.motion.enable_motion_needs_cause();
     rt.host.window_title.start(spec.title);
-    // The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`), never the machine's own
-    // settings, so a headless snap shows an app in a contrast theme or under Increase Contrast.
+    // The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`,
+    // `RUNE_REDUCE_TRANSPARENCY`, `RUNE_TEXT_SCALE`), never the machine's own settings, so a
+    // headless snap shows an app in a contrast theme, under Increase Contrast / Reduce
+    // Transparency, or at a scaled system text size.
     rt.set_system_contrast(crate::platform::preferences::contrast_preset());
     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_preset());
+    rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency_preset());
+    if let Some(text_scale) = crate::platform::text_scale::preset() {
+        rt.set_system_text_scale(text_scale);
+    }
     rt.set_live_waker(waker.clone());
     #[cfg(feature = "hot")]
     if crate::hot::enabled() {
         rt.frame.set_hot(crate::hot::Session::connect(waker.clone()));
     }
+    // Apply App-level runtime settings (including `emoji_family` and `font_smoothing`) before
+    // `setup` runs so measurements in `setup` use the window's configured `TextSystem` and keep
+    // their shaped layouts warm into the first frame.
+    if let Some(config) = config {
+        rt.configure(config);
+    }
     if let Some(f) = spec.setup {
+        #[cfg(feature = "hot")]
+        {
+            rt.hooks.setup = Some((f, waker.clone()));
+        }
         crate::marks::mark("app.setup");
-        f(&mut rt.state, waker);
+        let ((), setup) = crate::with_scene_setup(|| {
+            crate::text::lend(&mut rt.text, || {
+                #[cfg(feature = "hot")]
+                if crate::hot::enabled() {
+                    crate::hot::patched_or_original!("setup", f, &mut rt.state, waker);
+                    return;
+                }
+                f(&mut rt.state, waker);
+            })
+        });
+        rt.core_mut().frame.merge_scene_setup(setup);
         crate::marks::mark("app.setup.done");
     }
     rt
@@ -176,6 +267,8 @@ mod crop;
 #[path = "tooling/eased_input.rs"]
 mod eased_input;
 pub(crate) use eased_input::step_resize;
+#[path = "tooling/flags.rs"]
+mod flags;
 #[path = "tooling/headless.rs"]
 mod headless;
 #[path = "tooling/loop_check.rs"]
@@ -193,9 +286,9 @@ mod trace;
 
 pub use args::{Args, is_headless};
 pub use args::{RELAUNCH_DROPS, without_relaunch_drops};
+pub use flags::{FlagSpec, FlagValue, flags};
 pub(crate) use args::*;
 pub use headless::headless;
-#[cfg(not(target_arch = "wasm32"))]
 pub use perf_warn::launch::process_age;
 pub(crate) use headless::*;
 pub(crate) use key_names::{key_named, script_key_base, script_mods};
@@ -209,9 +302,6 @@ use trace::r2;
 /// Opens the app's window and quits when it closes (`App` for other lifetimes), or renders
 /// headless for the tooling arguments.
 pub fn run<S: 'static>(spec: AppSpec<S>) {
-    #[cfg(feature = "hot")]
-    crate::hot::run(spec, Args::parse());
-    #[cfg(not(feature = "hot"))]
     crate::app::App::new(spec).run();
 }
 
@@ -224,31 +314,49 @@ pub fn run_windows<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(factory: i
 
 /// Run a window factory with process-level options, such as macOS accessory activation.
 pub fn run_windows_with<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, factory: impl FnOnce(&[crate::Display]) -> I + 'static) {
-    started(try_run_windows_with(options, factory));
+    finish_start(run_window_factory(options, window_args(None, Args::parse), erase(factory)));
 }
 
 /// `run_windows_with`, returning an error instead of exiting when the event loop can't start
-/// (no display over ssh or in CI, no Wayland or X11 server) or fails.
+/// (no display over ssh or in CI, no Wayland or X11 server), fails, or no initial window can
+/// be created.
 pub fn try_run_windows_with<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<(), String> {
-    run_window_factory(options, window_args(None, Args::parse), erase(factory))
+    run_window_factory(options, window_args(None, Args::parse), erase(factory)).map_err(StartError::message)
 }
 
 /// Run a window factory with explicit Rune arguments, without reading the host CLI.
 /// Pass `[]` to isolate an embedding application's flags before display discovery.
 pub fn run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, args: impl IntoIterator<Item = String>, factory: impl FnOnce(&[crate::Display]) -> I + 'static) {
-    started(try_run_windows_with_args(options, args, factory));
+    finish_start(run_window_factory(options, window_args(Some(args.into_iter().collect()), Args::parse), erase(factory)));
 }
 
 /// `run_windows_with_args`, returning an error instead of exiting when the event loop can't
-/// start or fails.
+/// start, fails, or no initial window can be created.
 pub fn try_run_windows_with_args<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(options: crate::RunOptions, args: impl IntoIterator<Item = String>, factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Result<(), String> {
-    run_window_factory(options, window_args(Some(args.into_iter().collect()), Args::parse), erase(factory))
+    run_window_factory(options, window_args(Some(args.into_iter().collect()), Args::parse), erase(factory)).map_err(StartError::message)
 }
 
 /// What `run` says to a release build without the `tooling` feature asked for a headless run.
 #[cfg(not(any(feature = "tooling", debug_assertions)))]
 pub(crate) const WITHOUT_TOOLING: &str = "this build has no agent tooling (--snap, --tree, --script, --trace, --strip, --video, ...): \
     a release build has it with Rune's `tooling` feature (rune = { ..., features = [\"tooling\"] }); debug builds always do";
+
+/// Distinguishes window startup errors (CLI exit 1) from headless tooling errors (CLI exit 2)
+/// so fallible `try_run*` paths return `Err(String)` without terminating a test process while
+/// CLI `run*` entry points keep their exit codes.
+pub(crate) enum StartError {
+    Window(String),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Headless(String),
+}
+
+impl StartError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Window(error) | Self::Headless(error) => error,
+        }
+    }
+}
 
 /// Reports a failed startup and exits the process on native targets. wasm32 has no process
 /// exit, so there it panics.
@@ -265,6 +373,21 @@ pub(crate) fn started(result: Result<(), String>) {
     if let Err(error) = result { panic!("{error}"); }
 }
 
+/// Like `started`, preserving exit code 2 for headless tooling failures.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn finish_start(result: Result<(), StartError>) {
+    match result {
+        Ok(()) => {}
+        Err(StartError::Window(error)) => started(Err(error)),
+        Err(StartError::Headless(error)) => die(&error),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn finish_start(result: Result<(), StartError>) {
+    started(result.map_err(StartError::message));
+}
+
 type Factory = Box<dyn FnOnce(&[crate::Display]) -> Vec<crate::AnyWindowSpec>>;
 
 fn erase<I: IntoIterator<Item: Into<crate::AnyWindowSpec>>>(factory: impl FnOnce(&[crate::Display]) -> I + 'static) -> Factory {
@@ -275,47 +398,66 @@ pub(crate) fn window_args(args: Option<Vec<String>>, process: impl FnOnce() -> A
     args.map_or_else(process, Args::parse_from)
 }
 
-fn run_window_factory(options: crate::RunOptions, args: Args, factory: Factory) -> Result<(), String> {
+fn run_window_factory(options: crate::RunOptions, args: Args, factory: Factory) -> Result<(), StartError> {
     if args.headless() {
         #[cfg(any(feature = "tooling", debug_assertions))]
         {
             crate::render::discard_prewarm();
+            let _opened = OpenedGuard::new();
             let displays = desktop(&args, read_script(&args).as_ref()).displays();
+            crate::window::displays::reset();
+            crate::window::displays::remember(&displays);
             headless_window(factory(&displays), &displays, args, options)
         }
         #[cfg(not(any(feature = "tooling", debug_assertions)))]
-        Err(WITHOUT_TOOLING.into())
+        Err(StartError::Window(WITHOUT_TOOLING.into()))
     } else {
-        crate::window::run_windows(factory, args, options)
+        crate::window::run_windows(factory, args, options).map_err(StartError::Window)
     }
 }
 
 /// Lists the windows, or renders the one `--window KEY` selects (the first by default) with its
-/// own state. Windows that apps added with `App::window` are selectable too.
-fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions) -> Result<(), String> {
+/// own state. Windows that apps added with `App::window` or opened with `open_window` are
+/// selectable too.
+fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions) -> Result<(), StartError> {
     let mut windows = crate::windows::flatten(windows);
-    crate::windows::validate(&windows).unwrap_or_else(|e| die(&e));
+    windows.extend(crate::windows::flatten(crate::windows::take_opened()));
+    crate::windows::validate(&windows).map_err(StartError::Headless)?;
+    let scale = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).scale as f32;
     if args.list_windows {
+        if args.scene.is_some() && !windows.is_empty() {
+            return list_windows_with_scene(windows, &args, scale);
+        }
         for window in windows { println!("{}", window.key()); }
         return Ok(());
     }
-    let index = match args.window.as_deref() {
-        Some(key) => windows.iter().position(|w| w.key() == key).unwrap_or_else(|| die(&format!("no window {key:?}; use --list-windows"))),
-        None if !windows.is_empty() => 0,
-        None => die("the app created no windows"),
+    if windows.is_empty() {
+        return Err(StartError::Headless("the app created no windows".into()));
+    }
+    let static_index = match args.window.as_deref() {
+        Some(key) => windows.iter().position(|w| w.key() == key),
+        None => Some(0),
     };
     if args.desktop.is_some() {
         crate::tooling::interaction::gate::headless();
-        crate::desktop::run(windows, index, args, options.accessory);
-        return Ok(());
+        return crate::desktop::run(windows, static_index, args, options.accessory).map_err(StartError::Headless);
+    }
+    let Some(index) = static_index else {
+        return run_headless_windows(windows, args, scale);
+    };
+    if windows.len() > 1
+        && windows.iter().any(crate::AnyWindowSpec::is_shared)
+        && args.html.is_none()
+        && !args.list_scenes
+    {
+        return run_headless_windows_selected(windows, index, args, scale);
     }
     let mut window = windows.remove(index);
     let args = window.resolve_args(args);
     if !args.headless() {
-        return crate::window::run_windows(Box::new(move |_| vec![window]), args, options);
+        return crate::window::run_windows(Box::new(move |_| vec![window]), args, options).map_err(StartError::Window);
     }
-    let scale = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).scale;
-    window.headless(args, scale as f32)
+    window.headless(args, scale)
 }
 
 /// `run` with a compositor drawing every frame (see `compose`); `App::compositor` for other lifetimes.
@@ -348,26 +490,50 @@ pub(crate) enum Pos {
     Key(String),
     /// Relative to the last pointer-down position.
     Rel(f32, f32),
+    /// Eased fraction `0.0..=1.0` from the last pointer-down position toward the centre of
+    /// `key`'s shown part, measured when the drag starts and cached in `drag_target`.
+    Toward(String, f32),
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum Kind {
     /// A named time with no input effect.
     Mark(String),
+    /// Switch the active headless script window to the open window keyed by this string.
+    SelectWindow(String),
+    /// Waits in headless `--script` up to `wait_s` seconds until an element with `key` exists,
+    /// pumping zero-dt frames with the clock stopped.
+    AwaitKey { key: String, wait_s: f64 },
     Focus(bool),
+    /// Focus the element keyed `key` (as `Tx::focus(key, ring)`), showing its focus ring when `ring`.
+    FocusKey { key: String, ring: bool },
     /// The app reopened (macOS: its Dock icon clicked).
     Reopen,
+    /// A system power or session-lock transition (`App::on_power`).
+    Power(crate::PowerEvent),
+    /// A user-initiated close request (`App::on_close_request`).
+    CloseRequest,
+    /// An OS-initiated application quit request (`App::on_quit_request` /
+    /// `App::on_quit_request_with_reason`); `None` defaults to `QuitReason::User` and maps to
+    /// `ScriptEvent::QuitRequest`.
+    QuitRequest(Option<crate::QuitReason>),
     /// A link the system opened with the app (`App::on_open_url`).
     OpenUrl(String),
+    /// Files the system opened with the app (`App::on_open_files`).
+    OpenFiles(Vec<PathBuf>),
     Menu(String),
     /// Answers the open pop-up menu: an item's id, or `None` to dismiss it.
     PopupMenu(Option<String>),
     /// Answers the open file dialog: the chosen path, or `None` to cancel it.
     FileDialog(Option<PathBuf>),
+    /// Answers the open file dialog with multiple chosen paths (`{"type": "file-dialog", "paths": [...]}`).
+    FileDialogFiles(Vec<PathBuf>),
     Physical(crate::PhysicalInput),
     /// A registered global shortcut, delivered only to its handler.
     Shortcut(crate::Shortcut),
     Move,
+    /// Relative mouse motion while pointer lock is held (`{"type": "pointer-motion", "dx": …, "dy": …}`).
+    PointerMotion(f32, f32),
     Down,
     Up,
     SecondaryDown,
@@ -420,15 +586,17 @@ pub(crate) fn script_input(
     (x, y): (f32, f32),
 ) -> bool {
     match kind {
-        Kind::Focus(focused) => core.window_focus(app, *focused),
+        Kind::Focus(focused) => { core.window_focus(app, *focused); }
+        Kind::FocusKey { key, ring } => core.script_focus_key(key.clone(), *ring),
         Kind::Move => core.pointer_move(app, x, y),
+        Kind::PointerMotion(dx, dy) => core.pointer_motion(*dx, *dy),
         Kind::Down => core.pointer_down(app, x, y),
         Kind::Up => core.pointer_up(app, x, y),
         Kind::SecondaryDown => core.secondary_down(x, y),
         Kind::SecondaryUp => core.secondary_up(app, x, y),
         Kind::Key(k, false) => core.key(k.clone()),
         Kind::Key(k, true) => core.repeat_key(k.clone()),
-        Kind::Physical(event) => core.physical_input(*event),
+        Kind::Physical(event) => core.physical_input(event.clone()),
         Kind::Paste(content) => core.paste_content(content.clone()),
         Kind::Ime(ime) => core.ime(ime.clone()),
         Kind::Wheel(dx, dy) => { let z = core.zoom(); wheel(core, (x, y), *dx / z, *dy / z); }
@@ -447,23 +615,41 @@ pub(crate) fn script_input(
         Kind::ButtonDown(b) => core.button_down(app, x, y, *b),
         Kind::ButtonUp(b) => core.button_up(app, x, y, *b),
         Kind::KeyUp(k) => { core.key_up(app, k.clone()); }
-        Kind::PhysicalKey(event, k, base) => core.physical_key_input(app, *event, k.clone(), *base),
-        Kind::Mark(_) | Kind::Reopen | Kind::OpenUrl(_) | Kind::Menu(_) | Kind::PopupMenu(_)
-        | Kind::FileDialog(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
+        Kind::PhysicalKey(event, k, base) => core.physical_key_input(app, event.clone(), k.clone(), *base),
+        Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Menu(_) | Kind::PopupMenu(_)
+        | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
     }
     true
 }
 
-/// Where a script event lands, in view points: a point over the view's zoom, an element's centre
-/// found when the event runs, the pointer for a wheel-like event without a point of its own, or
-/// an offset from the last press. The headless host and `--window-script` both land events here.
-pub(crate) fn script_point(rt: &RuntimeCore, e: &Ev, last_down: (f32, f32)) -> Result<(f32, f32), String> {
+/// Where a script event lands, in view points: a point over the view's zoom, the centre of the
+/// shown part of an element found when the event runs (`RuntimeCore::find_shown`: an element no
+/// part of which is shown is an error, not an event sent to a point nothing is drawn at), the
+/// pointer for a wheel-like event without a point of its own, or an offset from the last press.
+/// The headless host and `--window-script` both land events here.
+pub(crate) fn script_point(
+    rt: &RuntimeCore,
+    e: &Ev,
+    last_down: (f32, f32),
+    drag_target: &mut Option<(f32, f32)>,
+) -> Result<(f32, f32), String> {
     Ok(match &e.pos {
         // A script's points are the window's; the view's are over its zoom.
         Pos::Xy(x, y) => (*x / rt.zoom(), *y / rt.zoom()),
-        Pos::Key(key) => rt.find(key).ok_or_else(|| format!("no element with key {key:?}"))?,
+        Pos::Key(key) => rt.find_shown(key)?,
         Pos::Rel(_, _) if e.kind.at_pointer() => rt.pointer().unwrap_or((0.0, 0.0)),
         Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
+        Pos::Toward(key, f) => {
+            let target = match *drag_target {
+                Some(target) => target,
+                None => {
+                    let measured = rt.find_shown(key)?;
+                    *drag_target = Some(measured);
+                    measured
+                }
+            };
+            (last_down.0 + (target.0 - last_down.0) * *f, last_down.1 + (target.1 - last_down.1) * *f)
+        }
     })
 }
 
@@ -536,19 +722,30 @@ impl Ev {
             Pos::Xy(x, y) => ScriptPoint::At(*x, *y),
             Pos::Key(key) => ScriptPoint::Element(key.clone()),
             Pos::Rel(dx, dy) => ScriptPoint::FromDown(*dx, *dy),
+            Pos::Toward(key, _) => ScriptPoint::Toward(key.clone()),
         };
         let pointer = |action| ScriptEvent::Pointer { action, at: at() };
         let event = match &self.kind {
             Kind::Mark(name) => ScriptEvent::Mark(name.clone()),
+            Kind::SelectWindow(key) => ScriptEvent::Window(key.clone()),
+            Kind::AwaitKey { key, wait_s } => ScriptEvent::AwaitKey { key: key.clone(), wait_s: *wait_s },
             Kind::Focus(focused) => ScriptEvent::Focus(*focused),
+            Kind::FocusKey { key, ring } => ScriptEvent::FocusKey { key: key.clone(), ring: *ring },
             Kind::Reopen => ScriptEvent::Reopen,
+            Kind::Power(event) => ScriptEvent::Power(*event),
+            Kind::CloseRequest => ScriptEvent::CloseRequest,
+            Kind::QuitRequest(None) => ScriptEvent::QuitRequest,
+            Kind::QuitRequest(Some(reason)) => ScriptEvent::QuitRequestWithReason(*reason),
             Kind::OpenUrl(url) => ScriptEvent::OpenUrl(url.clone()),
+            Kind::OpenFiles(paths) => ScriptEvent::OpenFiles(paths.clone()),
             Kind::Menu(item) => ScriptEvent::Menu(item.clone()),
             Kind::PopupMenu(picked) => ScriptEvent::PopupMenu(picked.clone()),
             Kind::FileDialog(path) => ScriptEvent::FileDialog(path.clone()),
-            Kind::Physical(input) => ScriptEvent::Physical(*input),
+            Kind::FileDialogFiles(paths) => ScriptEvent::FileDialogFiles(paths.clone()),
+            Kind::Physical(input) => ScriptEvent::Physical(input.clone()),
             Kind::Shortcut(chord) => ScriptEvent::Shortcut(chord.clone()),
             Kind::Move => pointer(PointerAction::Move),
+            Kind::PointerMotion(dx, dy) => ScriptEvent::PointerMotion { dx: *dx, dy: *dy },
             Kind::Down => pointer(PointerAction::Down),
             Kind::Up => pointer(PointerAction::Up),
             Kind::SecondaryDown => pointer(PointerAction::SecondaryDown),
@@ -600,8 +797,16 @@ pub(crate) fn desktop(args: &Args, script: Option<&Value>) -> crate::desktop::di
     let size = args.desktop.as_ref().map(|path| match args.size {
         Some((w, h)) => (f64::from(w), f64::from(h)),
         None => {
-            let (w, h) = ::image::image_dimensions(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-            (f64::from(w) / scale, f64::from(h) / scale)
+            #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+            {
+                let (w, h) = ::image::image_dimensions(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+                (f64::from(w) / scale, f64::from(h) / scale)
+            }
+            #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+            {
+                let _ = (path, scale);
+                die("desktop backdrop images require native or the `png` feature")
+            }
         }
     });
     crate::desktop::displays::VirtualDesktop::from_script_sized(script, scale, size).unwrap_or_else(|e| die(&e))
@@ -629,9 +834,21 @@ pub(crate) mod virtual_desktop;
 #[cfg(test)]
 pub(crate) mod test_alloc;
 #[cfg(test)]
+#[path = "tooling/args_tests.rs"]
+mod args_tests;
+#[cfg(test)]
 #[path = "tooling/window_tests.rs"]
 mod window_tests;
 
 #[cfg(test)]
 #[path = "tooling/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tooling/tree_at_drag_tests.rs"]
+mod tree_at_drag_tests;
+#[cfg(test)]
+#[path = "tooling/strip_tests.rs"]
+mod strip_tests;
+#[cfg(test)]
+#[path = "tooling/scene_setup_tests.rs"]
+mod scene_setup_tests;

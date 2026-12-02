@@ -123,12 +123,79 @@ pub enum ScriptEvent {
     /// A hardware key or modifier change (`{"physical": …}`).
     Physical(crate::PhysicalInput),
     Pointer { action: PointerAction, at: ScriptPoint },
+    /// `{"type": "pointer-motion", "dx": …, "dy": …}`: relative mouse motion while pointer lock
+    /// is held (`El::pointer_lock`, `Runtime::pointer_motion`).
+    ///
+    /// ```
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::PointerMotion { dx: 40.0, dy: -2.5 };
+    /// # assert!(
+    /// // JSON script event: {"t": 0.2, "type": "pointer-motion", "dx": 40, "dy": -2.5}
+    /// matches!(event, ScriptEvent::PointerMotion { dx, dy } if dx == 40.0 && dy == -2.5)
+    /// # );
+    /// ```
+    PointerMotion { dx: f32, dy: f32 },
     /// The window gaining (true) or losing focus.
     Focus(bool),
+    /// `{"focus_key": "KEY", "ring": true}`: focus the element keyed `KEY` (as `Tx::focus`),
+    /// showing its focus ring when `ring` (defaults to `true`).
+    FocusKey { key: String, ring: bool },
     /// `{"reopen": true}`: the app reopened, as a click on its macOS Dock icon does.
     Reopen,
+    /// `{"power": "sleep" | "wake" | "dark-wake" | "lock" | "unlock"}`: a system power or
+    /// screen-lock event (`App::on_power`). `"wake"` accepts an optional `"user": false` for an
+    /// automatic dark wake.
+    Power(crate::PowerEvent),
+    /// `{"close_request": true}`: a user-initiated close request (`App::on_close_request`).
+    ///
+    /// ```
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::CloseRequest;
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "close_request": true}
+    /// matches!(event, ScriptEvent::CloseRequest)
+    /// # );
+    /// ```
+    CloseRequest,
+    /// `{"quit_request": true}`: an application-level quit request (`App::on_quit_request`).
+    ///
+    /// ```
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::QuitRequest;
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "quit_request": true}
+    /// matches!(event, ScriptEvent::QuitRequest)
+    /// # );
+    /// ```
+    QuitRequest,
+    /// `{"quit_request": "user" | "session_end" | "unknown"}` (or `{"quit_request": true, "reason": …}`):
+    /// an application-level quit request with an explicit [`QuitReason`](crate::QuitReason)
+    /// (`App::on_quit_request` / `App::on_quit_request_with_reason`).
+    ///
+    /// ```
+    /// # use rune::QuitReason;
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::QuitRequestWithReason(QuitReason::SessionEnd);
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "quit_request": "session_end"}
+    /// matches!(event, ScriptEvent::QuitRequestWithReason(QuitReason::SessionEnd))
+    /// # );
+    /// ```
+    QuitRequestWithReason(crate::QuitReason),
     /// `{"open_url": …}`: a link the system opened with the app (`App::on_open_url`).
     OpenUrl(String),
+    /// `{"open_files": […]}`: files the system opened with the app (`App::on_open_files`).
+    ///
+    /// ```
+    /// # use std::path::PathBuf;
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::OpenFiles(vec![PathBuf::from("a.torrent"), PathBuf::from("b.torrent")]);
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "open_files": ["a.torrent", "b.torrent"]}
+    /// matches!(event, ScriptEvent::OpenFiles(ref paths) if paths.len() == 2)
+    /// # );
+    /// ```
+    OpenFiles(Vec<std::path::PathBuf>),
     /// `{"type": "resize", "dw": …, "dh": …, "dur": …}`: a person resizing the window, one step
     /// a frame, (dw, dh) points from its size when the resize began.
     Resize { dw: f32, dh: f32 },
@@ -139,12 +206,30 @@ pub enum ScriptEvent {
     /// `{"type": "file-dialog", "path": …}`: the file chosen in the open file dialog, or None
     /// for `{"type": "file-dialog-cancel"}`.
     FileDialog(Option<std::path::PathBuf>),
+    /// `{"type": "file-dialog", "paths": […]}`: the files chosen in a multi-file open dialog.
+    ///
+    /// ```
+    /// # use std::path::PathBuf;
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::FileDialogFiles(vec![PathBuf::from("/a.csv"), PathBuf::from("/b.csv")]);
+    /// # assert!(
+    /// // JSON script event: {"t": 0.2, "type": "file-dialog", "paths": ["/a.csv", "/b.csv"]}
+    /// matches!(event, ScriptEvent::FileDialogFiles(ref paths) if paths.len() == 2)
+    /// # );
+    /// ```
+    FileDialogFiles(Vec<std::path::PathBuf>),
     /// `{"drag_files": …}`: a file drag from another app moved over the window.
     DragFiles { paths: Vec<std::path::PathBuf>, at: ScriptPoint },
     /// `{"drop_files": …}`: files dropped on the window.
     DropFiles { paths: Vec<std::path::PathBuf>, at: ScriptPoint },
     /// `{"drag_files": "leave"}`: the file drag left the window.
     DragFilesLeave,
+    /// `{"key": …, "wait_s": …}`: wait in headless `--script` up to `wait_s` seconds for an
+    /// element with `key` to exist before playing the keyed event that follows.
+    AwaitKey { key: String, wait_s: f64 },
+    /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
+    /// script window to the open window keyed `KEY`.
+    Window(String),
 }
 
 #[non_exhaustive]
@@ -182,10 +267,14 @@ pub enum PointerAction {
 pub enum ScriptPoint {
     /// Points from the window's top-left.
     At(f32, f32),
-    /// The centre of the element with this key (or path suffix), found when the event runs.
+    /// The centre of the shown part of the element with this key (or path suffix), found when the
+    /// event runs: its box inside its ancestors' clips and the window. No part shown is an error.
     Element(String),
     /// An offset from the last pointer-down position (drags, the release of a tap).
     FromDown(f32, f32),
+    /// Along a drag toward the centre of the shown part of the element with this key, measured
+    /// when the drag starts.
+    Toward(String),
 }
 
 static RUN: RwLock<Option<&'static HeadlessRun>> = RwLock::new(None);

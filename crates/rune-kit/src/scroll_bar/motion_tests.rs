@@ -212,6 +212,46 @@ fn scroll_bar_motion_gate() {
                 r.rec
             }),
         ),
+        (
+            "scroll-bar/two-axis-xy".into(),
+            Box::new(|| {
+                fn xy(_: &(), _: &mut rune::Cx<()>) -> El {
+                    let k = Kit::neutral(true);
+                    col().size(200.0, 120.0).child(
+                        col()
+                            .key("scroll")
+                            .w_full()
+                            .h(120.0)
+                            .scroll_xy()
+                            .child(el().key("canvas").size(800.0, 600.0))
+                            .scroll_bars_xy(&k),
+                    )
+                }
+                let mut r = Run::new(rune::Runtime::new((), xy, (200.0, 120.0), rune::Env::new(true, 1.0)), 120.0);
+                r.idle(0.3);
+                for _ in 0..8 {
+                    r.act("wheel-y", |rt| rt.wheel(100.0, 60.0, -12.0));
+                    r.step();
+                }
+                r.play(1.6);
+                for _ in 0..8 {
+                    r.act("wheel-x", |rt| rt.wheel_xy(100.0, 60.0, -12.0, 0.0));
+                    r.step();
+                }
+                r.play(1.6);
+                r.act("near-right", |rt| rt.pointer_move(192.0, 50.0));
+                r.play(0.4);
+                r.act("near-bottom", |rt| rt.pointer_move(100.0, 114.0));
+                r.play(1.6);
+                r.act("away", |rt| rt.pointer_move(100.0, 50.0));
+                r.play(1.6);
+                r.act("always", |rt| rt.set_system_scroll_bars(ScrollBars::Always));
+                r.play(0.6);
+                r.act("when-scrolling", |rt| rt.set_system_scroll_bars(ScrollBars::WhenScrolling));
+                r.play(1.2);
+                r.rec
+            }),
+        ),
     ], &[]);
 }
 
@@ -323,4 +363,95 @@ fn bars_that_keep_their_springs_draw_the_same_frames() {
     eprintln!("GOLDEN = [{:#018x}, {:#018x}]", got[0], got[1]);
     const GOLDEN: [u64; 2] = [0x64ef_8842_6b44_fac8, 0x629b_5e0d_a6dd_5f85];
     assert_eq!(got, GOLDEN, "kit bar, native bar");
+}
+
+#[test]
+fn scroll_bar_in_growth_row_keeps_thumb_in_track_across_commits() {
+    fn row_view(_deltas: &usize, _: &mut rune::Cx<usize>) -> El {
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth(rune::GrowthSpec::default())
+            .virtual_rows::<usize>(
+                12,
+                160.0,
+                |_, idx| std::borrow::Cow::Owned(format!("row-{idx}")),
+                |deltas, idx| {
+                    if idx == 0 {
+                        let k = Kit::neutral(true);
+                        let style = ScrollBarStyle::scroll_view(&k).hover_target();
+                        let inner = col()
+                            .key("inner-scroll")
+                            .w_full()
+                            .h(120.0)
+                            .scroll(rune::ScrollSpec { stick_bottom: false })
+                            .child(col().children((0..30).map(|i| el().key(format!("item{i}")).w_full().h(24.0))))
+                            .scroll_bar_styled(style);
+                        col()
+                            .key("row-0")
+                            .w_full()
+                            .child(rune::text(format!("delta {}", "x ".repeat(*deltas + 1))))
+                            .child(inner)
+                            .scroll_bar_hover("inner-scroll")
+                    } else {
+                        el().key(format!("row-{idx}")).w_full().h(160.0)
+                    }
+                },
+            );
+        col().size(240.0, 240.0).child(
+            col()
+                .key("outer-scroll")
+                .w_full()
+                .h_full()
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(stack),
+        )
+    }
+    let mut rt = rune::Runtime::new(0usize, row_view, (240.0, 240.0), rune::Env::new(true, 1.0));
+    rt.set_live_waker(std::sync::Arc::new(|| {}));
+    frames(&mut rt, 60);
+
+    // Reveal the bar by hovering the target and scroll the inner viewport down so the thumb sits
+    // well below the top of its track.
+    let inner_r = rect(&rt, "inner-scroll");
+    rt.pointer_move(inner_r[0] + 40.0, inner_r[1] + 40.0);
+    for _ in 0..8 {
+        rt.wheel(inner_r[0] + 40.0, inner_r[1] + 40.0, -60.0);
+        rt.frame(1.0 / 60.0);
+    }
+    frames(&mut rt, 60);
+    let track0 = rect(&rt, "scroll-bar");
+    let slot0 = rect(&rt, "thumb-slot");
+    let rel0 = slot0[1] - track0[1];
+    assert!(opacity(&rt, "scroll-bar") > 0.5, "bar must be visible");
+    assert!(rel0 > 20.0, "thumb must sit down the track before the commit: {rel0}");
+
+    // Streaming text commits inside the virtual growth row must not throw the thumb out of its track.
+    for step in 1..=5 {
+        rt.update(|d, _| *d = step * 8);
+        for f in 0..6 {
+            rt.frame(1.0 / 60.0);
+            let track = rect(&rt, "scroll-bar");
+            let slot = rect(&rt, "thumb-slot");
+            let rel = slot[1] - track[1];
+            assert!(
+                (rel - rel0).abs() < 0.5 && slot[1] >= track[1] - 0.5 && slot[1] + slot[3] <= track[1] + track[3] + 0.5,
+                "step {step} frame {f}: thumb-slot jumped out of track (rel={rel}, expected={rel0}, slot={slot:?}, track={track:?})"
+            );
+        }
+    }
+
+    // Scrolling the outer virtual list (which commits newly mounted virtual rows) must also keep
+    // the thumb anchored in its track.
+    rt.wheel(10.0, 220.0, -30.0);
+    for f in 0..12 {
+        rt.frame(1.0 / 60.0);
+        let track = rect(&rt, "scroll-bar");
+        let slot = rect(&rt, "thumb-slot");
+        let rel = slot[1] - track[1];
+        assert!(
+            (rel - rel0).abs() < 0.5 && slot[1] >= track[1] - 0.5 && slot[1] + slot[3] <= track[1] + track[3] + 0.5,
+            "outer scroll frame {f}: thumb-slot jumped out of track (rel={rel}, expected={rel0}, slot={slot:?}, track={track:?})"
+        );
+    }
 }

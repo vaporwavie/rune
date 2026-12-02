@@ -33,6 +33,12 @@ static PULSE: [Beat; 3] = [
 pub(super) struct Place {
     pub index: usize,
     pub lane: Lane,
+    /// Its unpinned strip unit index (shared by a group header and its member tabs).
+    pub unit: Option<usize>,
+    /// Whether this tab belongs to a [`TabGroup`](super::TabGroup).
+    pub in_group: bool,
+    /// Optional accent colour from the owning [`TabGroup`](super::TabGroup).
+    pub group_accent: Option<Color>,
     /// Its width across a horizontal strip; `None` fills a vertical one.
     pub width: Option<f32>,
     pub density: TabDensity,
@@ -40,6 +46,9 @@ pub(super) struct Place {
     /// A separator stands before it: neither it nor the tab before it is active. Either one's
     /// hover hides it, by Rune's hover groups, so a hover commits nothing.
     pub separator: bool,
+    /// Whether something stands before it and after it in the list, a tab or a break: a
+    /// vertical row reaches half the gap toward each.
+    pub reach: [bool; 2],
 }
 
 /// The hover group a tab shares with the separator after it (`Place::separator` of the next).
@@ -57,8 +66,11 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let c = &k.c;
     let id = item.id.into_owned();
     let vertical = at.width.is_none();
-    let lifted = st.drag.dragging() == Some(at.index);
+    let tab_lifted = st.drag.dragging() == Some(at.index);
+    let group_lifted = at.in_group && at.unit.is_some() && st.drag.dragging_group_unit() == at.unit;
+    let lifted = tab_lifted || group_lifted;
     let torn = lifted && st.drag.torn_out();
+    let group_torn = group_lifted && st.drag.torn_out();
     let editing = item.editor.is_some();
     let status = item.status;
     // Emphasized whatever the pointer does; a hover emphasizes the rest (`title`, `status_slot`).
@@ -123,6 +135,14 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     if let Some(slot) = status_slot(look, st, bind, &id, k) {
         pill = pill.child(slot);
     }
+    if let Some(accent) = at.group_accent {
+        let bar = if vertical {
+            el().key("group-accent").pin(Some(0.0), Some(4.0), None, Some(4.0)).w(2.0).radius(1.0).fill(accent).a11y_hidden()
+        } else {
+            el().key("group-accent").pin(Some(4.0), None, Some(4.0), Some(0.0)).h(2.0).radius(1.0).fill(accent).a11y_hidden()
+        };
+        pill = pill.child(bar);
+    }
     if item.pulse_seq > 0 && !at.active {
         pill = pill.child(
             el().key(format!("pulse-{}", item.pulse_seq))
@@ -137,15 +157,19 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
 
     // Vertical rows reach half the gap above and below, so no press between them misses.
     let (before, after) = match vertical {
-        true => (if at.index > 0 { st.gap / 2.0 } else { 0.0 }, if at.index + 1 < st.count { st.gap / 2.0 } else { 0.0 }),
+        true => (if at.reach[0] { st.gap / 2.0 } else { 0.0 }, if at.reach[1] { st.gap / 2.0 } else { 0.0 }),
         false => (0.0, 0.0),
     };
-    let shift = st.drag.shift(at.index, vertical);
-    let reordering = st.drag.gap_open() || matches!(st.drag.phase(), super::TabDragPhase::Pressed { .. } | super::TabDragPhase::Dragging(super::TabDragMode::Reorder { .. }));
+    let shift = st.drag.tab_shift(at.index, at.unit, vertical);
+    let reordering = st.drag.gap_open() || st.drag.reordering_or_pressed();
     let mut slot = el()
         .key(format!("t-{id}"))
-        .label(item.title.into_owned())
-        .description_static(status_words(st.words, status))
+        .label(item.title.into_owned());
+    slot = match status {
+        Some(s) => slot.description(status_words(st.words, s)),
+        None => slot.description_static(""),
+    };
+    slot = slot
         // `:is(:hover, :has(:focus-visible))`: Tab reaching it shows its close button and wash.
         .hover_group_focus()
         // The separator after it hides with it.
@@ -178,13 +202,19 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     }
     // Lifted off the strip: a touch larger, floating. The one bounce in the strip.
     let lift = |e: El| k.elevate(e.radius(RADIUS).scale(1.03).scale_motion(rune_motion::motion::MORPH).motion_intent(MotionIntent::OVERSHOOT), &k.elevation.floating);
-    let ghost = (torn && st.layered && !st.drag.handed_off()).then(|| {
+    let ghost = if torn && st.layered && !st.drag.handed_off() {
         let w = at.width.or(st.drag.lifted_rect().map(|r| r[2])).unwrap_or(224.0);
-        let float = el().key(format!("{}-ghost", st.list_key)).size(w, h).child(pill.clone()).a11y_hidden();
-        // Over the tab's own place, then wherever the pointer takes it.
-        let float = float.anchored(format!("{}-anchor", st.list_key), rune::Side::Bottom, rune::Align::Start, -h);
-        lift(float.offset(shift[0], shift[1]).offset_motion(Anim::INSTANT))
-    });
+        if group_torn {
+            Some(el().key(format!("gm-{id}")).size(w, h).child(pill.clone()).a11y_hidden())
+        } else {
+            let float = el().key(format!("{}-ghost", st.list_key)).size(w, h).child(pill.clone()).a11y_hidden();
+            // Over the tab's own place, then wherever the pointer takes it.
+            let float = float.anchored(format!("{}-anchor", st.list_key), rune::Side::Bottom, rune::Align::Start, -h);
+            Some(lift(float.offset(shift[0], shift[1]).offset_motion(Anim::INSTANT)))
+        }
+    } else {
+        None
+    };
     // While its copy flies, the tab keeps only its place.
     slot = slot.child(if ghost.is_some() { el().key("pill").w_full().h(h).motion(rune::Spring::NONE) } else { pill });
     if vertical {
@@ -192,7 +222,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // tab lines up with, as a web hover card's `right-start` does with its trigger.
         slot = slot.child(el().key(format!("t-{id}-pill")).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden());
     }
-    if torn && bind.has_access() {
+    if tab_lifted && torn && bind.has_access() {
         // The pill's place, under a key no other strip uses: the floating copy's anchor, and,
         // mounted as the tab tears out, where it reports its width for the copy.
         let place = el().key(format!("{}-anchor", st.list_key)).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden();
@@ -224,6 +254,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
             closable,
             select_early: st.select_on_drag_start,
             active: at.active,
+            window_drag: item.window_drag,
             scroll_key: &st.scroll_key,
             auto: &st.auto,
         });
@@ -263,8 +294,11 @@ fn title(title: &str, editor: Option<El>, at: &Place, vertical: bool, emphasized
     if let Some(field) = editor {
         return row().key("title").grow(1.0).shrink().min_w(0.0).mr(SLOT_END).child(field);
     }
-    // A title runs in its own direction (`tab-nav.tsx`'s `dir="auto"`).
-    let label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden().dir(rune::Direction::Auto);
+    // A title runs in its own direction (`tab-nav.tsx`'s `dir="auto"`). When placed inside a
+    // fading row (`wrap` or `hovered`) the row itself carries `Direction::Auto` so `label`
+    // inherits it and the row's logical end fade (`clip_fade_linear(0, 0, FADE, 0)`) always
+    // lands at the end of the title's own text, whether the strip runs LTR or RTL.
+    let label = text(title.to_owned()).key("label").font(font).color(ink).grow(1.0).shrink().a11y_hidden();
     // A compact tab hides its title while the status or close slot would cover it.
     let compact = at.density == TabDensity::Compact;
     if compact && emphasized {
@@ -273,26 +307,17 @@ fn title(title: &str, editor: Option<El>, at: &Place, vertical: bool, emphasized
         return row().key("title").grow(1.0).shrink().min_w(0.0).child(hidden(label.truncate_fade_width(0.0).opacity(0.0)).instant_changes());
     }
     let wrap = row().key("title").grow(1.0).shrink().min_w(0.0);
-    // The fade ends 24 points before the link's end, clear of the slot, at the end of the title's
-    // own words: a Latin title in a right-to-left tab starts at its left and fades at its right,
-    // never hiding its first word under the slot (as Desktop's `flex-1` title does).
-    // `tab-nav.css` applies the 16 pt linear mask unconditionally on active/hovered/focused/status
-    // tabs, so a title that enters the final 16 pt before the slot fades even if it does not
-    // overflow `wrap` (`Wide tables and long code`, 187 pt inside 188 pt).
-    let (fade_l, fade_r) = if rune::Direction::of(title) == Some(rune::Direction::Rtl) {
-        (FADE, 0.0)
-    } else {
-        (0.0, FADE)
-    };
     let clipped = |label: El| label.truncate_fade_width(0.0);
     if emphasized {
-        return wrap.mr(room).clip_fade_linear(fade_l, 0.0, fade_r, 0.0).child(clipped(label));
+        // `mr(room)` is mirrored by the tab's flow (staying clear of the slot), while `wrap`'s
+        // own `Direction::Auto` makes `clip_fade_linear` fade at the title's logical end.
+        return wrap.mr(room).dir(rune::Direction::Auto).clip_fade_linear(0.0, 0.0, FADE, 0.0).child(clipped(label));
     }
     // At rest it fades only an overflowing title, 4 points from a horizontal tab's end. A compact
     // tab's hover hides it; a wider tab's hover shows it faded clear of the slot instead, in the
     // same place.
     let end = if vertical { 0.0 } else { 4.0 };
-    let rest = label.clone().truncate_fade_width(FADE / font.size);
+    let rest = label.clone().dir(rune::Direction::Auto).truncate_fade_width(FADE / font.size);
     if compact {
         return wrap.mr(end).child(hidden(rest.group_opacity(1.0, 0.0)));
     }
@@ -301,7 +326,8 @@ fn title(title: &str, editor: Option<El>, at: &Place, vertical: bool, emphasized
         row()
             .key("hovered")
             .pin(Some(0.0), Some(0.0), Some(24.0), Some(0.0))
-            .clip_fade_linear(fade_l, 0.0, fade_r, 0.0)
+            .dir(rune::Direction::Auto)
+            .clip_fade_linear(0.0, 0.0, FADE, 0.0)
             .group_opacity(0.0, 1.0)
             .child(clipped(label)),
     );
@@ -382,7 +408,7 @@ fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit
                 IconButton::new(st.close_icon.unwrap_or(k.glyph.close))
                     .control_size(ControlSize::Small)
                     .variant(IconButtonVariant::GhostMuted)
-                    .label(st.words.close),
+                    .label(tab_word(st.words.close, super::TabWords::default().close, rune::Label::CloseTab)),
                 id.to_owned(),
                 lock,
             )
@@ -492,12 +518,20 @@ fn dot_color(status: Option<TabItemStatus>, k: &Kit) -> Color {
     }
 }
 
-fn status_words(w: super::TabWords, status: Option<TabItemStatus>) -> &'static str {
+fn tab_word(word: &'static str, default: &'static str, label: rune::Label<'_>) -> String {
+    if word == default {
+        rune::labels::label(label)
+    } else {
+        word.to_owned()
+    }
+}
+
+fn status_words(w: super::TabWords, status: TabItemStatus) -> String {
+    let defaults = super::TabWords::default();
     match status {
-        Some(TabItemStatus::Busy) => w.busy,
-        Some(TabItemStatus::Attention) => w.attention,
-        Some(TabItemStatus::Unread) => w.unread,
-        Some(TabItemStatus::Failed) => w.failed,
-        None => "",
+        TabItemStatus::Busy => tab_word(w.busy, defaults.busy, rune::Label::Working),
+        TabItemStatus::Attention => tab_word(w.attention, defaults.attention, rune::Label::NeedsAttention),
+        TabItemStatus::Unread => tab_word(w.unread, defaults.unread, rune::Label::Unread),
+        TabItemStatus::Failed => tab_word(w.failed, defaults.failed, rune::Label::Failed),
     }
 }

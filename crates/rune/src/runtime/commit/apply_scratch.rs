@@ -15,11 +15,40 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) mounted: Vec<bool>,
     pub(in crate::runtime) slid: Vec<bool>,
     pub(in crate::runtime) top_moved: Vec<f32>,
+    pub(in crate::runtime) rides_y: Vec<bool>,
+    pub(in crate::runtime) parent_dh: Vec<f32>,
     /// Per node: held at its landing width this commit (`El::hold_landing_width`).
     pub(in crate::runtime) held: Vec<bool>,
     pub(in crate::runtime) old_ids: Vec<NodeId>,
     pub(in crate::runtime) moved_spans: Vec<(usize, usize)>,
     pub(in crate::runtime) remap: Vec<Option<usize>>,
+    /// What `unseen_before_and_after` works in.
+    pub(in crate::runtime) unseen: crate::runtime::motion::unseen_presence::UnseenScratch,
+}
+
+impl ApplyScratch {
+    pub(in crate::runtime) fn rest(&mut self) {
+        use crate::runtime::rest::{shrink_clear, shrink_set};
+        shrink_clear(&mut self.culled, 64);
+        shrink_clear(&mut self.concealed, 64);
+        shrink_clear(&mut self.rows, 64);
+        shrink_clear(&mut self.new_ids, 64);
+        self.new_set.clear();
+        shrink_set(&mut self.new_set, 64);
+        shrink_clear(&mut self.order, 64);
+        shrink_clear(&mut self.time_scales, 64);
+        shrink_clear(&mut self.arrivals, 64);
+        shrink_clear(&mut self.mounted, 64);
+        shrink_clear(&mut self.slid, 64);
+        shrink_clear(&mut self.top_moved, 64);
+        shrink_clear(&mut self.rides_y, 64);
+        shrink_clear(&mut self.parent_dh, 64);
+        shrink_clear(&mut self.held, 64);
+        shrink_clear(&mut self.old_ids, 64);
+        shrink_clear(&mut self.moved_spans, 64);
+        shrink_clear(&mut self.remap, 64);
+        self.unseen.rest();
+    }
 }
 
 /// Drops the un-moved `Node`s in `old_nodes` and returns the empty `Vec<Node>` allocation for the

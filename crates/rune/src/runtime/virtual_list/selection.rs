@@ -64,6 +64,7 @@ pub(crate) fn collect_virtual_row_selection(
     row_index: usize,
     list_group: Option<&str>,
     list_inert: bool,
+    list_selection_off: bool,
     texts: &mut Vec<OffscreenText>,
     copy_providers: &mut Vec<(String, SelectionCopy)>,
 ) {
@@ -71,7 +72,7 @@ pub(crate) fn collect_virtual_row_selection(
     let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
     walk_row_el(
         row_el, list_path, row_key, row_index, &row_path, "",
-        list_group, list_inert, &mut order_in_row, texts, copy_providers,
+        list_group, list_inert, list_selection_off, &mut order_in_row, texts, copy_providers,
     );
 }
 
@@ -86,10 +87,11 @@ pub(crate) fn collect_row_into_pins(
     row_index: usize,
     list_group: Option<&str>,
     list_inert: bool,
+    list_selection_off: bool,
 ) {
     if let Some((texts, providers)) = pins.text_buffers() {
         collect_virtual_row_selection(
-            row_el, list_path, row_key, row_index, list_group, list_inert, texts, providers,
+            row_el, list_path, row_key, row_index, list_group, list_inert, list_selection_off, texts, providers,
         );
     }
 }
@@ -104,11 +106,22 @@ fn walk_row_el<'a>(
     rel_path: &str,
     parent_group: Option<&'a str>,
     parent_inert: bool,
+    parent_selection_off: bool,
     order_in_row: &mut usize,
     texts: &mut Vec<OffscreenText>,
     copy_providers: &mut Vec<(String, SelectionCopy)>,
 ) {
+    if el.vis.opacity <= 0.001
+        || el.vis.cold.get().is_some_and(|c| c.layer_opacity <= 0.001)
+        || el.cold.live.iter().any(|b| {
+            b.property == crate::live::Property::Opacity
+                && b.peek_f32().is_some_and(|v| v <= 0.001)
+        })
+    {
+        return;
+    }
     let inert = parent_inert || el.flags.has(crate::el::ElFlags::INERT);
+    let selection_off = crate::el::selection_off(el.cold.selection_enabled, parent_selection_off);
     let group = if el.flags.has(crate::el::ElFlags::SELECTION_GROUP) { Some(path) } else { parent_group };
     if !inert && let Some(f) = el.handlers.get().and_then(|h| h.selection_copy.as_ref()) {
         copy_providers.push((path.to_owned(), f.clone()));
@@ -116,10 +129,12 @@ fn walk_row_el<'a>(
     let is_row = el.style.display() == Display::Flex
         && matches!(el.style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
     let mut had_child_text = false;
-    if !inert && el.cold.input.is_none() && let Some(t) = &el.text && t.selectable && !t.redacted {
+    if !inert && !selection_off && el.cold.input.is_none() && let Some(t) = &el.text && t.selectable && !t.redacted {
         let mut spec = TextSpec::clone(t);
-        spec.apply_isolates();
-        spec.apply_case();
+        if spec.positioned().is_none() {
+            spec.apply_isolates();
+            spec.apply_case();
+        }
         texts.push(OffscreenText {
             list_path: list_path.to_owned(),
             row_key: row_key.to_owned(),
@@ -141,7 +156,7 @@ fn walk_row_el<'a>(
         let before_len = texts.len();
         walk_row_el(
             child, list_path, row_key, row_index, &child_path, &child_rel,
-            group, inert, order_in_row, texts, copy_providers,
+            group, inert, selection_off, order_in_row, texts, copy_providers,
         );
         if texts.len() > before_len {
             if had_child_text {
@@ -158,7 +173,8 @@ pub(super) fn offscreen_piece(t: &OffscreenText, range: Range<usize>, base: Opti
         Some(b) => t.path.strip_prefix(b).and_then(|p| p.strip_prefix('/')).unwrap_or(&t.path).to_owned(),
         None => t.path.clone(),
     };
-    let len = t.spec.content.len();
+    let raw = t.spec.content_str();
+    let len = raw.len();
     let (full_a, full_b) = if t.spec.cold.uncopied.is_empty() {
         (0, len)
     } else {
@@ -166,13 +182,27 @@ pub(super) fn offscreen_piece(t: &OffscreenText, range: Range<usize>, base: Opti
     };
     let whole = !range.is_empty() && len > 0 && range.start <= full_a && range.end >= full_b;
     let text = t.spec.copy_slice(range.start as u32, range.end as u32).unwrap_or_default();
-    let content = t.spec.content.get(range.clone()).unwrap_or_default().to_owned();
+    let content = raw.get(range.clone()).unwrap_or_default().to_owned();
     SelectedText { path, key: t.key.clone(), range, len, whole, text, content }
 }
 
 impl RuntimeCore {
+    /// The live node at `path` for the text selection: as `live`, and also behind an open menu
+    /// (`role("menu")` on the active modal or its child). A context menu opened over the
+    /// selection leaves it, as a browser's does: drawn, read and copied while the menu's open,
+    /// for its items to act on. A dialog's modal still takes it.
+    pub(crate) fn selection_live(&self, path: &str) -> Option<usize> {
+        self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.selection_allowed(i))
+    }
+
+    /// Node `i` takes part in the text selection: `allowed`, or only behind an open menu (as
+    /// `selection_live`), so a selection across a group's texts is drawn, read and copied whole.
+    pub(crate) fn selection_allowed(&self, i: usize) -> bool {
+        self.allowed(i) || (!self.tree.nodes[i].inert && self.blocked_only_by_menu_modal(i))
+    }
+
     pub(crate) fn virtual_list_allowed(&self, list_path: &str) -> bool {
-        self.live(list_path).is_some()
+        self.selection_live(list_path).is_some()
             && !self.commit.virtuals.get(list_path).is_some_and(|v| v.selection.scope.inert)
     }
 
@@ -190,7 +220,7 @@ impl RuntimeCore {
     pub(crate) fn end_content(&self, end: EndRef) -> &str {
         match end {
             EndRef::Mounted(i) => self.content_of(i),
-            EndRef::Offscreen(vi, ti) => &self.offscreen_text(vi, ti).spec.content,
+            EndRef::Offscreen(vi, ti) => self.offscreen_text(vi, ti).spec.content_str(),
         }
     }
 
@@ -280,7 +310,7 @@ impl RuntimeCore {
         if let Some(end) = v_end && let Some(r) = self.resolve_virtual_end(end) {
             return Some(r);
         }
-        if let Some(i) = self.live(path).filter(|&i| self.is_selectable(i)) {
+        if let Some(i) = self.selection_live(path).filter(|&i| self.is_selectable(i)) {
             return Some(EndRef::Mounted(i));
         }
         for (vi, (list_path, v)) in self.commit.virtuals.iter().enumerate() {
@@ -288,7 +318,7 @@ impl RuntimeCore {
                 continue;
             }
             for (ti, t) in v.selection.pins.texts().iter().enumerate() {
-                if t.path == path && v.index_of(&t.row_key).is_some_and(|r| !v.range.contains(&r)) {
+                if t.path == path && v.index_of(&t.row_key).is_some_and(|r| !v.is_mounted(r)) {
                     return Some(EndRef::Offscreen(vi, ti));
                 }
             }
@@ -302,9 +332,9 @@ impl RuntimeCore {
                 continue;
             }
             let row_idx = v.index_of(&end.row_key)?;
-            if v.range.contains(&row_idx) {
+            if v.is_mounted(row_idx) {
                 let full = end.full_path();
-                return self.live(&full).filter(|&i| self.is_selectable(i)).map(EndRef::Mounted);
+                return self.selection_live(&full).filter(|&i| self.is_selectable(i)).map(EndRef::Mounted);
             }
             for (ti, t) in v.selection.pins.texts().iter().enumerate() {
                 if t.row_key == end.row_key && t.rel_path == end.rel_path {
@@ -450,7 +480,7 @@ impl RuntimeCore {
                 let (o0, o1) = (texts[ti0].order_in_row, texts[ti1].order_in_row);
                 for t in texts {
                     if &t.row_key == row_key && t.order_in_row > o0 && t.order_in_row < o1 && t.group_path.as_deref() == Some(g_path) {
-                        (&t.path, t.spec.content.as_str()).hash(&mut hasher);
+                        (&t.path, t.spec.content_str()).hash(&mut hasher);
                     }
                 }
             }

@@ -365,20 +365,24 @@ fn a_second_stop_while_the_device_finishes_changes_nothing() {
 }
 
 /// Dropping the last handle on the recorder thread itself (the last handle went while it
-/// reported) returns at once instead of waiting on itself.
+/// reported) disconnects its session at once instead of sending `Command::Stop` and waiting on
+/// itself.
 #[cfg(target_os = "macos")]
 #[test]
 fn finishing_on_the_recorder_thread_doesnt_wait_on_itself() {
     let (session, commands) = macos::idle_session();
-    let begun = rune_core::time::now();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         macos::mark_recorder_thread();
         macos::finish(session);
-    })
-    .join()
-    .unwrap();
-    assert!(begun.elapsed() < std::time::Duration::from_secs(1));
-    assert!(commands.try_recv().is_err(), "nothing was asked of the thread");
+    });
+    match commands.recv_timeout(std::time::Duration::from_secs(30)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        Ok(_) => panic!("finish on the recorder thread must not send a stop command to itself"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("finish on the recorder thread hung instead of disconnecting its session");
+        }
+    }
+    handle.join().unwrap();
 }
 
 #[test]
@@ -574,7 +578,7 @@ fn the_macos_recorder_builds_without_capturing() {
     use objc2::runtime::Bool;
     let dir = Scratch::new("macos");
     for (name, format) in [("a.m4a", RecordFormat::Aac), ("b.wav", RecordFormat::Wav)] {
-        let opts = Options { format, sample_rate: 44_100, channels: 1, fake: None };
+        let opts = Options { format, sample_rate: 44_100, channels: 1, device_id: None, fake: None };
         let recorder = macos::make_recorder(&dir.join(name), &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
         // SAFETY: `recorder` is a live `AVAudioRecorder` returned by `make_recorder`; `isRecording` returns `BOOL`.
         let recording: Bool = unsafe { msg_send![&*recorder, isRecording] };

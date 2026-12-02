@@ -1,7 +1,7 @@
 //! Adapter to the production renderer. No copied WGSL or substitute GPU pipeline.
 use crate::{Primitive, Scene};
 use rune::{
-    render::{Gpu, Instance, OFFSCREEN_FORMAT, Offscreen, Renderer},
+    render::{Gpu, Instance, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer},
     text::{ATLAS_SIZE, TextSystem},
 };
 
@@ -88,22 +88,47 @@ pub struct GpuRenderer {
 }
 impl Default for GpuRenderer {
     fn default() -> Self {
-        let gpu = Gpu::new(Gpu::instance(), None);
+        Self::from_gpu(Gpu::new(Gpu::instance(), None))
+    }
+}
+impl GpuRenderer {
+    fn from_gpu(gpu: Gpu) -> Self {
         let info = gpu.adapter.get_info();
         let composite_tol = composite_tolerance(&info);
         eprintln!(
             "reference adapter: {} ({:?}, vendor=0x{:04x}) single_tolerance={DEFAULT_TOLERANCE} composite_tolerance={composite_tol}",
             info.name, info.backend, info.vendor
         );
-        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        renderer.set_srgb_blend(false);
         Self {
             gpu,
             renderer,
             text: TextSystem::default(),
         }
     }
-}
-impl GpuRenderer {
+
+    /// Creates a GPU reference renderer, returning an error instead of panicking when no GPU
+    /// adapter or device can be initialized.
+    ///
+    /// ```no_run
+    /// use rune_ref::gpu::GpuRenderer;
+    ///
+    /// let _gpu = GpuRenderer::try_new()?;
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn try_new() -> Result<Self, String> {
+        Gpu::try_new(Gpu::instance(), None).map(Self::from_gpu)
+    }
+
+    /// Like [`Self::try_new`], for tests: returns `None` (printing the standard skip line) when
+    /// no adapter exists and `RUNE_ALLOW_NO_GPU=1` is set; panics otherwise.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn test_new() -> Option<Self> {
+        Gpu::test_headless().map(Self::from_gpu)
+    }
+
     pub fn adapter_info(&self) -> wgpu::AdapterInfo {
         self.gpu.adapter.get_info()
     }
@@ -141,7 +166,7 @@ impl GpuRenderer {
             &instances,
             (scene.width, scene.height),
         );
-        let target = Offscreen::new(&self.gpu.device, scene.width, scene.height);
+        let target = Offscreen::with_format(&self.gpu.device, scene.width, scene.height, OFFSCREEN_FORMAT_LINEAR);
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         self.renderer.draw(&mut encoder, &target.view, scene.clear);
         target.copy(&mut encoder);
@@ -172,7 +197,12 @@ pub fn text_run(scene: &mut Scene, seed: u64) {
             p.uv[1] += 960.0;
         }
     }
-    for y in 0..scene.atlas.height.min(32) as usize {
+    let copy_rows = scene.atlas.height.min(32) as usize;
+    let need_bytes = (960 + copy_rows) * ATLAS_SIZE as usize;
+    if text.atlas.data.len() < need_bytes {
+        text.atlas.data.resize(need_bytes, 0);
+    }
+    for y in 0..copy_rows {
         let n = scene.atlas.width.min(32) as usize;
         let start = (y + 960) * ATLAS_SIZE as usize + 960;
         text.atlas.data[start..start + n].copy_from_slice(
@@ -197,9 +227,10 @@ pub fn text_run(scene: &mut Scene, seed: u64) {
             clip_radii: None,
         });
     }
+    let atlas_height = (text.atlas.data.len() / ATLAS_SIZE as usize) as u32;
     scene.atlas = crate::Atlas {
         width: ATLAS_SIZE,
-        height: ATLAS_SIZE,
+        height: atlas_height,
         data: text.atlas.data,
     };
 }

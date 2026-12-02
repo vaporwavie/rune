@@ -116,7 +116,7 @@ fn cases() -> Vec<Case> {
 /// Slots as wgpu-hal hands them out for a layout holding every binding the module declares:
 /// buffers, textures and samplers each counted up in (group, binding) order.
 fn resources(module: &naga::Module, stage: naga::ShaderStage) -> msl::EntryPointResources {
-    let mut bound: Vec<_> = module.global_variables.iter().filter_map(|(_, g)| Some((g.binding.clone()?, g))).collect();
+    let mut bound: Vec<_> = module.global_variables.iter().filter_map(|(_, g)| Some((g.binding?, g))).collect();
     bound.sort_by_key(|(b, _)| (b.group, b.binding));
     let (mut buffers, mut textures, mut samplers) = (0u8, 0u8, 0u8);
     let mut out = msl::EntryPointResources::default();
@@ -271,4 +271,62 @@ fn every_wgsl_shader_compiles_to_a_metal_library() {
     println!("{passed}/{} WGSL files compile in every module they are part of", files.len());
     assert_eq!(files.len(), 29, "a WGSL file was added or removed: update this test");
     assert!(failures.is_empty(), "failed: {failures:?}");
+}
+
+/// A name no entry point has is an error from `translate`, never an index into an empty list of
+/// translated names.
+#[test]
+fn translate_reports_a_missing_entry_point_instead_of_panicking() {
+    let ir = super::shader::Ir::parse("missing", "@compute @workgroup_size(1) fn main() {}", wgpu::ShaderRuntimeChecks::checked());
+    let resources = msl::EntryPointResources::default();
+    let missing = super::shader::Point { kind: naga::ShaderStage::Compute, entry: Some("nope"), constants: &[] };
+    let Err(err) = super::shader::translate(&ir, &missing, &resources, false, (3, 0)) else { panic!("a missing entry point translated") };
+    assert!(err.contains("nope"), "{err}");
+    // The module's only entry point is a compute one, so a vertex stage without a name has none.
+    let wrong_stage = super::shader::Point { kind: naga::ShaderStage::Vertex, entry: None, constants: &[] };
+    let Err(err) = super::shader::translate(&ir, &wrong_stage, &resources, false, (3, 0)) else { panic!("a vertex stage found an entry point") };
+    assert!(err.contains("Vertex"), "{err}");
+}
+
+#[test]
+fn error_scope_captures_invalid_wgsl_shader_and_pipeline_without_panicking() {
+    let instance = super::instance();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .expect("a Metal adapter");
+    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        .expect("a Metal device");
+
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("broken"),
+        source: wgpu::ShaderSource::Wgsl("@vertex fn vs() -> @builtin(position) vec4<f32> { return missing_symbol; }".into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let _pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("broken pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    });
+    let internal_err = pollster::block_on(internal.pop());
+    let validation_err = pollster::block_on(validation.pop());
+    assert!(
+        validation_err.is_some() || internal_err.is_some(),
+        "an invalid shader or pipeline must be captured by the Metal error scope instead of panicking or succeeding silently"
+    );
 }

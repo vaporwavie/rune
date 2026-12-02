@@ -1,4 +1,5 @@
 use super::Painter;
+use super::segments::row_segments;
 use super::super::shade::Clip;
 use crate::render::Instance;
 use crate::render::instance::shader_consts;
@@ -17,15 +18,14 @@ const POW_TABLES: usize = 16;
 impl Pow {
     fn index(&mut self, e: f32) -> usize {
         let bits = e.to_bits();
-        let at = match self.tables.iter().position(|(k, _)| *k == bits) {
+        match self.tables.iter().position(|(k, _)| *k == bits) {
             Some(at) => at,
             None => {
                 if self.tables.len() == POW_TABLES { self.tables.remove(0); }
                 self.tables.push((bits, std::array::from_fn(|c| if e == 1.0 { c as f32 / 255.0 } else { (c as f32 / 255.0).powf(e) })));
                 self.tables.len() - 1
             }
-        };
-        at
+        }
     }
 }
 
@@ -37,7 +37,8 @@ impl Painter<'_, '_> {
         if i.radii[3] > 0.0 { return self.outline(i, r, clip); }
         let Some(&mask) = self.scene.glyph_pages.get(i.params[2] as usize) else { return };
         let side = crate::text::ATLAS_SIZE as i32;
-        let load = |x: i32, y: i32| -> u8 { if x < 0 || y < 0 || x >= side || y >= side { 0 } else { mask[(y * side + x) as usize] } };
+        let rows = (mask.len() / crate::text::ATLAS_SIZE as usize) as i32;
+        let load = |x: i32, y: i32| -> u8 { if x < 0 || y < 0 || x >= side || y >= rows { 0 } else { mask[(y * side + x) as usize] } };
         let e = i.params[3];
         let turn = i.params[0];
         let rotated = turn != 0.0;
@@ -51,15 +52,13 @@ impl Painter<'_, '_> {
         let table = self.pow.index(e);
         let mut count = 0;
         let segs = self.segments(r, None, clip);
-        let mut k = 0;
-        for y in r[1]..r[3] {
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
-            while segs[k].y1 <= y { k += 1; }
-            let (whole, vis) = (segs[k].whole, segs[k].vis);
+            let (whole, vis) = (seg.whole, &seg.vis);
             let ty = i.uv[1] as i32 + (py - i.rect[1]).floor() as i32;
             if !lcd && !filtered {
                 // A mask at rest: one texel a pixel, a row of them per row.
-                if ty < 0 || ty >= side { continue; }
+                if ty < 0 || ty >= rows { continue; }
                 let row = &mask[(ty * side) as usize..((ty + 1) * side) as usize];
                 let t0 = i.uv[0] as i32 + (r[0] as f32 + 0.5 - i.rect[0]).floor() as i32 - r[0] as i32;
                 for x in vis.iter().flat_map(|(a, b)| a..b) {
@@ -136,11 +135,9 @@ impl Painter<'_, '_> {
         let rgb = mode == shader_consts::OUTLINE_MODE_RGB && self.scene.lcd && self.depth == 0;
         let cover = |local: [f32; 2]| crate::text::outline::coverage(store, rec, hint, local, i.radii[2], radius, hw);
         let segs = self.segments(r, None, clip);
-        let mut k = 0;
-        for y in r[1]..r[3] {
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
-            while segs[k].y1 <= y { k += 1; }
-            let (whole, vis) = (segs[k].whole, segs[k].vis);
+            let (whole, vis) = (seg.whole, &seg.vis);
             for x in vis.iter().flat_map(|(a, b)| a..b) {
                 let px = x as f32 + 0.5;
                 let local = [(px - i.radii[0]) / across / z, (i.radii[1] - py) / z];

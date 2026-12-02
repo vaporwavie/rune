@@ -1,6 +1,6 @@
 //! Safe HTML fragment parser into [`TextEdit`].
 
-use super::{ListKind, decode_entities, extract_attr, is_safe_href, parse_style_marks};
+use super::{ListKind, color::parse_font_color, decode_entities, extract_attr, is_safe_href, parse_style_marks};
 use crate::{Block, MAX_LIST_LEVEL, Mark, MarkRange, TextEdit};
 
 const MAX_DEPTH: usize = 512;
@@ -281,7 +281,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                             in_pre,
                         );
                     }
-                    "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    "p" | "div" => {
                         let blk = current_default_block(&list_stack, in_pre, in_quote, in_li);
                         start_new_paragraph(
                             &mut text,
@@ -295,13 +295,45 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                             in_pre,
                         );
                     }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        let level = tag.as_bytes()[1] - b'0';
+                        let blk = if in_pre > 0 { Block::Code } else { Block::Heading(level) };
+                        start_new_paragraph(
+                            &mut text,
+                            &mut blocks,
+                            &mut active_marks,
+                            &mut marks,
+                            &mut line_has_block,
+                            &mut line_open,
+                            &mut line_has_content,
+                            blk,
+                            in_pre,
+                        );
+                    }
+                    "hr" if in_pre == 0 => {
+                        deferred_br = None;
+                        start_new_paragraph(
+                            &mut text,
+                            &mut blocks,
+                            &mut active_marks,
+                            &mut marks,
+                            &mut line_has_block,
+                            &mut line_open,
+                            &mut line_has_content,
+                            Block::Rule,
+                            in_pre,
+                        );
+                        line_has_block = true;
+                        line_open = false;
+                        line_has_content = true;
+                    }
                     _ => {}
                 }
 
                 let mut to_add = Vec::new();
                 let mut to_suppress = Vec::new();
                 match tag.as_str() {
-                    "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => to_add.push(Mark::Bold),
+                    "b" | "strong" => to_add.push(Mark::Bold),
                     "i" | "em" => to_add.push(Mark::Italic),
                     "u" | "ins" => to_add.push(Mark::Underline),
                     "s" | "del" | "strike" => to_add.push(Mark::Strike),
@@ -318,6 +350,11 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                             to_add.push(Mark::Pill(id));
                         }
                     }
+                    "font" => {
+                        if let Some(c) = extract_attr(attrs, "color").and_then(|v| parse_font_color(&v)) {
+                            to_add.push(Mark::Color(c));
+                        }
+                    }
                     _ => {}
                 }
                 if let Some(style) = extract_attr(attrs, "style") {
@@ -325,6 +362,17 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                     // The element's own style wins over its tag: Google Docs wraps a whole
                     // paste in `<b style="font-weight:normal">`.
                     to_add.retain(|m| !to_suppress.iter().any(|r| r.same_kind(m)));
+                }
+                // Keep only the last declaration of each mark kind on the same element (e.g.
+                // `<font color="red" style="color:blue">` or `style="color:red; color:blue"`)
+                // so the superseded value isn't pushed onto `frame.suppressed_marks`.
+                let mut k = 0;
+                while k < to_add.len() {
+                    if to_add[k + 1..].iter().any(|later| later.same_kind(&to_add[k])) {
+                        to_add.remove(k);
+                    } else {
+                        k += 1;
+                    }
                 }
 
                 let pos = text.len();
@@ -469,7 +517,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                 if line_open && !line_has_content && decoded.chars().all(char::is_whitespace) && i < bytes.len() && html[i..].starts_with('<') {
                     // Check if the next tag is a block child like `<p>` or `<li>` inside `<blockquote>` or `<ul>`
                     let rest_tag = html[i + 1..].trim_start();
-                    let next_is_block = ["p", "div", "ul", "ol", "li", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6"]
+                    let next_is_block = ["p", "div", "ul", "ol", "li", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "hr"]
                         .iter()
                         .any(|b| {
                             rest_tag.len() >= b.len()
@@ -556,7 +604,5 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
         blocks.pop();
     }
 
-    let mut edit = TextEdit::from_parts(text, marks, blocks);
-    edit.soft_breaks = soft_breaks;
-    edit
+    TextEdit::from_parsed_html(text, marks, blocks, soft_breaks)
 }

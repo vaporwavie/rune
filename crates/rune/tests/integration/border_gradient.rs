@@ -1,4 +1,4 @@
-use rune::render::{Gpu, Instance, KIND_GRADIENT, KIND_RECT, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use rune::render::{Gpu, Instance, KIND_GRADIENT, KIND_RECT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use rune::{Color, Cx, El, Env, Runtime, el};
 
 const TOP: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -32,6 +32,7 @@ fn view(mode: &Mode, _: &mut Cx<Mode>) -> El {
 
 fn frame(mode: Mode) -> Runtime<Mode> {
     let mut rt = Runtime::new(mode, view, (68.0, 22.0), Env::new(true, 2.0));
+    rt.set_srgb_blend(false);
     rt.frame(0.0);
     rt
 }
@@ -42,8 +43,8 @@ fn ring(rt: &Runtime<Mode>) -> Instance {
 
 fn pixels(gpu: &Gpu, rt: &mut Runtime<Mode>) -> Vec<u8> {
     let size = (136, 44);
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = Offscreen::new(&gpu.device, size.0, size.1);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    let target = Offscreen::with_format(&gpu.device, size.0, size.1, OFFSCREEN_FORMAT_LINEAR);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
@@ -107,7 +108,7 @@ fn solid_border_springs_from_a_gradient_without_moving_a_settled_bottom() {
 
 #[test]
 fn border_gradient_pixels_run_top_to_bottom_with_border_coverage() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let px = |out: &[u8], x: usize, y: usize| -> [u8; 4] { out[(y * 136 + x) * 4..][..4].try_into().unwrap() };
     let out = pixels(&gpu, &mut frame(Mode::Gradient));
     // The 1 px ring's top row is y = 8 and its bottom row y = 35, at the capsule's centre column.
@@ -120,6 +121,6 @@ fn border_gradient_pixels_run_top_to_bottom_with_border_coverage() {
     // A gradient with equal stops antialiases exactly like `border`, at 0.5 pt on 2x.
     let a = pixels(&gpu, &mut frame(Mode::RimGradient));
     let b = pixels(&gpu, &mut frame(Mode::RimBorder));
-    assert!(a.chunks_exact(4).zip(b.chunks_exact(4)).all(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1)));
+    assert!(a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).all(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1)));
     assert_ne!(px(&a, 68, 8), px(&a, 68, 20), "the rim shows over the fill");
 }

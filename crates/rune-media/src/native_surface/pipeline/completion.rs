@@ -40,6 +40,16 @@ impl CompletionWake {
             Signal::Pending | Signal::Stopped => {}
         }
     }
+
+    /// Waits until `CompletionWorker::stop` or worker exit has transitioned the signal to
+    /// `Stopped`.
+    #[cfg(test)]
+    pub(crate) fn wait_stopped(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *state != Signal::Stopped {
+            state = self.shared.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// Work a completion callback has to submit, parked until it may be. A callback runs on
@@ -135,7 +145,7 @@ impl CompletionWorker {
             condvar: Condvar::new(),
         });
         let worker_shared = shared.clone();
-        let thread = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("rune-video-completion".into())
             .spawn(move || {
                 // Declared first so `poll` (and the `wgpu::Device` it owns) drops before
@@ -143,11 +153,37 @@ impl CompletionWorker {
                 let _exit = ExitGuard(worker_shared.clone());
                 run_loop(&worker_shared, &mut poll);
                 drop(poll);
-            })
-            .expect("video completion thread");
+            });
+        Self::from_spawn_result(shared, spawned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_spawn_result_for_test(spawned: std::io::Result<JoinHandle<()>>) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(Signal::Idle),
+            condvar: Condvar::new(),
+        });
+        Self::from_spawn_result(shared, spawned)
+    }
+
+    fn from_spawn_result(
+        shared: Arc<Shared>,
+        spawned: std::io::Result<JoinHandle<()>>,
+    ) -> Self {
+        let thread = match spawned {
+            Ok(thread) => Some(thread),
+            Err(err) => {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("rune: couldn't spawn video completion thread: {err}");
+                }
+                *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = Signal::Stopped;
+                None
+            }
+        };
         Self {
             wake: CompletionWake { shared },
-            thread: Some(thread),
+            thread,
         }
     }
 
@@ -181,7 +217,7 @@ impl CompletionWorker {
         if let Some(handle) = self.thread.take()
             && handle.thread().id() != std::thread::current().id()
         {
-            let _ = handle.join();
+            handle.join().ok();
         }
     }
 }
@@ -294,6 +330,31 @@ impl<T> Drop for ReadExitGuard<T> {
     }
 }
 
+/// Test-only probe for observing a [`ReadWorker`]'s shutdown transitions after the worker has
+/// been moved to another thread to drop.
+#[cfg(test)]
+pub(crate) struct ReadStopProbe<T>(Arc<ReadShared<T>>);
+
+#[cfg(test)]
+impl<T> ReadStopProbe<T> {
+    /// Waits until `ReadWorker::stop` or worker exit has moved the queue out of `Running`.
+    pub(crate) fn wait_stopping(&self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*state, QueueState::Running(_)) {
+            state = self.0.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Waits until the worker has transitioned to `Stopped` (after releasing its closure, device,
+    /// and queued items).
+    pub(crate) fn wait_stopped(&self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !matches!(*state, QueueState::Stopped) {
+            state = self.0.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// Background thread that processes queued GPU waits in FIFO order and stops and joins cleanly
 /// before its `wgpu::Device` is torn down.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -339,14 +400,18 @@ impl<T: Send + 'static> ReadWorker<T> {
         }
     }
 
+    /// Returns a test-only probe for observing this worker's shutdown transitions after it has
+    /// been moved to another thread to drop.
+    #[cfg(test)]
+    pub(crate) fn stop_probe(&self) -> ReadStopProbe<T> {
+        ReadStopProbe(self.shared.clone())
+    }
+
     /// Waits until the worker has transitioned to `Stopped` (after releasing its closure and
     /// device).
     #[cfg(test)]
     pub(crate) fn wait_stopped(&self) {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !matches!(*state, QueueState::Stopped) {
-            state = self.shared.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        self.stop_probe().wait_stopped();
     }
 
     /// Signals the worker to stop, discards unpolled items, and joins the thread so no wait can

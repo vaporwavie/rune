@@ -11,7 +11,7 @@
 const AFTER: &str = "RUNE_RELAUNCH_AFTER";
 /// The variable that tells a launch handed on by a quitting process (`spawn_with`) that process's
 /// pid: it claims the instance once that one lets go of it, not once it has exited.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 const HANDED: &str = "RUNE_INSTANCE_HANDED";
 /// The longest a relaunched process waits for the previous one.
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -25,44 +25,47 @@ const CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// is quitting either way.
 pub(crate) fn spawn() {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err(e) = start(crate::tooling::without_relaunch_drops(std::env::args_os().skip(1).collect()), AFTER) {
+    if let Err(e) = start(crate::tooling::without_relaunch_drops(std::env::args_os().skip(1).collect()), None, AFTER, None) {
         eprintln!("rune: couldn't start the app again: {e}");
     }
 }
 
-/// Starts this app with another launch's arguments: a launch that reached this process while it
-/// quits (`single_instance`). The new process claims the instance as soon as this one lets go of
-/// it (`release_instance`), and starts meanwhile.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-pub(crate) fn spawn_with(args: Vec<String>) {
-    if let Err(e) = start(args.into_iter().map(Into::into).collect(), HANDED) {
+/// Starts this app with another launch's arguments and optional working directory: a launch that
+/// reached this process while it quits (`single_instance`). The new process claims the instance as
+/// soon as this one lets go of it (`release_instance`), and starts meanwhile. The launch's
+/// activation token (Linux) goes to it as `XDG_ACTIVATION_TOKEN`, so its first window takes the
+/// focus the launch asked for.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(crate) fn spawn_with(args: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>, token: Option<String>) {
+    if let Err(e) = start(args, cwd, HANDED, token.as_deref()) {
         eprintln!("rune: couldn't start the app for a launch that came while it quit: {e}");
     }
 }
 
 /// The quitting process that handed this launch on (`spawn_with`), once.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(crate) fn handed_from() -> Option<u32> {
     std::env::var_os(HANDED).and_then(|v| v.to_str().and_then(|v| v.parse::<u32>().ok())).filter(|pid| *pid != std::process::id())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start(args: Vec<std::ffi::OsString>, wait_var: &str) -> std::io::Result<()> {
+fn start(args: Vec<std::ffi::OsString>, cwd: Option<std::path::PathBuf>, wait_var: &str, token: Option<&str>) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe()?;
     let pid = std::process::id().to_string();
     #[cfg(target_os = "macos")]
-    if let Some(bundle) = bundle_of(&exe) {
+    if let Some(bundle) = crate::platform::macos::launch_policy::bundle_of(&exe) {
         let status = Command::new("/usr/bin/open").arg("-n").arg(&bundle).arg("--env").arg(format!("{wait_var}={pid}")).arg("--args").args(&args).status()?;
         return if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("open -n exited with {status}"))) };
     }
     let mut cmd = Command::new(&exe);
     // Only this launch's wait goes to the new process, not one this process was started with.
     cmd.args(&args).env_remove(AFTER);
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     cmd.env_remove(HANDED);
     cmd.env(wait_var, &pid).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    if let Ok(dir) = std::env::current_dir() { cmd.current_dir(dir); }
+    if let Some(token) = token { cmd.env("XDG_ACTIVATION_TOKEN", token).env_remove("DESKTOP_STARTUP_ID"); }
+    if let Some(dir) = cwd.or_else(|| std::env::current_dir().ok()) { cmd.current_dir(dir); }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -78,12 +81,16 @@ fn start(args: Vec<std::ffi::OsString>, wait_var: &str) -> std::io::Result<()> {
     cmd.spawn().map(drop)
 }
 
-/// The `.app` an executable in `Contents/MacOS` belongs to.
+/// Whether this process runs from an app bundle (`<name>.app/Contents/MacOS`), so Launch Services
+/// keeps it the app's only one and hands it its links.
 #[cfg(target_os = "macos")]
-fn bundle_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    let macos = exe.parent().filter(|p| p.file_name().is_some_and(|n| n == "MacOS"))?;
-    let bundle = macos.parent().filter(|p| p.file_name().is_some_and(|n| n == "Contents"))?.parent()?;
-    bundle.extension().is_some_and(|e| e == "app").then(|| bundle.to_path_buf())
+pub(crate) fn bundled() -> bool {
+    static BUNDLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BUNDLED.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| crate::platform::macos::launch_policy::bundle_of(&exe).is_some())
+    })
 }
 
 /// A relaunched process waits here, once, for the process that started it to exit, for at most
@@ -198,7 +205,7 @@ fn wait(pid: u32) {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 #[allow(unsafe_code)]
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }

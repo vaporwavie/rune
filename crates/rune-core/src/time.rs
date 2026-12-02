@@ -1,5 +1,5 @@
 //! Clocks. Native clock types remain unchanged; browsers read the page's `performance.now()`
-//! ([`page_clock`]). [`LocalTime`] reads an instant off the user's wall clock.
+//! (`page_clock`). [`LocalTime`] reads an instant off the user's wall clock.
 #[cfg(not(target_arch = "wasm32"))]
 pub use std::time::Instant;
 #[cfg(target_arch = "wasm32")]
@@ -29,6 +29,12 @@ pub fn now() -> Instant { Instant::now() }
 #[inline]
 #[allow(clippy::disallowed_methods)]
 pub fn system_now() -> SystemTime { SystemTime::now() }
+
+/// How long the page has existed, from the start of its navigation: what a browser has for a
+/// process's age (`rune::process_age` there).
+#[doc(hidden)]
+#[cfg(target_arch = "wasm32")]
+pub fn page_age() -> Option<std::time::Duration> { page_clock::page_age() }
 
 /// The same moment on winit's clock, for `ControlFlow::WaitUntil`.
 #[doc(hidden)]

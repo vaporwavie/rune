@@ -97,7 +97,7 @@ impl ShortcutRecorderState {
                 self.hold(mods);
                 if self.is_recording() { Outcome::Consumed } else { Outcome::Pass }
             }
-            PhysicalInput::Key { key, mods, pressed, repeat } => {
+            PhysicalInput::Key { key, mods, pressed, repeat, .. } => {
                 self.hold(mods);
                 if self.phase.finishing() == Some(key) {
                     if !pressed {
@@ -124,9 +124,11 @@ impl ShortcutRecorderState {
     /// Pressing another modifier starts a new chord: the refused one and its error go.
     fn hold(&mut self, mods: Mods) {
         let held = self.held;
-        if (mods.ctrl && !held.ctrl) || (mods.alt && !held.alt) || (mods.shift && !held.shift)
-            || (mods.cmd && !held.cmd) || (mods.logo && !held.logo) {
-            if let Some(refusal) = self.phase.refusal_mut() { *refusal = None; }
+        if ((mods.ctrl && !held.ctrl) || (mods.alt && !held.alt) || (mods.shift && !held.shift)
+            || (mods.cmd && !held.cmd) || (mods.logo && !held.logo))
+            && let Some(refusal) = self.phase.refusal_mut()
+        {
+            *refusal = None;
         }
         self.held = mods;
     }
@@ -292,7 +294,7 @@ impl RecorderCore {
 /// returning an error keeps the old value and shows the refused chord with a message
 /// (`error_message` words it). An unchanged chord is a no-op unless the state was marked
 /// unregistered (`ShortcutRecorderState::mark_unregistered`). A chord without ⌘, ⌃ or ⌥ (Ctrl,
-/// Alt or Super elsewhere) other than F1–F24 is refused before `on_change` unless
+/// Alt or Super elsewhere) other than F1–F24 or Print Screen is refused before `on_change` unless
 /// `allow_unmodified`.
 pub struct ShortcutRecorder<S> {
     core: RecorderCore,

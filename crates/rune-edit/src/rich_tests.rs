@@ -89,6 +89,7 @@ fn list_levels_stop_at_max_list_level() {
 #[test]
 fn paste_html_without_formatting_keeps_the_plain_whitespace() {
     // VS Code's copy: colour spans in a `white-space: pre` div.
+    // Default `.rich()` does not opt into `Mark::Color`, so it falls back to plain whitespace.
     let html = concat!(
         "<meta charset='utf-8'><div style=\"color: #d4d4d4;white-space: pre;\">",
         "<div><span style=\"color: #569cd6;\">fn</span><span>&nbsp;a()&nbsp;{</span></div>",
@@ -97,6 +98,7 @@ fn paste_html_without_formatting_keeps_the_plain_whitespace() {
     let mut e = TextEdit::new("").rich();
     e.paste_html(html, "fn a() {\n    b\n}");
     assert_eq!(e.text, "fn a() {\n    b\n}");
+    assert!(e.marks().is_empty(), "default rich field strips pasted colours");
     let mut e = TextEdit::new("").rich();
     e.paste_html("<p>a  <b>b</b></p>", "a  b");
     assert_eq!((e.text.as_str(), marked(&e, &Mark::Bold)), ("a b", vec!["b"]), "formatted HTML still wins");
@@ -276,9 +278,9 @@ fn a_field_keeps_only_the_marks_and_blocks_it_allows() {
     let mut pre = pre.allow_marks([Mark::Bold]).allow_blocks([Block::Quote]);
     assert!(!pre.has_mark(&Mark::Italic), "pending disallowed mark is stripped");
     undo(&mut pre, false);
-    assert!(pre.marks().is_empty() && pre.blocks() == &[Block::Paragraph], "undo filters snapshot");
+    assert!(pre.marks().is_empty() && pre.blocks() == [Block::Paragraph], "undo filters snapshot");
     undo(&mut pre, true);
-    assert!(pre.marks().is_empty() && pre.blocks() == &[Block::Paragraph], "redo filters snapshot");
+    assert!(pre.marks().is_empty() && pre.blocks() == [Block::Paragraph], "redo filters snapshot");
 
     // Pills are the app's tokens, kept whatever the allow-list says.
     let mut p = TextEdit::new("hi @maya").rich().allow_marks([Mark::Bold]);
@@ -428,6 +430,7 @@ fn html_from_browsers_notes_slack_and_docs_round_trips() {
     ));
     assert_eq!(chrome.text, "Hello world");
     assert_eq!(marked(&chrome, &Mark::Bold), ["Hello"]);
+    assert!(chrome.marks().iter().all(|m| m.mark.color_hex().is_none()), "default from_html drops browser black ink");
     round_trip(&chrome, "browser");
 
     let notes = TextEdit::from_html(concat!(
@@ -454,6 +457,7 @@ fn html_from_browsers_notes_slack_and_docs_round_trips() {
     assert_eq!(slack.soft_breaks(), &[1]);
     assert_eq!(marked(&slack, &Mark::Code), ["x()"]);
     assert_eq!(marked(&slack, &Mark::Link("https://a.b/c?d=1&e=2".into())), ["link"]);
+    assert!(slack.marks().iter().all(|m| m.mark.color_hex().is_none()), "default from_html drops Slack ink colour");
     round_trip(&slack, "slack");
 
     let docs = TextEdit::from_html(concat!(
@@ -479,7 +483,7 @@ fn random_edits_keep_ranges_blocks_and_soft_breaks_consistent() {
     for seed in 0..40u64 {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut next = |n: u64| { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (state >> 33) % n };
-        let mut e = TextEdit::from_html("<p>start <b>bold</b></p><ul><li>item</li></ul>");
+        let mut e = TextEdit::from_html("<p>start <b>bold</b></p><ul><li>item</li></ul>").allow_color(true);
         let (mut clip, mut clip_html) = (String::new(), String::new());
         for step in 0..300 {
             let op = next(22);
@@ -493,10 +497,10 @@ fn random_edits_keep_ranges_blocks_and_soft_breaks_consistent() {
                 8 => { e.key(&KeyEvent { key: if next(2) == 0 { Key::Home } else { Key::End }, mods }, None); }
                 9 => { e.key(&KeyEvent { key: Key::Tab, mods: Mods { shift: mods.shift, ..Mods::default() } }, None); }
                 10 => { e.key(&cmd(['b', 'i', 'u'][next(3) as usize]), None); }
-                11 => e.toggle_mark([Mark::Code, Mark::Strike, Mark::Link(format!("https://e.x/{}", next(3)))][next(3) as usize].clone()),
+                11 => e.toggle_mark([Mark::Code, Mark::Strike, Mark::Link(format!("https://e.x/{}", next(3))), Mark::Color(["#ff0000", "#00ff00", "#0000ff"][next(3) as usize].into())][next(4) as usize].clone()),
                 12 => {
-                    let l = next(6) as u8;
-                    e.set_block([Block::Paragraph, Block::Bullet(l), Block::Numbered(l), Block::Quote, Block::Code][next(5) as usize]);
+                    let l = next(8) as u8;
+                    e.set_block([Block::Paragraph, Block::Bullet(l), Block::Numbered(l), Block::Quote, Block::Code, Block::Heading(l), Block::Rule][next(7) as usize]);
                 }
                 13 => undo(&mut e, next(2) == 0),
                 14 => {
@@ -862,7 +866,7 @@ fn pill_edge_cases_words_lines_bidi_and_direct_text_mutation() {
     let chips: Vec<rune_text::PillChip> = w
         .display_pills()
         .into_iter()
-        .map(|(start, end, _)| rune_text::PillChip { start, end, icon: None, bg: None, fg: None, bare: None })
+        .map(|(start, end, _)| rune_text::PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None })
         .collect();
     let layout = ts.layout_blocks(&w.text, &[], w.blocks(), &chips, style, 2.0, Some(220.0), parley::Alignment::Start);
     assert!(layout.len() >= 3, "wrapped into {} lines", layout.len());
@@ -885,7 +889,7 @@ fn pill_edge_cases_words_lines_bidi_and_direct_text_mutation() {
     let p_chips: Vec<rune_text::PillChip> = ime_e
         .display_pills()
         .into_iter()
-        .map(|(start, end, _)| rune_text::PillChip { start, end, icon: None, bg: None, fg: None, bare: None })
+        .map(|(start, end, _)| rune_text::PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None })
         .collect();
     let ime_layout = ts.layout_blocks(&disp, &[], &[Block::Paragraph], &p_chips, style, 2.0, None, parley::Alignment::Start);
     let (mut decos, mut icons) = (Vec::new(), Vec::new());
@@ -896,7 +900,7 @@ fn pill_edge_cases_words_lines_bidi_and_direct_text_mutation() {
 
     // RTL pill and mixed RTL+LTR pill chips have positive width.
     for (txt, start, end) in [("דוד", 0u32, 6u32), ("שלום@maya", 8, 13), ("@e\u{0301}", 0, 4)] {
-        let pc = [rune_text::PillChip { start, end, icon: None, bg: None, fg: None, bare: None }];
+        let pc = [rune_text::PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
         let l = ts.layout_blocks(txt, &[], &[Block::Paragraph], &pc, style, 2.0, None, parley::Alignment::Start);
         let (mut d, mut ic) = (Vec::new(), Vec::new());
         rune_text::pill_chips(&l, &pc, 14.0, 2.0, [0.0, 0.0], Color::BLACK, &mut d, &mut ic);
@@ -924,4 +928,38 @@ fn pill_edge_cases_words_lines_bidi_and_direct_text_mutation() {
     m.set_selection(2, 10);
     m.insert("@x-agent");
     assert_eq!((m.text.as_str(), m.pills().count()), ("a @x-agent b", 0));
+}
+
+#[test]
+fn code_block_style_builders_and_rich_style_literal_compat() {
+    // RichStyle remains constructible as an exhaustive struct literal without ..Default::default().
+    let _literal = crate::RichStyle {
+        code_fg: None,
+        code_bg: rune_core::color::Color::BLACK,
+        code_block_bg: rune_core::color::Color::BLACK,
+        link: rune_core::color::Color::WHITE,
+        quote_bar: rune_core::color::Color::WHITE,
+        marker: None,
+    };
+
+    let def = crate::CodeBlockStyle::default();
+    assert!(!def.has_line_numbers());
+    assert_eq!(def.pad_x(), None);
+    assert_eq!(def.pad_y(), None);
+    assert_eq!(def.spacing_y(), 0.0);
+    assert_eq!(def.line_number_color_value(), None);
+    assert_eq!(def.gutter_divider_value(), None);
+
+    let custom = crate::CodeBlockStyle::new()
+        .line_numbers(true)
+        .padding(-4.0, f32::NAN)
+        .spacing(-2.0)
+        .line_number_color(rune_core::color::Color::WHITE)
+        .gutter_divider(rune_core::color::Color::BLACK);
+    assert!(custom.has_line_numbers());
+    assert_eq!(custom.pad_x(), Some(0.0));
+    assert_eq!(custom.pad_y(), Some(0.0));
+    assert_eq!(custom.spacing_y(), 0.0);
+    assert_eq!(custom.line_number_color_value(), Some(rune_core::color::Color::WHITE));
+    assert_eq!(custom.gutter_divider_value(), Some(rune_core::color::Color::BLACK));
 }

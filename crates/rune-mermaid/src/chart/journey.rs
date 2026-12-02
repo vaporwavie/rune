@@ -3,9 +3,10 @@
 
 use rune::{Align, oklch};
 
-use super::{bold, dark, hue, ink, small, soft, solid, strong};
+use super::{bold, dark, hue, section_bands, small, soft, solid, strong};
 use crate::canvas::{Canvas, Measured, Scene, arc, arrowhead, ellipse, measure, measure_wrap, rounded_rect};
-use crate::{DiagramStyle, MAX_ITEMS, clean, word};
+use crate::error::{ParseFail, Skipped, SourceLine};
+use crate::{DiagramStyle, clean, word};
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Task {
@@ -23,9 +24,11 @@ pub(crate) struct Journey {
     pub tasks: Vec<Task>,
 }
 
-pub(crate) fn parse(body: &[&str]) -> Option<Journey> {
+pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Journey, ParseFail> {
     let mut j = Journey { title: None, sections: Vec::new(), actors: Vec::new(), tasks: Vec::new() };
-    for &l in body {
+    let mut skipped = Skipped::default();
+    for &line in body {
+        let l = line.text;
         if let Some(rest) = word(l, "title") {
             j.title = Some(clean(rest)).filter(|s| !s.is_empty());
             continue;
@@ -38,13 +41,20 @@ pub(crate) fn parse(body: &[&str]) -> Option<Journey> {
             continue;
         }
         let mut parts = l.splitn(3, ':');
-        let (Some(name), Some(score)) = (parts.next(), parts.next()) else { continue };
-        let Ok(score) = score.trim().parse::<f32>() else { continue };
+        let (Some(name), Some(score)) = (parts.next(), parts.next()) else {
+            skipped.record(line.line, l);
+            continue;
+        };
+        let Ok(score) = score.trim().parse::<f32>() else {
+            skipped.record(line.line, l);
+            continue;
+        };
         if !score.is_finite() {
+            skipped.record(line.line, l);
             continue;
         }
-        if j.tasks.len() + j.sections.len() >= MAX_ITEMS {
-            return None;
+        if j.tasks.len() + j.sections.len() >= max_items {
+            return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
         }
         let mut actors = Vec::new();
         for a in parts.next().unwrap_or("").split(',').map(clean).filter(|a| !a.is_empty()) {
@@ -58,7 +68,10 @@ pub(crate) fn parse(body: &[&str]) -> Option<Journey> {
         }
         j.tasks.push(Task { name: clean(name), score: score.clamp(1.0, 5.0), actors, section: j.sections.len().checked_sub(1) });
     }
-    (!j.tasks.is_empty()).then_some(j)
+    if j.tasks.is_empty() {
+        return Err(skipped.into_no_items());
+    }
+    Ok(j)
 }
 
 const COL: f32 = 112.0;
@@ -100,13 +113,7 @@ pub(crate) fn draw(j: &Journey, paint: &DiagramStyle) -> Option<Scene> {
     if !j.sections.is_empty() {
         let titles: Vec<Measured> = j.sections.iter().map(|s| measure_wrap(s, head, 3.0 * COL)).collect();
         let band = titles.iter().map(|m| m.size[1]).fold(0.0, f32::max) + 14.0;
-        for (s, m) in titles.iter().enumerate() {
-            let cols: Vec<usize> = (0..j.tasks.len()).filter(|&i| j.tasks[i].section == Some(s)).collect();
-            let (Some(&a), Some(&b)) = (cols.first(), cols.last()) else { continue };
-            let fill = solid(paint, hue(s));
-            c.fill(rounded_rect(x_of(a), y, x_of(b) + COL, y + band, 6.0), fill);
-            c.label(m, [(x_of(a) + x_of(b) + COL) / 2.0, y + band / 2.0], head, ink(fill), Align::Center);
-        }
+        section_bands(&mut c, &titles, j.tasks.len(), |i| j.tasks[i].section, x_of, COL, y, band, head, paint);
         y += band + 8.0;
     }
 

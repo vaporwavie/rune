@@ -1,6 +1,8 @@
 //! View environment (`Env`), background wake handle (`Waker`) and view context (`Cx`).
 use super::*;
 
+mod window;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Env {
     pub system_dark: bool,
@@ -24,8 +26,18 @@ pub(crate) struct ViewDefaults {
     pub(crate) focus_ring: Option<crate::el::Outline>,
     /// [`Cx::help_look`].
     pub(crate) help: Option<super::HelpLook>,
+    /// [`Cx::press_cursor`].
+    pub(crate) press_cursor: Option<crate::el::Cursor>,
     /// [`Cx::web_focus`].
     pub(crate) web_focus: bool,
+    /// [`Cx::press_on_return`].
+    pub(crate) press_on_return: bool,
+    /// [`Cx::tab_into_view`].
+    pub(crate) tab_into_view: bool,
+    /// [`Cx::focus_into_popovers`].
+    pub(crate) focus_into_popovers: bool,
+    /// [`Cx::option_tab`].
+    pub(crate) option_tab: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -45,6 +57,28 @@ pub fn commit_generation() -> u64 {
     COMMITS.get()
 }
 
+/// Primary pointer capability and hover mode (`Cx::hover_none`, `Cx::touch_controls`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PrimaryPointer {
+    /// Fine/hover-capable primary pointer (mouse, trackpad, pen/stylus).
+    #[default]
+    Hover,
+    /// Primary pointer cannot hover, but is not coarse touch (web `(hover: none)` without `(pointer: coarse)`).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    NoHover,
+    /// Coarse touch primary pointer that cannot hover (`Cx::touch_controls` and `Cx::hover_none`).
+    Touch,
+}
+
+impl PrimaryPointer {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) const fn hover_none(self) -> bool { !matches!(self, Self::Hover) }
+
+    #[inline]
+    pub(crate) const fn touch_controls(self) -> bool { matches!(self, Self::Touch) }
+}
+
 /// Type-erased view context owned inside [`Cx<S>`] and constructed by non-generic
 /// [`Measurement`](super::commit::Measurement).
 #[derive(Clone)]
@@ -52,6 +86,12 @@ pub(crate) struct CxCore {
     pub(super) env: Env,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
+    pub(super) maximized: bool,
+    pub(super) full_screen: bool,
+    pub(super) keep_awake: bool,
+    pub(super) window_backdrop: crate::WindowBackdrop,
+    pub(super) window_backdrop_supported: u8,
+    pub(super) renderer_kind: crate::RendererKind,
     /// `Cx::caption_color`, read once the view returns.
     pub(super) caption_color: Option<Color>,
     /// `Cx::foreground` and `Cx::focus_ring`, read once the view returns.
@@ -61,16 +101,39 @@ pub(crate) struct CxCore {
     pub(super) system_accent: crate::SystemAccent,
     pub(super) system_contrast: Option<crate::SystemContrast>,
     pub(super) system_increased_contrast: bool,
+    pub(super) system_text_scale: f32,
+    pub(super) system_reduced_transparency: bool,
     pub(super) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
+    pub(super) system_languages: Option<Rc<[String]>>,
     pub(super) system_reduced_motion: bool,
+    pub(super) pointer_locked: bool,
+    pub(super) pointer_mode: crate::PointerMode,
     pub(super) reduced_motion: bool,
     pub(super) time_scale: f32,
     /// [`Cx::zoom`], read once the view returns.
     pub(super) zoom: f32,
+    pub(super) window_size: (f32, f32),
+    pub(super) window_size_read: std::cell::Cell<bool>,
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) caret_read: std::cell::Cell<bool>,
+    pub(super) wm_state: crate::WindowManagerState,
+    pub(super) wm_state_read: std::cell::Cell<bool>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) primary_pointer: PrimaryPointer,
+    pub(super) primary_pointer_read: std::cell::Cell<bool>,
+    pub(super) safe_area: [f32; 4],
+    pub(super) keyboard_inset: f32,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
+}
+
+/// The host's safe-area insets in points, top/right/bottom/left: the browser's on the web,
+/// zero on native.
+pub(crate) fn safe_area_insets() -> [f32; 4] {
+    #[cfg(target_arch = "wasm32")]
+    { crate::platform::web::safe_area() }
+    #[cfg(not(target_arch = "wasm32"))]
+    { [0.0; 4] }
 }
 
 impl CxCore {
@@ -79,7 +142,10 @@ impl CxCore {
         self.time_scale = other.time_scale;
         self.zoom = other.zoom;
         self.defaults = other.defaults;
+        self.window_size_read.set(self.window_size_read.get() || other.window_size_read.get());
         self.caret_read.set(self.caret_read.get() || other.caret_read.get());
+        self.wm_state_read.set(self.wm_state_read.get() || other.wm_state_read.get());
+        self.primary_pointer_read.set(self.primary_pointer_read.get() || other.primary_pointer_read.get());
         let mut reads = self.layout_reads.borrow_mut();
         for read in other.layout_reads.into_inner() {
             layout_read::note_read_at(&mut reads, &read.key, read.same, read.at);
@@ -90,59 +156,93 @@ impl CxCore {
         self.env = env;
     }
 
-    pub(crate) fn clear_chrome(&mut self) {
-        self.titlebar_inset = 0.0;
-        self.chrome = crate::ChromeInsets::default();
+    pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
+        self.window_size = size;
     }
 
-    #[cfg(feature = "hot")]
-    pub(crate) fn settings_from(&mut self, other: CxCore) {
-        self.reduced_motion = other.reduced_motion;
-        self.time_scale = other.time_scale;
-        self.zoom = other.zoom;
-        self.caption_color = other.caption_color;
-        self.titlebar = other.titlebar;
-        self.caret_read = other.caret_read;
-        self.layout_reads = other.layout_reads;
+    pub(crate) fn window_size(&self) -> (f32, f32) {
+        self.window_size_read.set(true);
+        crate::memo::read_window_size(self.window_size);
+        self.window_size
+    }
+
+    pub(crate) fn clear_chrome(&mut self) {
+        self.wm_state = crate::WindowManagerState::default();
+        self.titlebar_inset = 0.0;
+        self.chrome = crate::ChromeInsets::default();
+        self.maximized = false;
+        self.full_screen = false;
+        self.window_backdrop = crate::WindowBackdrop::None;
+        self.window_backdrop_supported = 0;
+        self.renderer_kind = crate::RendererKind::Gpu;
     }
 
     pub(crate) fn env(&self) -> Env { self.env }
     pub(crate) fn system_dark(&self) -> bool { self.env.system_dark }
     pub(crate) fn titlebar_inset(&self) -> f32 { self.titlebar_inset }
     pub(crate) fn chrome_insets(&self) -> crate::ChromeInsets { self.chrome }
+    pub(crate) fn full_screen_top_inset(&self) -> f32 { self.chrome.top }
+    pub(crate) fn is_maximized(&self) -> bool { self.maximized }
+    pub(crate) fn is_full_screen(&self) -> bool { self.full_screen }
+    pub(crate) fn keep_awake(&self) -> bool { self.keep_awake }
+    pub(crate) fn window_backdrop(&self) -> crate::WindowBackdrop { self.window_backdrop }
+    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
+        backdrop.is_supported_in(self.window_backdrop_supported)
+    }
+    pub(crate) fn renderer_kind(&self) -> crate::RendererKind { self.renderer_kind }
     pub(crate) fn caption_color(&mut self, color: Color) { self.caption_color = Some(color); }
     pub(crate) fn foreground(&mut self, color: Color) { self.defaults.foreground = Some(color); }
     pub(crate) fn focus_ring(&mut self, width: f32, offset: f32, color: Color) {
         self.defaults.focus_ring = Some(crate::el::Outline { width, offset, color });
     }
     pub(crate) fn help_look(&mut self, look: crate::HelpLook) { self.defaults.help = Some(look); }
+    pub(crate) fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.defaults.press_cursor = Some(cursor); }
     pub(crate) fn force_focus_rings(&mut self) { self.defaults.force_focus_rings = true; }
     pub(crate) fn web_focus(&mut self) { self.defaults.web_focus = true; }
+    pub(crate) fn press_on_return(&mut self) { self.defaults.press_on_return = true; }
+    pub(crate) fn tab_into_view(&mut self) { self.defaults.tab_into_view = true; }
+    pub(crate) fn focus_into_popovers(&mut self) { self.defaults.focus_into_popovers = true; }
+    pub(crate) fn option_tab(&mut self) { self.defaults.option_tab = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
     pub(crate) fn focus_color(&self) -> Color { self.system_accent.focus(self.env.system_dark) }
-    pub(crate) fn safe_area(&self) -> [f32; 4] {
-        #[cfg(target_arch = "wasm32")]
-        { crate::platform::web::safe_area() }
-        #[cfg(not(target_arch = "wasm32"))]
-        { [0.0; 4] }
-    }
+    pub(crate) fn safe_area(&self) -> [f32; 4] { self.safe_area }
+    pub(crate) fn keyboard_inset(&self) -> f32 { self.keyboard_inset }
     pub(crate) fn hover_none(&self) -> bool {
         #[cfg(target_arch = "wasm32")]
         { crate::platform::web::hover_none() }
         #[cfg(not(target_arch = "wasm32"))]
-        { false }
+        {
+            self.primary_pointer_read.set(true);
+            self.primary_pointer.hover_none()
+        }
     }
     pub(crate) fn touch_controls(&self) -> bool {
         #[cfg(target_arch = "wasm32")]
         { crate::platform::web::touch_controls() }
         #[cfg(not(target_arch = "wasm32"))]
-        { false }
+        {
+            self.primary_pointer_read.set(true);
+            self.primary_pointer.touch_controls()
+        }
     }
     pub(crate) fn system_contrast(&self) -> Option<crate::SystemContrast> { self.system_contrast }
     pub(crate) fn system_increased_contrast(&self) -> bool { self.system_increased_contrast }
+    pub(crate) fn system_reduced_transparency(&self) -> bool { self.system_reduced_transparency }
     pub(crate) fn system_reduced_motion(&self) -> bool { self.system_reduced_motion }
+    pub(crate) fn system_text_scale(&self) -> f32 { self.system_text_scale }
+    pub(crate) fn pointer_locked(&self) -> bool { self.pointer_locked }
+    pub(crate) fn pointer_mode(&self) -> crate::PointerMode { self.pointer_mode }
+    pub(crate) fn system_languages(&self) -> &[String] {
+        match &self.system_languages {
+            Some(langs) => langs,
+            None => crate::platform::languages::cached(),
+        }
+    }
+    pub(crate) fn locale(&self) -> Option<&str> {
+        self.system_languages().first().map(String::as_str)
+    }
     pub(crate) fn scroll_bars(&self) -> crate::ScrollBars { self.system_scroll_bars.bars }
     pub(crate) fn overlay_scroll_bars(&self) -> bool { self.system_scroll_bars.is_overlay() }
     pub(crate) fn is_reduced_motion(&self) -> bool { self.reduced_motion }
@@ -154,6 +254,18 @@ impl CxCore {
         let rect = caret_of(&self.caret, key);
         crate::memo::read_caret(key, rect);
         rect
+    }
+    pub(crate) fn decoration_mode(&self) -> crate::DecorationMode {
+        self.wm_state_read.set(true);
+        self.wm_state.decoration_mode
+    }
+    pub(crate) fn tiled_edges(&self) -> Option<crate::TiledEdges> {
+        self.wm_state_read.set(true);
+        self.wm_state.tiled_edges
+    }
+    pub(crate) fn window_actions(&self) -> crate::WindowActions {
+        self.wm_state_read.set(true);
+        self.wm_state.actions
     }
 }
 
@@ -186,43 +298,21 @@ impl<S> Cx<S> {
         self.core.set_env(env);
     }
 
+    #[inline(always)]
+    pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
+        self.core.set_window_size(size);
+    }
+
     /// A nested view on a stage, which no window controls cover.
     #[inline(always)]
     pub(crate) fn clear_chrome(&mut self) {
         self.core.clear_chrome();
     }
 
-    #[cfg(feature = "hot")]
-    #[inline(always)]
-    pub(crate) fn settings_from<T>(&mut self, other: Cx<T>) {
-        self.core.settings_from(other.core);
-    }
-
     #[inline(always)]
     pub fn env(&self) -> Env { self.core.env() }
     #[inline(always)]
     pub fn system_dark(&self) -> bool { self.core.system_dark() }
-    /// Points from the window's leading edge to the trailing edge of the macOS traffic lights
-    /// drawn over the content, for a top bar's leading inset: 0 when nothing is drawn there (full
-    /// screen, a titled window whose content starts below its titlebar, other platforms). The
-    /// view re-runs when it changes, as entering and leaving full screen do. Headless runs report
-    /// [`Chrome::titlebar_inset`](crate::Chrome::titlebar_inset). A `memo` closure that reads
-    /// it needs it in its version.
-    #[inline(always)]
-    pub fn titlebar_inset(&self) -> f32 { self.core.titlebar_inset() }
-    /// What the window's own controls take of a titlebar the app draws (`App::titlebar`):
-    /// the macOS traffic lights at the leading edge, the Windows caption buttons at the
-    /// trailing edge, and the band's height. Zero where the native frame stays. Keep the
-    /// titlebar's own controls clear of both ends. Headless runs report what this platform's
-    /// window would.
-    #[inline(always)]
-    pub fn chrome_insets(&self) -> crate::ChromeInsets { self.core.chrome_insets() }
-    /// The colour of the Windows caption buttons' symbols (Electron's `titleBarOverlay`
-    /// `symbolColor`), for a titlebar whose colours follow the app's theme rather than the
-    /// system's light or dark setting: by default black in light mode, white in dark. Their
-    /// hover and press washes are this colour at 10% and 20%; close turns red either way.
-    #[inline(always)]
-    pub fn caption_color(&mut self, color: Color) { self.core.caption_color(color); }
     /// The theme's text colour, as CSS `color` on the page: text, icons and text fields that
     /// aren't given a colour (`El::color`, `El::placeholder`, `El::caret`) draw in it, the
     /// placeholder at 40% and the selection at 20%, so a field left uncoloured stays readable in
@@ -243,6 +333,28 @@ impl<S> Cx<S> {
     /// of AppKit's. Set it on every run of the view.
     #[inline(always)]
     pub fn help_look(&mut self, look: crate::HelpLook) { self.core.help_look(look); }
+    /// Default cursor for pressable elements (those with [`El::on_press`](crate::El::on_press)
+    /// or [`El::on_double_press`](crate::El::on_double_press)) that do not set their own
+    /// [`El::cursor`](crate::El::cursor): e.g. `Cursor::Pointer` for a web-style pointing hand
+    /// over buttons, menu items and clickable rows. Wins over a cursor inherited from an
+    /// ancestor, while an element's own `.cursor(..)` still wins, [`El::disabled`](crate::El::disabled)
+    /// / [`El::aria_disabled`](crate::El::aria_disabled) controls show `Cursor::Default`, and
+    /// text fields and links keep their own cursors. Off by default. Set it on every run of the
+    /// view.
+    ///
+    /// ```
+    /// # use rune::{Cursor, Cx, El, Env, Runtime, col, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     cx.press_cursor(Cursor::Pointer);
+    ///     col().size(120.0, 40.0).child(el().size(120.0, 40.0).on_press(|_: &mut ()| {}))
+    /// }
+    /// # let mut rt = Runtime::new((), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_move(20.0, 20.0);
+    /// # assert_eq!(rt.cursor(), Cursor::Pointer);
+    /// ```
+    #[inline(always)]
+    pub fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.core.press_cursor(cursor); }
     /// Every control that can take focus draws its keyboard focus ring (and its focus fill) as
     /// if the keyboard had focused it, whether or not it has focus: a developer tool for checking
     /// focus styles at a glance, as forcing `:focus` and `:focus-visible` on every focusable
@@ -259,47 +371,87 @@ impl<S> Cx<S> {
     /// rather than landing on its close button. Set it on every run of the view.
     #[inline(always)]
     pub fn web_focus(&mut self) { self.core.web_focus(); }
-    /// The height of the titlebar the app draws (`App::titlebar`), in window points, in place of
-    /// `Titlebar::new`'s while the view keeps setting it: a band that scales with the app's UI
-    /// zoom, as Electron's `setTitleBarOverlay({ height })` does. The Windows caption buttons
-    /// take it (their width stays), macOS centres the traffic lights in it unless
-    /// `Titlebar::traffic_lights` or `Chrome::traffic_lights` places them, and
-    /// [`Self::chrome_insets`] reports it from the next frame on, so the buttons line up with
-    /// the app's row at every zoom: for a 44 point row, `cx.titlebar_height(44.0 * zoom.max(1.0))`
-    /// keeps the row 44 points tall zoomed out, as Electron apps size their `titleBarOverlay`.
-    /// The height is in window points; [`Self::chrome_insets`] reports it in the view's, over
-    /// [`Self::zoom`]. Over [`Self::set_titlebar`], it sets that titlebar's height.
+    /// Unmodified Return activates any focused focusable control with `on_press` (matching
+    /// [`El::press_on_return`](crate::El::press_on_return) window-wide, including internal
+    /// `rune-kit` buttons such as `Dialog` and `Popover` close buttons), without enabling
+    /// [`Self::web_focus`]'s click-to-focus or Tab-stop changes.
+    ///
+    /// Rune follows AppKit by default: Return goes to the window's
+    /// [`El::default_button`](crate::El::default_button) while Space presses the focused control.
+    /// With this set, a focused focusable control with `on_press` activates on unmodified Return
+    /// ahead of any `default_button` and ignores key repeats, while text fields and
+    /// [`El::on_key`](crate::El::on_key) / [`El::on_key_preview`](crate::El::on_key_preview)
+    /// handlers that consume Return still take precedence. Set it on every run of the view.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, el};
+    ///
+    /// #[derive(Default)]
+    /// struct App { count: usize }
+    /// fn view(_: &App, cx: &mut Cx<App>) -> El {
+    ///     cx.press_on_return();
+    ///     el().key("go").role("button").size(80.0, 30.0)
+    ///         .focusable(true)
+    ///         .on_press(|s: &mut App| s.count += 1)
+    /// }
+    /// let mut rt = Runtime::new(App::default(), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.focus("go", true));
+    /// rt.frame(0.0);
+    /// rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state.count, 1);
+    /// ```
     #[inline(always)]
-    pub fn titlebar_height(&mut self, points: f32) { self.core.titlebar_height(points); }
-    /// The titlebar the app draws (`App::titlebar`), in place of the app's while the view keeps
-    /// setting it: its height and, on macOS, where the traffic lights sit
-    /// (`Titlebar::traffic_lights`), for a switch between layouts whose titlebars differ. The
-    /// window moves the traffic lights and resizes the Windows caption buttons to it, and
-    /// [`Self::chrome_insets`] and [`Self::titlebar_inset`] report the new controls from the
-    /// next frame on. A window without `App::titlebar` keeps its native frame.
+    pub fn press_on_return(&mut self) { self.core.press_on_return(); }
+    /// Tab into a scrolled view from outside it starts at its first stop in view (Shift+Tab: its
+    /// last), not its first stop above the visible rows, which Tab would scroll back up to. Off,
+    /// Tab follows the order alone. Set it on every run of the view.
     #[inline(always)]
-    pub fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.core.set_titlebar(titlebar); }
-    /// The user's accent colour (System Settings › Appearance on macOS) for this window's
-    /// appearance, [`SystemAccent::DEFAULT`](crate::SystemAccent::DEFAULT)'s blue elsewhere and
-    /// headless. The view re-runs, memos included, when the user picks another accent.
+    pub fn tab_into_view(&mut self) { self.core.tab_into_view(); }
+    /// A non-modal dialog with [`El::focus_return`](crate::El::focus_return) (a popover) that
+    /// mounts while the keyboard has focus on its trigger takes focus: its
+    /// [`El::autofocus`](crate::El::autofocus) control, else its first focusable one. Off, focus
+    /// stays on the trigger. Set it on every run of the view.
     #[inline(always)]
-    pub fn accent(&self) -> Color { self.core.accent() }
-    /// The keyboard focus ring colour for this window's appearance: AppKit's
-    /// `keyboardFocusIndicatorColor`, the accent at 50% elsewhere. Elements with no ring of
-    /// their own draw their default focus ring in it.
+    pub fn focus_into_popovers(&mut self) { self.core.focus_into_popovers(); }
+    /// On macOS, Option-Tab and Shift-Option-Tab move focus as Tab and Shift-Tab do, through every
+    /// focusable control whatever the system's Keyboard navigation setting, as Safari's Option-Tab
+    /// does. Off, a key with Option held doesn't move focus. Elsewhere Alt+Tab is the system's
+    /// window switcher either way. Set it on every run of the view.
     #[inline(always)]
-    pub fn focus_color(&self) -> Color { self.core.focus_color() }
-    /// Browser safe-area insets in points, in top/right/bottom/left order. Zero on native.
-    /// Apply these inside a full-canvas root so backgrounds can extend to the screen edges.
+    pub fn option_tab(&mut self) { self.core.option_tab(); }
+    /// Safe-area insets in logical points, in `[top, right, bottom, left]` order: the host
+    /// override from [`Runtime::set_safe_area`](crate::Runtime::set_safe_area), else browser
+    /// insets on the web, else `[0.0; 4]`. Apply these inside a full-canvas root so backgrounds
+    /// can extend to the screen edges.
     #[inline(always)]
     pub fn safe_area(&self) -> [f32; 4] { self.core.safe_area() }
-    /// The primary pointer can't hover: a browser's `(hover: none)`, a phone's or tablet's touch
-    /// screen. What a mouse would reveal on hover (a code block's Copy, a row's actions) should
-    /// show without it. False natively. A change re-runs the view.
+    /// Bottom overlap of an on-screen software keyboard in logical points (`0.0` when closed
+    /// or on desktop/headless), set by [`Runtime::set_keyboard_inset`](crate::Runtime::set_keyboard_inset).
+    ///
+    /// Kept separate from [`Self::safe_area`] (hardware system bars and display cutouts) so
+    /// [`El::on_edge_drag`](crate::El::on_edge_drag) bands do not grow with the keyboard. Views
+    /// that lift a bottom composer or pad a scroll container above the keyboard combine both with
+    /// `cx.safe_area()[2].max(cx.keyboard_inset())`. A change re-runs the view and its memos.
+    #[inline(always)]
+    pub fn keyboard_inset(&self) -> f32 { self.core.keyboard_inset() }
+    /// The primary pointer can't hover: on the web, the browser's `(hover: none)` media query;
+    /// natively, tracks the window's primary pointer—starting `true` on touch-first postures
+    /// (Windows slate mode or touchscreen without a mouse, and iOS), switching to `true` on
+    /// finger touch input, and returning to `false` on mouse, trackpad, or pen input (or when
+    /// leaving tablet mode). What a mouse would reveal on hover (a code block's Copy, a row's
+    /// actions) should show without it. Defaults to `false` in headless runs; a change re-runs
+    /// the view and its memos.
     #[inline(always)]
     pub fn hover_none(&self) -> bool { self.core.hover_none() }
-    /// A page's primary pointer is coarse and can't hover. Use this for a phone or tablet's
-    /// controls rather than the viewport width: a narrow window can still have a mouse.
+    /// Whether the primary pointer is coarse touch and can't hover: on the web, the browser's
+    /// `(hover: none)` and `(pointer: coarse)` media queries; natively, tracks the window's
+    /// primary pointer—starting `true` on touch-first postures (Windows slate mode or touchscreen
+    /// without a mouse, and iOS), switching to `true` on finger touch input, and returning to
+    /// `false` on mouse, trackpad, or pen input (or when leaving tablet mode). Use this for
+    /// touch-sized controls rather than viewport width: a narrow window can still have a mouse.
+    /// Defaults to `false` in headless runs; a change re-runs the view and its memos.
     #[inline(always)]
     pub fn touch_controls(&self) -> bool { self.core.touch_controls() }
     /// The system's contrast theme when one is on (Windows' Contrast themes, high contrast):
@@ -307,14 +459,133 @@ impl<S> Cx<S> {
     /// (CSS `forced-colors: active`). None otherwise. A change re-runs the view.
     #[inline(always)]
     pub fn system_contrast(&self) -> Option<crate::SystemContrast> { self.core.system_contrast() }
-    /// Whether the system asks for more contrast: macOS's Increase Contrast, or a Windows contrast
-    /// theme (when [`Self::system_contrast`] is also there). A view can draw its stronger edges for
-    /// it while keeping its own colours. A change re-runs the view.
+    /// Whether the system asks for more contrast: macOS's Increase Contrast, a Windows contrast
+    /// theme (when [`Self::system_contrast`] is also there), Linux's XDG desktop portal
+    /// `org.freedesktop.appearance` `contrast` setting (such as GNOME's High Contrast), or a
+    /// browser's `(prefers-contrast: more)` or `(forced-colors: active)` media query. A view can
+    /// draw its stronger edges for it while keeping its own colours. A change re-runs the view.
     #[inline(always)]
     pub fn system_increased_contrast(&self) -> bool { self.core.system_increased_contrast() }
+    /// Whether the system asks apps to reduce transparency: macOS's Reduce Transparency
+    /// (Accessibility > Display), Windows' Transparency effects turned off, or the browser's
+    /// `prefers-reduced-transparency: reduce`. While true, [`El::backdrop_blur`] draws only its
+    /// fill without blurring, and views can pick opaque fills instead of translucent tints. A
+    /// change re-runs the view and its memos.
+    #[inline(always)]
+    pub fn system_reduced_transparency(&self) -> bool { self.core.system_reduced_transparency() }
     /// The host's OS accessibility preference, independent of this commit's override.
     #[inline(always)]
     pub fn system_reduced_motion(&self) -> bool { self.core.system_reduced_motion() }
+    /// The system's text-size scale factor (`1.0` by default): Windows Settings > Accessibility >
+    /// Text size (`UISettings.TextScaleFactor`, `1.0..=2.25`), iOS Dynamic Type relative to the
+    /// default `Large` body size, Linux's `org.gnome.desktop.interface` `text-scaling-factor`,
+    /// and the browser's root `font-size` divided by `16px` on the web (`1.0` on macOS).
+    ///
+    /// Re-runs the view and its memos when the preference changes. Headless captures can override
+    /// it with `RUNE_TEXT_SCALE=<factor>`. Apps decide whether to pass this to [`Cx::zoom`] or
+    /// scale only their type ramp.
+    #[inline(always)]
+    pub fn system_text_scale(&self) -> f32 { self.core.system_text_scale() }
+    /// Whether an element in this window currently holds pointer lock
+    /// ([`El::pointer_lock`](crate::El::pointer_lock)).
+    ///
+    /// Views can toggle a "Click to look around" or "Press Esc to release" hint from this;
+    /// the view (and memos) rebuild whenever it changes. On web, becomes `true` once the browser
+    /// grants pointer lock (`pointerlockchange`) and stays `false` if refused. Always `false` on
+    /// iOS and native overlays.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el, text};
+    /// # fn view(_: &(), cx: &mut Cx<()>) -> El {
+    /// #     el().key("view").size(200.0, 200.0)
+    /// #         .pointer_lock(|_: &mut (), _, _| {})
+    /// #         .child(text(if cx.pointer_locked() { "Locked" } else { "Click to look" }))
+    /// # }
+    /// let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// assert!(!rt.pointer_locked());
+    /// rt.pointer_down(100.0, 100.0);
+    /// rt.frame(0.0);
+    /// assert!(rt.pointer_locked());
+    /// ```
+    #[inline(always)]
+    pub fn pointer_locked(&self) -> bool { self.core.pointer_locked() }
+    /// The programmatic pointer mode currently applied by this window
+    /// ([`PointerMode`](crate::PointerMode), requested via
+    /// [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).
+    ///
+    /// Reports what the platform actually granted (for example `PointerGrab::Confined` when
+    /// `PointerGrab::Locked` fell back on X11), and `PointerMode::FREE` while the window is
+    /// unfocused, unsupported (web, iOS, Android, native overlays), or in a headless `Runtime`.
+    /// The view and memos reading this rebuild whenever the applied mode changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, PointerMode, Runtime, el};
+    /// # fn view(seen: &std::cell::Cell<PointerMode>, cx: &mut Cx<std::cell::Cell<PointerMode>>) -> El {
+    /// #     seen.set(cx.pointer_mode());
+    /// #     el()
+    /// # }
+    /// let mut rt = Runtime::new(std::cell::Cell::new(PointerMode::FREE), view, (100.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state.get(), PointerMode::FREE);
+    /// ```
+    #[inline(always)]
+    pub fn pointer_mode(&self) -> crate::PointerMode { self.core.pointer_mode() }
+    /// The user's preferred languages as BCP 47 tags (RFC 5646), most preferred first (for
+    /// example `["ar-EG", "en-US"]`). Queries the platform lazily on first read
+    /// (`HKCU\Control Panel\International\User Profile\Languages` with
+    /// `GetUserPreferredUILanguages` fallback and live `WM_SETTINGCHANGE` `"Intl"` updates on
+    /// Windows, `NSLocale.preferredLanguages` on macOS/iOS, `navigator.languages` on web, and
+    /// POSIX `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere), performing no work before the
+    /// first frame. Tests and hosts can override
+    /// the list with [`Runtime::set_languages`](crate::Runtime::set_languages).
+    ///
+    /// ```
+    /// use std::cell::RefCell;
+    /// use std::rc::Rc;
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let seen = Rc::new(RefCell::new(Vec::new()));
+    /// let mut rt = Runtime::new(
+    ///     seen.clone(),
+    ///     |out: &Rc<RefCell<Vec<String>>>, cx| {
+    ///         *out.borrow_mut() = cx.system_languages().to_vec();
+    ///         el()
+    ///     },
+    ///     (200.0, 100.0),
+    ///     Env::default(),
+    /// );
+    /// rt.set_languages(["ar-EG", "en-US"]);
+    /// rt.frame(0.0);
+    /// assert_eq!(*seen.borrow(), vec!["ar-EG", "en-US"]);
+    /// ```
+    #[inline(always)]
+    pub fn system_languages(&self) -> &[String] { self.core.system_languages() }
+    /// The user's primary preferred language tag (`Self::system_languages().first()`), as a
+    /// BCP 47 tag (RFC 5646), or `None` when none is configured. Useful for deriving layout
+    /// direction or passing to [`rune::text::set_language`](crate::text::set_language).
+    ///
+    /// ```
+    /// use std::cell::RefCell;
+    /// use std::rc::Rc;
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let seen = Rc::new(RefCell::new(None));
+    /// let mut rt = Runtime::new(
+    ///     seen.clone(),
+    ///     |out: &Rc<RefCell<Option<String>>>, cx| {
+    ///         *out.borrow_mut() = cx.locale().map(str::to_owned);
+    ///         el()
+    ///     },
+    ///     (200.0, 100.0),
+    ///     Env::default(),
+    /// );
+    /// rt.set_languages(["ar-EG", "en-US"]);
+    /// rt.frame(0.0);
+    /// assert_eq!(seen.borrow().as_deref(), Some("ar-EG"));
+    /// ```
+    #[inline(always)]
+    pub fn locale(&self) -> Option<&str> { self.core.locale() }
     /// The user's "Show scroll bars" preference (System Settings › Appearance on macOS;
     /// [`ScrollBars::WhenScrolling`](crate::ScrollBars::WhenScrolling) elsewhere and headless).
     /// The view and its memos re-run when it changes.
@@ -344,7 +615,8 @@ impl<S> Cx<S> {
     /// grid at every zoom as Chromium's do, and motion runs in the space the layout is in. Set it
     /// on every run of the view; a run that doesn't is unzoomed. A change lands at once, in the
     /// commit that makes it. [`Self::env`]'s scale, layout reads and pointer positions are in
-    /// the zoomed view's points; [`Self::chrome_insets`] and [`Self::titlebar_inset`] too.
+    /// the zoomed view's points; [`Self::chrome_insets`], [`Self::titlebar_inset`] and
+    /// [`Self::window_size`] too.
     #[inline(always)]
     pub fn zoom(&mut self, k: f32) { self.core.zoom(k); }
     /// The focused text field's caret line in window points `[x, y, w, h]`, as last drawn (after

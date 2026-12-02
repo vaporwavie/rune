@@ -1,7 +1,7 @@
 //! Freshness check for the committed `math` WebAssembly module and KaTeX font pack when
 //! `feature = "math"` is enabled (zero build-dependencies).
 
-use std::path::Path;
+use std::path::PathBuf;
 
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -19,14 +19,14 @@ fn sha256_hex(data: &[u8]) -> String {
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((data.len() + 9 + 63) / 64 * 64);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(data);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
@@ -83,8 +83,7 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_MATH").is_none() {
         return;
     }
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let root = Path::new(&manifest_dir);
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let hash_path = root.join("src/math/wasm_hash.rs");
     let wasm_path = root.join("assets/math/ratex-math.wasm.deflate");
     let fonts_path = root.join("assets/math/katex-fonts.pack.deflate");

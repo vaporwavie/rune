@@ -6,10 +6,14 @@
 //! `El::virtual_rows`. A node whose props table is frozen (`table.freeze`) is decoded once and
 //! copied after that ([`Templates`]).
 
+pub(crate) mod effects;
 pub(crate) mod host;
+pub(crate) mod motion;
 pub(crate) mod nodes;
 pub(crate) mod props;
+pub(crate) mod rich;
 pub(crate) mod rows;
+pub(crate) mod values;
 pub(crate) mod view;
 
 use std::cell::{Cell, RefCell};
@@ -76,6 +80,13 @@ pub(crate) struct Callback {
 /// rune-desktop #664): an error in debug builds, so it can't pass unseen, and a warning once per
 /// script in release, where the node still draws without it.
 pub(crate) fn unknown_prop(env: &Env, node: Option<&str>, name: &str) -> Result<(), String> {
+    let escaped;
+    let name = if name.contains('\0') {
+        escaped = name.replace('\0', "\\0");
+        escaped.as_str()
+    } else {
+        name
+    };
     let message = match node {
         Some(node) => format!("ui.{node}: unknown prop `{name}`"),
         None => format!("unknown prop `{name}`"),
@@ -87,6 +98,9 @@ pub(crate) fn unknown_prop(env: &Env, node: Option<&str>, name: &str) -> Result<
     Ok(())
 }
 
+/// Colours a render resolved, by name, in the order it asked for them.
+pub(crate) type Resolved = Vec<(Box<str>, Color)>;
+
 /// What a render needs from its script.
 pub(crate) struct Env {
     pub(crate) script: Weak<Inner>,
@@ -97,6 +111,7 @@ pub(crate) struct Env {
     /// The script's version: it moves whenever script code runs.
     pub(crate) version: u64,
     pub(crate) dark: bool,
+    pub(crate) reduced_motion: bool,
     /// A `view:Memo` build failed this render, even if the script caught the error.
     pub(crate) memo_failed: Cell<bool>,
     pub(crate) palette: Palette,
@@ -109,12 +124,12 @@ pub(crate) struct Env {
     pub(crate) nodes: Rc<[host::HostNode]>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
     /// Colours this render resolved, by name: a render uses a handful, many times each.
-    pub(crate) colors: RefCell<Vec<(Box<str>, Color)>>,
+    pub(crate) colors: RefCell<Resolved>,
     /// The VM's nodes decoded from frozen props tables.
     pub(crate) templates: Rc<RefCell<Templates>>,
     /// While a frozen props table decodes: each colour it resolved, so its template knows
     /// when a theme change has outdated it.
-    pub(crate) recording: RefCell<Option<Vec<(Box<str>, Color)>>>,
+    pub(crate) recording: RefCell<Option<Resolved>>,
 }
 
 /// Nodes decoded from frozen props tables, by table and node kind. A frozen table can't change,
@@ -135,8 +150,9 @@ pub(crate) struct Template {
     /// The node before its props were finished, and those props, for props laid over it.
     under: El,
     props: props::Props,
-    /// The appearance and colours it was decoded with.
+    /// The appearance, motion setting and colours it was decoded with.
     dark: bool,
+    reduced_motion: bool,
     colors: Vec<(Box<str>, Color)>,
     /// The render it last held in: a render checks its colours once.
     checked: Cell<u64>,
@@ -145,6 +161,7 @@ pub(crate) struct Template {
 }
 
 /// A template as a node starts from.
+#[allow(clippy::large_enum_variant)] // Per-node hot data: a box at the node's start costs a read on every reuse.
 pub(crate) enum Reuse {
     /// The finished node: no props of its own.
     Whole(El),
@@ -158,7 +175,7 @@ impl Templates {
     pub(crate) fn get(&self, key: (usize, u8), env: &Env, layered: bool) -> Option<Reuse> {
         let t = self.0.get(&key)?;
         if t.checked.get() != env.render {
-            let holds = t.dark == env.dark && t.colors.iter().all(|(name, c)| env.resolve(name).ok() == Some(*c));
+            let holds = t.dark == env.dark && t.reduced_motion == env.reduced_motion && t.colors.iter().all(|(name, c)| env.resolve(name).ok() == Some(*c));
             if !holds {
                 return None;
             }
@@ -177,7 +194,7 @@ impl Templates {
         // SAFETY: the caller passes the props table's slot.
         let r = unsafe { ffi::lua_ref(state, idx) };
         let table = LuaRef { r, garbage: env.garbage.clone() };
-        self.0.insert(key, Template { el, under, props, dark: env.dark, colors, checked: Cell::new(env.render), _table: table });
+        self.0.insert(key, Template { el, under, props, dark: env.dark, reduced_motion: env.reduced_motion, colors, checked: Cell::new(env.render), _table: table });
     }
 }
 
@@ -188,8 +205,14 @@ pub(crate) struct Attach {
     pub(crate) press: fn(&mut El, Rc<Callback>, Option<Rc<str>>, Fields),
     /// Runs the callback on a middle click, with a `middle-press` event.
     pub(crate) middle: fn(El, Rc<Callback>, Option<Rc<str>>) -> El,
+    /// Runs the callback on pointer drag phases, with a `drag` event.
+    pub(crate) drag: fn(El, Rc<Callback>, Option<Rc<str>>) -> El,
+    /// Runs the callback when a `ui.rich` inline link is activated, with a `link` event.
+    pub(crate) link: fn(El, Rc<Callback>, Option<Rc<str>>) -> El,
     /// Runs the callback as the pointer enters and leaves, with a `hover` event.
     pub(crate) hover: fn(El, Rc<Callback>, Option<Rc<str>>) -> El,
+    /// Queues coalesced scroll reports for delivery on the next `Script::poll`.
+    pub(crate) scroll: fn(El, Rc<Callback>, Option<Rc<str>>) -> El,
     pub(crate) rows: fn(El, rows::Spec) -> El,
     pub(crate) reload: fn(El, Weak<Inner>) -> El,
 }
@@ -198,7 +221,7 @@ pub(crate) struct Attach {
 pub(crate) type Fields = Rc<[(&'static str, crate::Data)]>;
 
 pub(crate) fn attach<S: 'static>() -> &'static Attach {
-    const { &Attach { press: press::<S>, middle: middle::<S>, hover: hover::<S>, rows: rows::attach::<S>, reload: reload::<S> } }
+    const { &Attach { press: press::<S>, middle: middle::<S>, drag: drag::<S>, link: link::<S>, hover: hover::<S>, scroll, rows: rows::attach::<S>, reload: reload::<S> } }
 }
 
 fn press<S: 'static>(el: &mut El, cb: Rc<Callback>, key: Option<Rc<str>>, fields: Fields) {
@@ -227,13 +250,100 @@ fn middle<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
     })
 }
 
-fn hover<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
-    el.on_hover_change(move |s: &mut S, on: bool, tx: &mut rune::Tx| {
+/// `onDrag`: a pointer drag on the node (`El::on_drag`), as a `drag` event with `phase`,
+/// local `x`/`y`, clamped normalized `fx`/`fy`, window travel `dx`/`dy`, `cancelled`, and mods.
+fn drag<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
+    el.on_drag(move |s: &mut S, d: &mut rune::Drag, tx: &mut rune::Tx| {
         if let Some(script) = cb.script.upgrade() {
-            let event = Event { kind: "hover", key: key.as_deref(), mods: None, rows: None, entered: Some(on), fields: Rc::new([]) };
+            let mods = tx.mods();
+            let phase = match d.phase {
+                rune::Phase::Down => "down",
+                rune::Phase::Move => "move",
+                rune::Phase::Up => "up",
+            };
+            let norm = |p: f32, size: f32| if size > 0.0 && p.is_finite() { (p / size).clamp(0.0, 1.0) } else { 0.0 };
+            let report = DragReport {
+                phase,
+                x: d.x,
+                y: d.y,
+                fx: norm(d.x, d.w),
+                fy: norm(d.y, d.h),
+                dx: d.dx,
+                dy: d.dy,
+                cancelled: d.cancelled(),
+            };
+            let event = Event {
+                kind: "drag",
+                key: key.as_deref(),
+                mods: Some((mods.shift, mods.alt, mods.cmd)),
+                rows: None,
+                entered: None,
+                scroll: None,
+                drag: Some(report),
+                href: None,
+                fields: Rc::new([]),
+            };
             script.around_write(s, Some(tx), |tx| script.handle(&cb, event, tx));
         }
     })
+}
+
+/// `onLink`: an inline link activation (`El::on_link`), as a `link` event naming `href` and mods.
+fn link<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
+    el.on_link(move |s: &mut S, href: &str, tx: &mut rune::Tx| {
+        if let Some(script) = cb.script.upgrade() {
+            let mods = tx.mods();
+            let event = Event {
+                kind: "link",
+                key: key.as_deref(),
+                mods: Some((mods.shift, mods.alt, mods.cmd)),
+                rows: None,
+                entered: None,
+                scroll: None,
+                drag: None,
+                href: Some(href),
+                fields: Rc::new([]),
+            };
+            script.around_write(s, Some(tx), |tx| script.handle(&cb, event, tx));
+        }
+    })
+}
+
+fn hover<S: 'static>(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
+    el.on_hover_change(move |s: &mut S, on: bool, tx: &mut rune::Tx| {
+        if let Some(script) = cb.script.upgrade() {
+            let event = Event { kind: "hover", key: key.as_deref(), mods: None, rows: None, entered: Some(on), scroll: None, drag: None, href: None, fields: Rc::new([]) };
+            script.around_write(s, Some(tx), |tx| script.handle(&cb, event, tx));
+        }
+    })
+}
+
+/// `onScroll`: binds to the viewport's resolved tree path so coalesced scroll reports survive
+/// re-renders without re-firing unchanged offsets.
+fn scroll(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
+    el.bind_path(move |path, patch| {
+        let path: Rc<str> = path.into();
+        let cb = cb.clone();
+        let key = key.clone();
+        patch.on_scroll_offset(move |at| {
+            if let Some(script) = cb.script.upgrade() {
+                script.queue_scroll(&path, &cb, key.as_ref(), at);
+            }
+        });
+    })
+}
+
+/// Payload delivered to `onDrag` handlers.
+#[derive(Clone, Copy)]
+pub(crate) struct DragReport {
+    pub(crate) phase: &'static str,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) fx: f32,
+    pub(crate) fy: f32,
+    pub(crate) dx: f32,
+    pub(crate) dy: f32,
+    pub(crate) cancelled: bool,
 }
 
 /// A `UiEvent`: what a handler receives.
@@ -243,16 +353,20 @@ pub(crate) struct Event<'a> {
     pub(crate) mods: Option<(bool, bool, bool)>,
     pub(crate) rows: Option<(usize, usize)>,
     pub(crate) entered: Option<bool>,
+    pub(crate) scroll: Option<rune::ScrollPos>,
+    pub(crate) drag: Option<DragReport>,
+    pub(crate) href: Option<&'a str>,
     pub(crate) fields: Fields,
 }
 
 impl<'a> Event<'a> {
     pub(crate) fn press(key: Option<&'a str>, shift: bool, alt: bool, cmd: bool) -> Self {
-        Event { kind: "press", key, mods: Some((shift, alt, cmd)), rows: None, entered: None, fields: Rc::new([]) }
+        Event { kind: "press", key, mods: Some((shift, alt, cmd)), rows: None, entered: None, scroll: None, drag: None, href: None, fields: Rc::new([]) }
     }
 
     pub(crate) fn to_table(&self, lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
-        let t = lua.create_table_with_capacity(0, 6 + self.fields.len())?;
+        let base = if self.drag.is_some() { 13 } else if self.scroll.is_some() { 7 } else { 6 };
+        let t = lua.create_table_with_capacity(0, base + self.fields.len())?;
         t.raw_set("kind", self.kind)?;
         if let Some(key) = self.key {
             t.raw_set("key", key)?;
@@ -268,6 +382,27 @@ impl<'a> Event<'a> {
         }
         if let Some(entered) = self.entered {
             t.raw_set("entered", entered)?;
+        }
+        if let Some(at) = self.scroll {
+            t.raw_set("x", at.offset[0])?;
+            t.raw_set("y", at.offset[1])?;
+            t.raw_set("maxX", at.max[0])?;
+            t.raw_set("maxY", at.max[1])?;
+            let fy = if at.max[1] > 0.0 && at.offset[1].is_finite() { (at.offset[1] / at.max[1]).clamp(0.0, 1.0) } else { 0.0 };
+            t.raw_set("fy", fy)?;
+        }
+        if let Some(d) = self.drag {
+            t.raw_set("phase", d.phase)?;
+            t.raw_set("x", d.x)?;
+            t.raw_set("y", d.y)?;
+            t.raw_set("fx", d.fx)?;
+            t.raw_set("fy", d.fy)?;
+            t.raw_set("dx", d.dx)?;
+            t.raw_set("dy", d.dy)?;
+            t.raw_set("cancelled", d.cancelled)?;
+        }
+        if let Some(href) = self.href {
+            t.raw_set("href", href)?;
         }
         for (name, value) in self.fields.iter() {
             t.raw_set(*name, value.clone())?;
@@ -292,7 +427,7 @@ fn reload<S: 'static>(el: El, script: Weak<Inner>) -> El {
 /// One render's built nodes, by handle.
 pub(crate) struct Arena {
     slots: Vec<Option<El>>,
-    generation: u32,
+    generation: usize,
 }
 
 /// One render in progress: its arena and what it builds with.
@@ -304,7 +439,7 @@ pub(crate) struct Frame {
 
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
-    static GENERATION: Cell<u32> = const { Cell::new(0) };
+    static GENERATION: Cell<usize> = const { Cell::new(0) };
     static POOL: RefCell<Vec<Vec<Option<El>>>> = const { RefCell::new(Vec::new()) };
     static RENDERS: Cell<u64> = const { Cell::new(0) };
 }
@@ -317,9 +452,10 @@ pub(crate) fn next_render() -> u64 {
 }
 
 /// Handles are `generation << 20 | slot + 1`: a handle kept from an earlier render is refused,
-/// not taken for whatever sits in its slot now. 32 bits, so they fit wasm32 pointers.
+/// not taken for whatever sits in its slot now (44-bit generation on 64-bit, 12-bit on wasm32).
 const SLOT_BITS: u32 = 20;
 const SLOT_MASK: usize = (1 << SLOT_BITS) - 1;
+const GEN_MASK: usize = usize::MAX >> SLOT_BITS;
 
 /// Runs `f` with a fresh frame on top of this thread's stack.
 pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnce() -> R) -> R {
@@ -333,7 +469,7 @@ pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnc
             }
         }
     }
-    let generation = GENERATION.get().wrapping_add(1) & 0xfff;
+    let generation = GENERATION.get().wrapping_add(1) & GEN_MASK;
     GENERATION.set(generation);
     let slots = POOL.with_borrow_mut(Vec::pop).unwrap_or_default();
     FRAMES.with_borrow_mut(|f| f.push(Frame { arena: Arena { slots, generation }, attach, env }));
@@ -375,7 +511,7 @@ impl Arena {
 
     /// The handle a script holds for `slot`.
     pub(crate) fn handle(&self, slot: usize) -> *mut c_void {
-        (((self.generation as usize) << SLOT_BITS) | (slot + 1)) as *mut c_void
+        ((self.generation << SLOT_BITS) | (slot + 1)) as *mut c_void
     }
 
     /// The element `alloc` stored in `slot`.
@@ -405,7 +541,7 @@ impl Arena {
 /// Arena slots that handles reach.
 pub(crate) struct Slots<'a> {
     slots: &'a mut [Option<El>],
-    generation: u32,
+    generation: usize,
 }
 
 impl Slots<'_> {
@@ -413,7 +549,7 @@ impl Slots<'_> {
     pub(crate) fn slot(&mut self, handle: *mut c_void) -> Result<&mut Option<El>, String> {
         let raw = handle as usize;
         let slot = (raw & SLOT_MASK).wrapping_sub(1);
-        if (raw >> SLOT_BITS) as u32 != self.generation {
+        if (raw >> SLOT_BITS) != self.generation {
             return Err("a node from an earlier render can't be reused; build it again or use view:Memo".into());
         }
         self.slots.get_mut(slot).ok_or_else(|| "not a ui node".to_owned())

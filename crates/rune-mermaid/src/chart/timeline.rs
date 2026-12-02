@@ -3,9 +3,10 @@
 
 use rune::Align;
 
-use super::{bold, hue, ink, small, soft, solid, strong};
+use super::{bold, hue, ink, section_bands, small, soft, solid, strong};
 use crate::canvas::{Canvas, Measured, Scene, arrowhead, measure_wrap, room, rounded_rect};
-use crate::{DiagramStyle, MAX_ITEMS, clean, word};
+use crate::error::{ParseFail, Skipped, SourceLine};
+use crate::{DiagramStyle, clean, word};
 
 #[derive(Debug)]
 pub(crate) struct Period {
@@ -23,10 +24,12 @@ pub(crate) struct Timeline {
     pub down: bool,
 }
 
-pub(crate) fn parse(header: &str, body: &[&str]) -> Option<Timeline> {
+pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> Result<Timeline, ParseFail> {
     let mut t = Timeline { title: None, sections: Vec::new(), periods: Vec::new(), down: header.trim() == "TD" || header.trim() == "TB" };
     let mut items = 0;
-    for &l in body {
+    let mut skipped = Skipped::default();
+    for &line in body {
+        let l = line.text;
         if let Some(rest) = word(l, "title") {
             t.title = Some(clean(rest)).filter(|s| !s.is_empty());
             continue;
@@ -43,20 +46,25 @@ pub(crate) fn parse(header: &str, body: &[&str]) -> Option<Timeline> {
         let time = parts.next().unwrap_or_default();
         let events: Vec<String> = parts.filter(|e| !e.is_empty()).collect();
         items += events.len() + usize::from(!time.is_empty());
-        if items > MAX_ITEMS {
-            return None;
+        if items > max_items {
+            return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
         }
         // `: event` on its own line adds to the period above.
         if time.is_empty() {
             if let Some(p) = t.periods.last_mut() {
                 p.events.extend(events);
+            } else {
+                skipped.record(line.line, l);
             }
             continue;
         }
         let section = t.sections.len().checked_sub(1);
         t.periods.push(Period { time, events, section });
     }
-    (!t.periods.is_empty()).then_some(t)
+    if t.periods.is_empty() {
+        return Err(skipped.into_no_items());
+    }
+    Ok(t)
 }
 
 const COL: f32 = 136.0;
@@ -85,13 +93,7 @@ pub(crate) fn draw(t: &Timeline, paint: &DiagramStyle) -> Option<Scene> {
     let mut y = 0.0;
     if !t.sections.is_empty() {
         let band = titles.iter().map(|m| m.size[1]).fold(0.0, f32::max) + 2.0 * PAD[1];
-        for (s, m) in titles.iter().enumerate() {
-            let cols: Vec<usize> = (0..t.periods.len()).filter(|&i| t.periods[i].section == Some(s)).collect();
-            let (Some(&a), Some(&b)) = (cols.first(), cols.last()) else { continue };
-            let fill = solid(paint, hue(s));
-            c.fill(rounded_rect(x_of(a), 0.0, x_of(b) + COL, band, 6.0), fill);
-            c.label(m, [(x_of(a) + x_of(b) + COL) / 2.0, band / 2.0], head, ink(fill), Align::Center);
-        }
+        section_bands(&mut c, &titles, t.periods.len(), |i| t.periods[i].section, x_of, COL, 0.0, band, head, paint);
         y = band + 10.0;
     }
     let box_h = times.iter().map(|m| m.size[1]).fold(0.0, f32::max) + 2.0 * PAD[1];

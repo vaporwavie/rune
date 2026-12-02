@@ -7,8 +7,9 @@ use rune::Color;
 use super::lenient::{Lenient, Reader};
 use crate::canvas::Scene;
 use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, class_box, draw_layered};
+use crate::error::{ParseFail, SourceLine};
 use crate::layout::layered::Spacing;
-use crate::{DiagramStyle, EdgeStyle, Hover, MAX_ITEMS, NodeStyle, StyleSheet, clean, clean_quoted, statements};
+use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle, StyleSheet, clean, clean_quoted, keyword, parse_title_rest, statements};
 
 #[derive(Debug)]
 pub(crate) struct ClassNode {
@@ -56,7 +57,7 @@ const RELS: &[(&str, Head, Head, Line)] = &[
     ("..", Head::None, Head::None, Line::Dotted),
 ];
 
-pub(crate) fn parse(header: &str, body: &[&str]) -> Option<ClassDiagram> {
+pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: usize) -> Result<ClassDiagram, ParseFail> {
     let mut p = Parser {
         d: ClassDiagram { title: None, dir: Dir::Down, classes: Vec::new(), edges: Vec::new(), namespaces: Vec::new() },
         ids: HashMap::new(),
@@ -64,18 +65,22 @@ pub(crate) fn parse(header: &str, body: &[&str]) -> Option<ClassDiagram> {
         active_ns: None,
         styles: StyleSheet::default(),
         members: 0,
-        over: false,
+        max_items,
+        limit: None,
     };
     let mut reader = Reader::default();
     for line in std::iter::once(header).chain(body.iter().copied()) {
-        for stmt in statements(line) {
-            reader.read(&mut p, stmt)?;
+        for stmt in statements(line.text) {
+            reader.read(&mut p, line.line, stmt)?;
         }
     }
     for (id, &idx) in &p.ids {
         p.d.classes[idx].style = p.styles.get(id);
     }
-    (!p.d.classes.is_empty()).then_some(p.d)
+    if p.d.classes.is_empty() {
+        return Err(reader.into_no_items());
+    }
+    Ok(p.d)
 }
 
 struct Parser {
@@ -85,8 +90,9 @@ struct Parser {
     active_ns: Option<usize>,
     styles: StyleSheet,
     members: usize,
-    /// Set once the source goes past [`MAX_ITEMS`] (or four times that in members).
-    over: bool,
+    max_items: usize,
+    /// Set once the source goes past `max_items` (or four times that in members).
+    limit: Option<ParseFail>,
 }
 
 impl Lenient for Parser {
@@ -102,15 +108,17 @@ impl Lenient for Parser {
     fn read_statement(&mut self, s: &str) -> Option<()> {
         self.statement(s)
     }
-    fn over(&self) -> bool {
-        self.over
+    fn limit(&self) -> Option<ParseFail> {
+        self.limit.clone()
     }
 }
 
 impl Parser {
     fn budget(&mut self) -> Option<()> {
-        self.over |= self.d.classes.len() + self.d.edges.len() + self.d.namespaces.len() >= MAX_ITEMS;
-        (!self.over).then_some(())
+        if self.limit.is_none() && self.d.classes.len() + self.d.edges.len() + self.d.namespaces.len() >= self.max_items {
+            self.limit = Some(ParseFail::ItemLimit { limit: self.max_items, kind: "items" });
+        }
+        self.limit.is_none().then_some(())
     }
 
     fn statement(&mut self, s: &str) -> Option<()> {
@@ -120,17 +128,16 @@ impl Parser {
                 return Some(());
             }
             self.add_member(idx, s);
-            return (!self.over).then_some(());
+            return self.limit.is_none().then_some(());
         }
         if s == "}" {
             self.active_ns.take()?;
             return Some(());
         }
-        let word = s.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("");
+        let word = keyword(s);
         match word {
             "title" => {
-                let t = clean_quoted(s["title".len()..].trim());
-                if !t.is_empty() {
+                if let Some(t) = parse_title_rest(s) {
                     self.d.title = Some(t);
                 }
             }
@@ -181,7 +188,7 @@ impl Parser {
                     let id = self.styles.strip_inline(lhs)?;
                     let idx = self.ensure_class(&id)?;
                     self.add_member(idx, member.trim());
-                    return (!self.over).then_some(());
+                    return self.limit.is_none().then_some(());
                 }
                 return None;
             }
@@ -242,7 +249,10 @@ impl Parser {
             return;
         }
         self.members += 1;
-        self.over |= self.members > MAX_ITEMS * 4;
+        let max_members = self.max_items.saturating_mul(4);
+        if self.limit.is_none() && self.members > max_members {
+            self.limit = Some(ParseFail::ItemLimit { limit: max_members, kind: "members" });
+        }
         let cleaned = clean(&tilde_generics(t));
         if cleaned.contains('(') && cleaned.contains(')') {
             self.d.classes[idx].methods.push(cleaned);
@@ -289,7 +299,12 @@ impl Parser {
 
     fn ensure_class(&mut self, raw: &str) -> Option<usize> {
         let (id, generic) = match raw.find('~') {
-            Some(at) if raw.ends_with('~') && at > 0 => (&raw[..at], Some(&raw[at + 1..raw.len() - 1])),
+            // `A~` ends in a tilde with nothing after the first one: the slice `at + 1..len - 1`
+            // would run backwards, and there is no generic to read either way, so the name is no
+            // name. (`A~~` keeps its empty generic, as it always read.)
+            Some(at) if raw.ends_with('~') && at > 0 && at + 1 < raw.len() => {
+                (&raw[..at], Some(&raw[at + 1..raw.len() - 1]))
+            }
             _ => (raw, None),
         };
         let id = id.trim().trim_matches('`');
@@ -356,7 +371,10 @@ fn find_colon_outside_quotes(s: &str) -> Option<usize> {
     None
 }
 
-fn find_rel(s: &str) -> Option<(usize, &'static (&'static str, Head, Head, Line))> {
+/// Where `s` starts a relation, and its entry in the grouped relation table.
+type Relation = (usize, &'static (&'static str, Head, Head, Line));
+
+fn find_rel(s: &str) -> Option<Relation> {
     let mut quoted = false;
     for (i, ch) in s.char_indices() {
         if ch == '"' {

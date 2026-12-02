@@ -3,9 +3,15 @@
 
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::frame::surface_stats::SurfaceMeter;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::render::Gpu;
-use crate::runtime::{Runtime, RuntimeCore};
+#[cfg(test)]
+use crate::runtime::Runtime;
+use crate::runtime::RuntimeCore;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::machine::Effects;
 use crate::time::Instant;
 
 /// The runtime's next timer, on the wall clock that started with the host.
@@ -25,30 +31,46 @@ fn wall_wake_deadline_core(rt: &RuntimeCore) -> Option<Instant> {
 /// poll that keeps asking steps at most once per `TIMER_FRAME` and never spins the loop.
 /// Motion's own frames (a loop's step, a video's next picture) come when due: held a frame
 /// after each poll, they'd drift later every frame and drop one every half second.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn timer_deadline<S>(rt: &Runtime<S>) -> Option<Instant> {
     timer_deadline_core(rt.core())
 }
 
+/// The runtime's next poll wake and when `poll` last ran, both on the host's wall clock.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn poll_wake_wall_core(rt: &RuntimeCore) -> Option<(Option<Instant>, Instant)> {
+    let wall = |t: f64| rt.wall_start?.checked_add(Duration::try_from_secs_f64(t).ok()?);
+    let due = rt.poll_wake_deadline().and_then(wall)?;
+    Some((wall(rt.polled_at()), due))
+}
+
+/// The runtime's next motion-owned wake (loop step, video frame), on the host's wall clock.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn motion_wake_wall_core(rt: &RuntimeCore) -> Option<Instant> {
+    let wall = |t: f64| rt.wall_start?.checked_add(Duration::try_from_secs_f64(t).ok()?);
+    rt.motion_wake_deadline().and_then(wall)
+}
+
 /// Like [`timer_deadline_core`], omitting `motion_wake_deadline` so ambient visual loops pause
 /// while a Wayland layer surface awaits its `wl_surface.frame` callback, while app timers
 /// (`Tx::wake_after`) still fire on schedule.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn poll_timer_deadline_core(rt: &RuntimeCore) -> Option<Instant> {
-    let wall = |t: f64| rt.wall_start?.checked_add(Duration::try_from_secs_f64(t).ok()?);
-    let polled = wall(rt.polled_at());
-    rt.poll_wake_deadline().and_then(wall).map(|due| polled.map_or(due, |polled| due.max(polled + TIMER_FRAME)))
+    let (polled, due) = poll_wake_wall_core(rt)?;
+    Some(polled.map_or(due, |polled| due.max(polled + TIMER_FRAME)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn timer_deadline_core(rt: &RuntimeCore) -> Option<Instant> {
-    let wall = |t: f64| rt.wall_start?.checked_add(Duration::try_from_secs_f64(t).ok()?);
-    poll_timer_deadline_core(rt).into_iter().chain(rt.motion_wake_deadline().and_then(wall)).min()
+    poll_timer_deadline_core(rt).into_iter().chain(motion_wake_wall_core(rt)).min()
 }
 
 /// Paces the frame a hidden host keeps ready to show (a launcher's cached pixels, a retained
 /// overlay's commit). A change after a quiet spell renders at once; later ones wait until
 /// `HIDDEN_REFRESH` has passed since the last render, so state that changes many times a
 /// second costs a few builds a second while nobody sees them.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HiddenPace {
     /// Nothing rendered since it was hidden: a change renders at once.
@@ -60,9 +82,11 @@ pub(crate) enum HiddenPace {
     Waiting { at: Instant },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const HIDDEN_REFRESH: Duration = Duration::from_millis(250);
 
 /// What happens to a hidden host's pace.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PaceEvent {
     /// Its state changed at `now`.
@@ -75,6 +99,7 @@ pub(crate) enum PaceEvent {
     Reset,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HiddenPace {
     /// The pace after `event`, and whether a change renders now.
     pub(crate) fn step(self, event: PaceEvent) -> (HiddenPace, bool) {
@@ -129,70 +154,141 @@ impl HiddenPace {
 /// Whether a timer asks for the frame after one just presented. Only a surface whose display
 /// link paces it (`next_frame` is its next tick) takes a timer due by then as a frame request;
 /// anywhere else the timer waits in `timer_deadline`, so it never turns the loop by itself.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn timer_wants_frame<S>(rt: &Runtime<S>, next_frame: Option<Instant>) -> bool {
     timer_wants_frame_core(rt.core(), next_frame)
 }
 
+/// Sub-millisecond tolerance so display-rate timers (such as 60 fps loops computed in f32 as
+/// `1.0 / 60.0 = 16.666668 ms` against a `16.666666 ms` display period, or 59.94 Hz panels)
+/// stay locked to the display link instead of coasting into coalesced OS timers.
+const TIMER_TICK_SLACK: Duration = Duration::from_micros(500);
+
 pub(crate) fn timer_wants_frame_core(rt: &RuntimeCore, next_frame: Option<Instant>) -> bool {
-    next_frame.is_some_and(|next| wall_wake_deadline_core(rt).is_some_and(|due| due <= next))
+    next_frame.is_some_and(|next| wall_wake_deadline_core(rt).is_some_and(|due| due <= next + TIMER_TICK_SLACK))
 }
 
 /// How long a frame a due timer asked for may wait for the window to draw it. Wayland withholds
 /// `RedrawRequested` while a surface frame callback is outstanding, and a compositor may not send
 /// one for a fully covered surface for a long time; the wait is an occluded surface's first
 /// re-check.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TIMER_FRAME_STALL: Duration = OCCLUDED_RETRY;
 
 /// The frame a due timer asked a shown window for, until it draws it, and whether only that timer
 /// asked for it. An overdue timer whose frame never comes would otherwise keep turning the loop
 /// (`new_events` asks again, no frame arrives, and `wake_deadline` returns the past timer), so
 /// after `TIMER_FRAME_STALL` the timer runs covered instead and the next ask starts over.
+///
+/// Only a timer asking lets the frame draw what is already on screen instead of taking a
+/// drawable; a window event, or any wake but the display tick, says otherwise. That outlives the
+/// frame being drawn: a draw that returns before its decision leaves the frame for a later one
+/// ([`TimerFrame::QuietLatched`]).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TimerFrame {
-    /// When a due timer asked for a frame the window hasn't drawn yet.
-    owed: Option<Instant>,
-    /// Only a timer asked for it, so the frame may draw what is already on screen instead of
-    /// taking a drawable. A window event, or any wake but the display tick, says otherwise. It
-    /// outlives `drawn`: a draw that returns before its decision leaves the frame for a later one.
-    quiet: bool,
+pub(crate) enum TimerFrame {
+    /// No frame is owed, and the next one draws in full.
+    #[default]
+    Idle,
+    /// A due timer asked at `asked` for a frame the window hasn't drawn yet, and only a timer has.
+    QuietPending { asked: Instant },
+    /// A frame asked for at `asked` is outstanding, and something other than a timer asked since:
+    /// it draws in full.
+    Owed { asked: Instant },
+    /// The frame came, or ran covered, before its draw decision: nothing waits for it, and the
+    /// next frame to decide is still only a timer's.
+    QuietLatched,
 }
 
+/// What happens to a [`TimerFrame`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerFrameEvent {
+    /// A due timer asked for a frame at `now`.
+    AskedQuiet(Instant),
+    /// The frame asked for at the stall bound ran covered in its place, and the next is asked
+    /// for from `now`.
+    StalledAgain(Instant),
+    /// The frame came, or ran covered in its place.
+    Drawn,
+    /// Something other than a timer asked for a frame.
+    NoLongerQuiet,
+    /// The frame reaches its draw decision.
+    Decide,
+}
+
+/// What a [`TimerFrame`] step asks of its host.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerFrameEffect {
+    /// Only a timer asked for the frame deciding now: it may draw what is already on screen.
+    DrawQuiet,
+}
+
+/// Steps a timer's frame through `event`.
+#[cfg(not(target_arch = "wasm32"))]
+fn step_timer_frame(state: &mut TimerFrame, event: TimerFrameEvent) -> Effects<TimerFrameEffect> {
+    use TimerFrame::{Idle, Owed, QuietLatched, QuietPending};
+    use TimerFrameEvent::{AskedQuiet, Decide, Drawn, NoLongerQuiet, StalledAgain};
+    let (next, effects) = match (*state, event) {
+        (Idle | QuietLatched, AskedQuiet(now)) => (QuietPending { asked: now }, Effects::none()),
+        (QuietPending { asked } | Owed { asked }, AskedQuiet(_)) => (QuietPending { asked }, Effects::none()),
+        (Idle | Owed { .. }, StalledAgain(now)) => (Owed { asked: now }, Effects::none()),
+        (QuietPending { .. } | QuietLatched, StalledAgain(now)) => (QuietPending { asked: now }, Effects::none()),
+        (Idle | Owed { .. }, Drawn) => (Idle, Effects::none()),
+        (QuietPending { .. } | QuietLatched, Drawn) => (QuietLatched, Effects::none()),
+        (Idle | QuietLatched, NoLongerQuiet) => (Idle, Effects::none()),
+        (QuietPending { asked } | Owed { asked }, NoLongerQuiet) => (Owed { asked }, Effects::none()),
+        (Idle, Decide) => (Idle, Effects::none()),
+        (Owed { asked }, Decide) => (Owed { asked }, Effects::none()),
+        (QuietLatched, Decide) => (Idle, Effects::one(TimerFrameEffect::DrawQuiet)),
+        (QuietPending { asked }, Decide) => (Owed { asked }, Effects::one(TimerFrameEffect::DrawQuiet)),
+    };
+    *state = next;
+    effects
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl TimerFrame {
     /// A due timer asked for a frame: only it did, if nothing else has since the last frame.
-    pub(crate) fn asked_quiet(&mut self, now: Instant) {
-        self.owed.get_or_insert(now);
-        self.quiet = true;
-    }
+    pub(crate) fn asked_quiet(&mut self, now: Instant) { step_timer_frame(self, TimerFrameEvent::AskedQuiet(now)); }
 
     /// The frame asked for at the stall bound ran covered in its place, and the next is asked for
     /// from `now`; only a timer asking still holds.
-    pub(crate) fn stalled_again(&mut self, now: Instant) { self.owed = Some(now); }
+    pub(crate) fn stalled_again(&mut self, now: Instant) { step_timer_frame(self, TimerFrameEvent::StalledAgain(now)); }
 
     /// The frame came, or ran covered in its place: nothing waits for it now.
-    pub(crate) fn drawn(&mut self) { self.owed = None; }
+    pub(crate) fn drawn(&mut self) { step_timer_frame(self, TimerFrameEvent::Drawn); }
 
     /// Something other than a timer asked for a frame: the one that follows draws in full.
-    pub(crate) fn no_longer_quiet(&mut self) { self.quiet = false; }
+    pub(crate) fn no_longer_quiet(&mut self) { step_timer_frame(self, TimerFrameEvent::NoLongerQuiet); }
 
     /// Only a timer asked for the frame that is next to draw.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn quiet(&self) -> bool { self.quiet }
+    pub(crate) fn quiet(&self) -> bool { matches!(self, TimerFrame::QuietPending { .. } | TimerFrame::QuietLatched) }
 
     /// The frame reaches its draw decision: whether only a timer asked for it.
-    pub(crate) fn take_quiet(&mut self) -> bool { std::mem::take(&mut self.quiet) }
+    pub(crate) fn take_quiet(&mut self) -> bool { !step_timer_frame(self, TimerFrameEvent::Decide).is_empty() }
+
+    /// When the frame still outstanding was asked for.
+    fn asked(&self) -> Option<Instant> {
+        match *self {
+            TimerFrame::QuietPending { asked } | TimerFrame::Owed { asked } => Some(asked),
+            TimerFrame::Idle | TimerFrame::QuietLatched => None,
+        }
+    }
 
     /// Whether the frame asked for is still outstanding after the stall bound.
     pub(crate) fn stalled(&self, now: Instant) -> bool {
-        self.owed.is_some_and(|asked| now >= asked + TIMER_FRAME_STALL)
+        self.asked().is_some_and(|asked| now >= asked + TIMER_FRAME_STALL)
     }
 
     /// The runtime's next timer as the host waits for it: one already due while its frame is
     /// outstanding waits out the stall instead, so the loop sleeps rather than waking at once
     /// for a frame that can't come.
     pub(crate) fn wait(&self, due: Option<Instant>, now: Instant) -> Option<Instant> {
-        match (due, self.owed) {
+        match (due, self.asked()) {
             (Some(due), Some(asked)) if due <= now => Some(asked + TIMER_FRAME_STALL),
             (due, _) => due,
         }
@@ -207,6 +303,7 @@ pub(crate) enum Missed {
     /// No drawable was free, or acquisition failed some other passing way.
     Timeout,
     /// Outdated or lost, and reconfiguring didn't bring it back.
+    #[cfg(not(target_arch = "wasm32"))]
     Outdated,
     /// The surface refused its configuration. wgpu panics on its next drawable, so its owner
     /// must drop it.
@@ -215,13 +312,17 @@ pub(crate) enum Missed {
 
 /// The first re-check of an occluded surface. Its occlusion notification usually redraws it
 /// first; this catches one that never arrives. Consecutive misses back off to `OCCLUDED_MAX`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const OCCLUDED_RETRY: Duration = Duration::from_millis(250);
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const OCCLUDED_MAX: Duration = Duration::from_secs(2);
 /// An unpaced surface's retry after a drawable timeout: about one frame.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TIMEOUT_RETRY: Duration = Duration::from_millis(16);
 /// Motion's frame interval when no display link paces a surface.
 pub(crate) const TIMER_FRAME: Duration = Duration::from_micros(16_667);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Missed {
     pub(in crate::window) fn of(status: wgpu::CurrentSurfaceTexture) -> Result<wgpu::SurfaceTexture, Missed> {
         use wgpu::CurrentSurfaceTexture as S;
@@ -257,6 +358,7 @@ impl Missed {
 /// `reconfigures` times, synchronously; every other miss returns at once. On macOS a surface
 /// wgpu would call occluded is never asked: each failed `get_current_texture` leaks a texture
 /// id in wgpu-core 30.0.1.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
     meter: &mut SurfaceMeter) -> Result<wgpu::SurfaceTexture, Missed> {
     acquire_checked(surface, gpu, config, configured, reconfigures, meter, true)
@@ -266,29 +368,62 @@ pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surface
 /// the surface as visible (`check_occlusion` false). `configured` is whether the surface's last
 /// configuration took: one that didn't has no presentation, and wgpu panics on its next
 /// drawable (`Missed::Unconfigured`), so it is never asked.
-pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, mut reconfigures: u32,
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
     meter: &mut SurfaceMeter, check_occlusion: bool) -> Result<wgpu::SurfaceTexture, Missed> {
+    #[cfg(target_os = "macos")]
+    let occluded = check_occlusion && crate::platform::macos::surface_occluded(surface);
     #[cfg(not(target_os = "macos"))]
-    let _ = check_occlusion;
+    let occluded = { let _ = check_occlusion; false };
+    acquire_checked_with(
+        gpu.is_lost(),
+        config,
+        configured,
+        reconfigures,
+        meter,
+        occluded,
+        || Missed::of(surface.get_current_texture()),
+        || super::configure(surface, gpu, config),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn acquire_checked_with<T>(
+    gpu_lost: bool,
+    config: &wgpu::SurfaceConfiguration,
+    configured: bool,
+    mut reconfigures: u32,
+    meter: &mut SurfaceMeter,
+    occluded: bool,
+    mut get_texture: impl FnMut() -> Result<T, Missed>,
+    mut reconfigure: impl FnMut() -> Result<(), String>,
+) -> Result<T, Missed> {
     // A lost device configures nothing, and wgpu drops the error that says so: like a surface
     // whose configuration failed, it has no presentation to take a drawable from.
-    if gpu.is_lost() || !configured {
+    if gpu_lost || !configured {
         meter.failed(Missed::Unconfigured);
         return Err(Missed::Unconfigured);
     }
-    #[cfg(target_os = "macos")]
-    if check_occlusion && crate::platform::macos::surface_occluded(surface) {
+    // A zero-sized surface cannot produce a swap-chain drawable; skip before calling wgpu so
+    // DX12 / wgpu validation errors never turn a minimize or transient 0x0 rect into device-loss
+    // or surface-reattach retries.
+    if config.width == 0 || config.height == 0 {
+        meter.failed(Missed::Occluded);
+        return Err(Missed::Occluded);
+    }
+    if occluded {
         meter.skipped();
         return Err(Missed::Occluded);
     }
     loop {
-        let status = Missed::of(surface.get_current_texture());
+        let status = get_texture();
         if let Err(missed) = status { meter.failed(missed); }
         match status {
             // A surface that won't take its configuration again is reported rather than
             // panicking in wgpu's default error handler.
             Err(Missed::Outdated) if reconfigures > 0 => {
-                if let Err(error) = super::configure(surface, gpu, config) {
+                if let Err(error) = reconfigure() {
                     eprintln!("rune: a surface refused its configuration: {error}");
                     return Err(Missed::Unconfigured);
                 }
@@ -297,7 +432,7 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
                 crate::frame::live_log::reconfigured();
             }
             Err(Missed::Outdated) => {
-                return Err(match super::configure(surface, gpu, config) {
+                return Err(match reconfigure() {
                     Ok(()) => Missed::Outdated,
                     Err(error) => {
                         eprintln!("rune: a surface refused its configuration: {error}");
@@ -309,3 +444,7 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "pacing_tests.rs"]
+mod tests;

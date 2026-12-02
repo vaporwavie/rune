@@ -9,6 +9,8 @@ use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, Tx, c
 use rune_kit::Kit;
 use rune_kit::diff::{Annotation, DiffMode, DiffState, DiffView, Expand, FileDiff, LineKind, LineRange, LineRef, Side, parse};
 
+use crate::support::tick;
+
 /// Files, hunks and lines as text: `-`/`+`/space, the old and new numbers, and word changes
 /// in brackets.
 fn dump(files: &[FileDiff]) -> String {
@@ -197,10 +199,6 @@ fn runtime(diff: DiffState, size: (f32, f32)) -> Runtime<App> {
     rt.frame(0.0);
     settle(&mut rt);
     rt
-}
-
-fn tick(rt: &mut Runtime<App>) {
-    rt.frame(1.0 / 60.0);
 }
 
 /// Frames until scrolling glides and layout reports have settled.
@@ -692,7 +690,7 @@ fn hovering_lines_at_rest_builds_nothing_new() {
 /// and after it must match.
 #[test]
 fn a_live_only_event_while_hovering_scrolling_or_selecting_builds_nothing_new() {
-    for (mode, wrap) in [(DiffMode::Unified, false), (DiffMode::Split, false), (DiffMode::Unified, true)] {
+    for (mode, wrap) in [(DiffMode::Unified, false), (DiffMode::Split, false), (DiffMode::Unified, true), (DiffMode::Split, true)] {
         let (old, new) = numbered(400, 3);
         let mut d = DiffState::new(vec![FileDiff::from_texts("a.rs", &old, &new)]);
         d.set_mode(mode);
@@ -741,6 +739,30 @@ fn a_live_only_event_while_hovering_scrolling_or_selecting_builds_nothing_new() 
         assert_eq!(rt.live_only_warnings().len(), 1, "{mode:?} wrap {wrap}");
         eprintln!("{}", rt.live_only_warnings()[0]);
     }
+}
+
+#[test]
+fn parsed_empty_file_shows_empty_file_note() {
+    let patch = concat!(
+        "diff --git a/empty.txt b/empty.txt\n",
+        "new file mode 100644\n",
+        "index 0000000..e69de29\n",
+        "diff --git a/gone.txt b/gone.txt\n",
+        "deleted file mode 100644\n",
+        "index e69de29..0000000\n",
+        "diff --git a/run.sh b/run.sh\n",
+        "old mode 100644\n",
+        "new mode 100755\n",
+    );
+    let rt = runtime(DiffState::new(parse(patch)), (800.0, 600.0));
+    let note_label = |key: &str| {
+        let e = find(&rt, key);
+        assert_eq!(e.role, "note");
+        e.label.unwrap_or_default()
+    };
+    assert_eq!(note_label("df0.note"), "Empty file", "new empty file from patch");
+    assert_eq!(note_label("df1.note"), "Empty file", "deleted empty file from patch");
+    assert_eq!(note_label("df2.note"), "File mode changed", "mode-only change from patch");
 }
 
 /// `cargo test -p rune-kit --profile perf --test integration diff::diff_50k_time -- --ignored --nocapture`

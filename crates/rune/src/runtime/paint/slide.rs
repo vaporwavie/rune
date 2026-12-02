@@ -110,9 +110,9 @@ impl paint_state::PaintState {
     /// Node `i`'s loop glides: its edges land where the slide puts them, not on whole pixels, as
     /// a browser's compositor moves a transformed layer, so that a loop-only step (which moves
     /// only the clip and soft edges) and an ordinary frame draw the same picture. Only for what a
-    /// step can move, on the platform that steps it (Windows): a window sliding sideways over
+    /// step can move, on desktop targets (where `loop_step` runs): a window sliding sideways over
     /// content that slides back inside it, and that content. What the content holds still snaps.
-    /// Any other slide, and every slide elsewhere, snaps as before.
+    /// Any other slide, and every slide on the web, snaps as before.
     #[inline]
     pub(in crate::runtime::paint) fn slide_glides(
         nodes: &[Node],
@@ -120,7 +120,7 @@ impl paint_state::PaintState {
         reduced_motion: bool,
         i: usize,
     ) -> bool {
-        if !cfg!(target_os = "windows") || reduced_motion { return false; }
+        if cfg!(target_arch = "wasm32") || reduced_motion { return false; }
         let n = &nodes[i];
         if !slides(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
         Self::slide_pair(nodes, motion, i) || n.parent.is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
@@ -273,7 +273,8 @@ impl paint_state::PaintState {
         if !sideways(n.looping.as_deref()) || !sideways(nodes[counter].looping.as_deref()) { return Err("a slide up or down"); }
         if n.scroll.is_some() || self.row_h[i] >= 0.0 || self.row_mask[i] >= 0.0 { return Err("a slide that scrolls or folds"); }
         let parent = n.parent.map_or(root_inh, |p| self.inh_scratch[p]);
-        if parent.in_cache || parent.skip_paint || parent.turn != 0 || parent.rounded.is_some() || parent.blur != 0.0 { return Err("a slide in a layer"); }
+        let pcold = self.inh_cold_of(&parent);
+        if parent.in_cache() || parent.skip_paint() || parent.turn != 0 || pcold.rounded.is_some() || pcold.blur != 0.0 { return Err("a slide in a layer"); }
         let plain = (i..end).all(|j| {
             let m = &nodes[j];
             m.handlers.get().is_none() && m.focus.get().is_none() && !m.vis_flags.hit() && m.input.is_none() && m.sticky.is_none()
@@ -332,6 +333,7 @@ impl paint_state::PaintState {
             let n = &nodes[j];
             let store = scene.store();
             let time = store.node_time(n.id) + (t - now_t) * f64::from(store.node_time_scale(n.id));
+            if !motion.loop_active(n.id, time) { return None; }
             let [x, y] = motion.loop_offset(n.id, time, reduced_motion)?;
             Some([x * n.local.w, y * n.local.h])
         };

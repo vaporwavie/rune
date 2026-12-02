@@ -196,7 +196,7 @@ fn turn_matches_dev_for_every_gate() {
             for start_wait in waits {
                 cases += 1;
                 let reads = std::cell::Cell::new(0);
-                let decided = turn(Gate { prewarm, occluded, awaiting_frame: false, dirty, idle, retry: start, missed_this_turn: false }, || { reads.set(reads.get() + 1); now });
+                let decided = turn(Gate { prewarm, occluded, awaiting_frame: false, dirty, idle, retry: start, missed_this_turn: false, held: false }, || { reads.set(reads.get() + 1); now });
                 let (mut dev_retry, mut dev_wait) = (start, start_wait);
                 let mut ours = backoff_start(start, start_wait);
                 let arms = ours_gate(decided, prewarm, &mut ours, now);
@@ -229,8 +229,8 @@ fn occluded_misses_back_off_like_dev() {
         let mut ours = backoff_start(None, OCCLUDED_RETRY);
         let mut now = base;
         for (i, &op) in seq.iter().enumerate() {
-            now = now + op.delta;
-            let decided = turn(Gate { prewarm: false, occluded: op.occluded, awaiting_frame: false, dirty: false, idle: true, retry: ours.deadline(), missed_this_turn: false }, || now);
+            now += op.delta;
+            let decided = turn(Gate { prewarm: false, occluded: op.occluded, awaiting_frame: false, dirty: false, idle: true, retry: ours.deadline(), missed_this_turn: false, held: false }, || now);
             let ours_arms = ours_gate(decided, false, &mut ours, now);
             let dev_arms = dev_gate(false, op.occluded, false, true, &mut dev.0, &mut dev.1, now);
             assert_eq!(ours_arms, dev_arms, "{seq:?} at {i}");
@@ -611,8 +611,8 @@ fn surface_matches_dev_for_every_sequence() {
                         if owner == Owner::Live { released_live += 1; } else { released_parked += 1; }
                     }
                     let at = || format!("{platform:?} defers {defers} callback {callback}: {seq:?} at {i}");
-                    assert_eq!(ours.surface.live().map(|live| *live), dev.live, "{}", at());
-                    assert_eq!(ours.surface.parked().map(|backing| *backing), dev.parked, "{}", at());
+                    assert_eq!(ours.surface.live().copied(), dev.live, "{}", at());
+                    assert_eq!(ours.surface.parked().copied(), dev.parked, "{}", at());
                     assert_eq!(ours.surface.announced(), dev.announced, "{}", at());
                     assert_eq!(ours.heard, dev.heard, "{}", at());
                     assert_eq!(ours.released, dev.released, "{}", at());
@@ -632,6 +632,8 @@ fn park_after_wayland_hide_releases_gpu_renderer_and_surface_description() {
     use crate::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
     use crate::{Cx, El};
 
+    let _prewarm = crate::render::lock_prewarm_for_test();
+
     fn view(_: &(), _: &mut Cx<()>) -> El { crate::el().size(16.0, 16.0) }
     let app = AppSpec::new("wayland-park", (16.0, 16.0), || (), view);
     let make = || {
@@ -643,7 +645,7 @@ fn park_after_wayland_hide_releases_gpu_renderer_and_surface_description() {
     };
 
     // Shared device: another surface keeps an Arc<Gpu> clone alive.
-    let shared_gpu = Arc::new(Gpu::headless());
+    let Some(shared_gpu) = Gpu::test_headless_or_noop().map(Arc::new) else { return };
     let (mut overlay, handle) = make();
     overlay.core.gpu = Some(shared_gpu.clone());
     overlay.core.renderer = Some(Renderer::new(&shared_gpu.device, OFFSCREEN_FORMAT));
@@ -657,7 +659,7 @@ fn park_after_wayland_hide_releases_gpu_renderer_and_surface_description() {
     assert_eq!(Arc::strong_count(&shared_gpu), 1, "only the external holder keeps the shared device alive");
 
     // Sole device: Arc::try_unwrap succeeds and parks the device and renderer.
-    let sole_gpu = Arc::new(Gpu::headless());
+    let Some(sole_gpu) = Gpu::test_headless_or_noop().map(Arc::new) else { return };
     let (mut overlay, handle) = make();
     overlay.core.renderer = Some(Renderer::new(&sole_gpu.device, OFFSCREEN_FORMAT));
     overlay.core.gpu = Some(sole_gpu);
@@ -715,7 +717,7 @@ fn wayland_hide_drops_pixels_references_atlas_pages_and_gpu_textures_and_reuploa
         memo_frame: Some(memo_shot),
         inline_frame: Some(inline_shot),
     }, &app);
-    let gpu = Arc::new(Gpu::headless());
+    let Some(gpu) = Gpu::test_headless().map(Arc::new) else { return };
     overlay.core.renderer = Some(Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
     overlay.core.gpu = Some(gpu.clone());
     overlay.rt.frame(0.0);
