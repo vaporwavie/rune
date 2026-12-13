@@ -2,14 +2,14 @@
 
 ## About this fork (`whodunit`)
 
-This fork of [anomalyco/rune](https://github.com/anomalyco/rune) lives on the `whodunit` branch and tracks upstream `dev` (merged through `d7ca6c5eb`). It exists because upstream does not accept outside pull requests.
+This fork of [anomalyco/rune](https://github.com/anomalyco/rune) lives on the `whodunit` branch and tracks upstream `dev` (merged through `4789dab7c`). It exists because upstream does not accept outside pull requests.
 
 ### Active changes over upstream
 
-- **`SplitView::sidebar_title`** (`crates/rune-kit/src/shell/split.rs`). Places an app mark or title in the sidebar's title bar row, clear of the macOS traffic lights and before an in-header toggle.
-- **`Toolbar::height` and `Toolbar::divider`** (`crates/rune-kit/src/shell/toolbar.rs`, `split.rs`). `height` sets the toolbar band height and matches the sidebar title bar row and toggle centering to it. `divider` draws a 1 pt bottom hairline inside the band without taking layout space.
-- **`Sidebar` layout and color options** (`crates/rune-kit/src/shell/mod.rs`, `sidebar.rs`). Exports `INSET` so titles can align with sidebar rows, adds `SidebarHeader::height` and `SidebarHeader::count_trailing` (forwarded by `SidebarSection::header_height` and `SidebarSection::count_trailing`) for centered custom-height headers and right-aligned tabular counts, and adds `SidebarRow::title_color` for unselected rows.
-- **`Dialog` title clamping and header gap** (`crates/rune-kit/src/overlays/dialog.rs`). Upstream wraps dialog titles with `.wrap()`. This fork uses `.wrap_anywhere().max_lines(3)` so unbroken strings like file paths or tokens do not overflow, and adds a 12 pt gap between the title column and the close button.
+- **`SplitView::sidebar_title`** (`crates/rune-kit-core/src/shell/split.rs`). Places an app mark or title in the sidebar's title bar row, clear of the macOS traffic lights and before an in-header toggle.
+- **`Toolbar::height` and `Toolbar::divider`** (`crates/rune-kit-core/src/shell/toolbar.rs`, `split.rs`). `height` sets the toolbar band height and matches the sidebar title bar row and toggle centering to it. `divider` draws a 1 pt bottom hairline inside the band without taking layout space.
+- **`Sidebar` layout and color options** (`crates/rune-kit-core/src/shell/mod.rs`, `sidebar.rs`). Exports `INSET` so titles can align with sidebar rows, adds `SidebarHeader::height` and `SidebarHeader::count_trailing` (forwarded by `SidebarSection::header_height` and `SidebarSection::count_trailing`) for centered custom-height headers and right-aligned tabular counts, and adds `SidebarRow::title_color` for unselected rows.
+- **`Dialog` title clamping and header gap** (`crates/rune-kit-core/src/overlays/dialog.rs`). Upstream wraps dialog titles with `.wrap()`. This fork uses `.wrap_anywhere().max_lines(3)` so unbroken strings like file paths or tokens do not overflow, and adds a 12 pt gap before a lone close button. Headers with actions retain upstream’s 8 pt gap.
 - **OpenCode theme contrast fixes** (`themes/opencode/assets/theme.json`). Moves `text_faint` from `#808080` (3.8:1 on light) to `#6f6f6f` in light mode and `#8f8f8f` in dark mode, and moves light `warning.fg` from `#cb9f34` (2.3:1) to `#805711`, bringing both above 4.5:1.
 
 ### Dropped changes
@@ -21,7 +21,7 @@ This fork of [anomalyco/rune](https://github.com/anomalyco/rune) lives on the `w
 
 ---
 
-A native GPU-rendered Rust UI framework for macOS, Windows, Linux, iOS and the web, with its own renderer, text, layout and springs.
+A native GPU-rendered Rust UI framework for macOS, Windows, Linux, iOS, Android and the web, with its own renderer, text, layout and springs.
 
 Every app can run headless, so an agent can render to PNG, dump the element tree and drive it with scripted input.
 
@@ -79,17 +79,15 @@ sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 ```
 
 Rune is pre-release. Pin a rev of `dev`; `dev` is never rewritten. Cargo does not inherit
 `[patch.crates-io]` from a dependency, so put those patches in your workspace root `Cargo.toml` at
-the same `rev`. When pinning or bumping `rev`, check Rune's [`Cargo.toml`](Cargo.toml) for the
-current `[patch.crates-io]` list and see [Depending on Rune](crates/rune/README.md#depending-on-rune)
-for details. To build from an internal mirror or without network, see
+the same `rev`. Rune's other forks (the AccessKit adapters, `tiny-skia-path`) are path dependencies
+inside the Rune checkout, so they need no patch. When pinning or bumping `rev`, check Rune's
+[`Cargo.toml`](Cargo.toml) for the current `[patch.crates-io]` list and see
+[Depending on Rune](crates/rune/README.md#depending-on-rune) for details. To build from an internal
+mirror or without network, see
 [From a mirror or without network](crates/rune/README.md#from-a-mirror-or-without-network); every
 Rune line must use the same URL as well as the same `rev`, and
 [`scripts/check_rune_pins.py`](scripts/check_rune_pins.py) checks that on each bump.
@@ -105,8 +103,8 @@ Install [MSYS2](https://www.msys2.org), run `pacman -S mingw-w64-ucrt-x86_64-bin
 ### Development builds on crates.io
 
 Pinning a `dev` git revision above remains the supported way to use Rune. Maintainers stage, verify,
-and publish `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"` and
-twelve `rune-ui-*` internal crates) using `scripts/publish-crates.sh --version <ver> --rev <rev>`
+and publish `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
+seventeen `rune-ui-*` internal crates and four vendored forks) using `scripts/publish-crates.sh --version <ver> --rev <rev>`
 (dry run by default; `--publish --wait` uploads in dependency order without modifying committed
 manifests). Consumers of `rune-ui` still add the same workspace `[patch.crates-io]` block pinned to
 that snapshot's commit.
@@ -124,7 +122,7 @@ rune dev
 
 See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.dev]` options.
 
-[Docs](crates/rune/README.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
+[Docs](crates/rune/README.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
 
 ## Contributing
 

@@ -24,11 +24,21 @@ impl TextEdit {
     /// the user typed, say), and put the caret after it: one undo step. The range grows to
     /// cover any pill it cuts into. Line breaks in `label` become spaces; an empty label or a
     /// secure field inserts nothing.
+    #[inline]
     pub fn replace_with_pill(&mut self, range: Range<usize>, id: impl Into<String>, label: &str) {
-        let label: String = label.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
         if self.secure || label.is_empty() {
             return;
         }
+        self.replace_with_pill_inner(range, id.into(), label);
+    }
+
+    fn replace_with_pill_inner(&mut self, range: Range<usize>, id: String, label: &str) {
+        // A replacement space is never longer than the char it replaces, so `label.len()` is
+        // an exact or upper-bound capacity.
+        let mut clean = String::with_capacity(label.len());
+        let flat = |c: char| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c };
+        clean.extend(label.chars().map(flat));
+        let label = clean;
         self.sync_invariants();
         // The pill replaces one range: extra carets would be left pointing into it.
         self.clear_extra_carets();
@@ -40,7 +50,7 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((a, b), &label, &[], None, false);
         // Code blocks keep no inline marks: there the label stays plain text.
-        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id.into()) });
+        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id) });
         self.normalize_marks();
         self.record_change_with_shifts(
             before,
@@ -86,5 +96,55 @@ impl TextEdit {
             self.anchor = self.out_of_pill(self.anchor, !forward);
             self.focus = self.out_of_pill(self.focus, forward);
         }
+    }
+
+    /// Return the current selection as plain text, replacing each wholly contained
+    /// [`Mark::Pill`] with `pill_text(id)` when it returns `Some`, and keeping
+    /// the pill's display label otherwise.
+    ///
+    /// Returns an empty string when the selection is empty or the field is secure. A pill only
+    /// partially covered by the selection stays plain text, matching [`Self::selected_html`].
+    ///
+    /// ```
+    /// # use rune_edit::TextEdit;
+    /// let mut edit = TextEdit::new("See ").rich();
+    /// edit.insert_pill("https://example.com/1", "Doc 1");
+    /// edit.insert(" today");
+    /// edit.set_selection(0, edit.text.len());
+    /// let plain = edit.selected_with_pills(|id| Some(id.to_owned()));
+    /// assert_eq!(plain, "See https://example.com/1 today");
+    /// ```
+    #[inline]
+    pub fn selected_with_pills(&self, mut pill_text: impl FnMut(&str) -> Option<String>) -> String {
+        self.selected_with_pills_dyn(&mut pill_text)
+    }
+
+    /// The body of [`Self::selected_with_pills`], compiled once instead of per closure type.
+    fn selected_with_pills_dyn(&self, pill_text: &mut dyn FnMut(&str) -> Option<String>) -> String {
+        let (a, b) = self.range();
+        if a == b || self.secure {
+            return String::new();
+        }
+        let mut out = String::with_capacity(b - a);
+        let mut at = a;
+        for (r, id) in self.pills() {
+            if r.end <= a {
+                continue;
+            }
+            if r.start >= b {
+                break;
+            }
+            if r.start < at || r.end > b {
+                continue;
+            }
+            out.push_str(&self.text[at..r.start]);
+            match pill_text(id) {
+                Some(replacement) => out.push_str(&replacement),
+                None => out.push_str(&self.text[r.clone()]),
+            }
+            at = r.end;
+        }
+        out.push_str(&self.text[at..b]);
+        out
     }
 }

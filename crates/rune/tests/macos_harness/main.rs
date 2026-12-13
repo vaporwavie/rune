@@ -59,10 +59,12 @@ mod open_activates;
 #[cfg(target_os = "macos")]
 mod popup_menu_macos;
 #[cfg(target_os = "macos")]
+mod share_macos;
+#[cfg(target_os = "macos")]
 mod shortcut_layout_macos;
 #[cfg(target_os = "macos")]
 mod tray_macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "media"))]
 mod video_gui;
 
 #[cfg(target_os = "macos")]
@@ -163,6 +165,13 @@ fn main() {
             skip_message: "popup_menu_macos: skipped (set RUNE_GUI_TESTS=1 in a GUI session)",
             run: popup_menu_macos::main,
         },
+        Suite {
+            name: "share_macos",
+            gui_only: true,
+            skip_message: "share_macos: skipped (set RUNE_GUI_TESTS=1 in a GUI session)",
+            run: share_macos::main,
+        },
+        #[cfg(feature = "media")]
         Suite {
             name: "video_gui",
             gui_only: true,

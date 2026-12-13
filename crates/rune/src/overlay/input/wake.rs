@@ -9,7 +9,7 @@ impl OverlayCore {
     /// without waiting for a drawn frame.
     #[cfg(any(test, target_os = "linux"))]
     pub(in crate::overlay) fn primary_due(&mut self, app: &mut dyn OverlayApp) {
-        if !app.rt().edit.primary.wanted { return; }
+        if !app.rt().primary_selection_wanted() { return; }
         app.driver(|rt, app| rt.serve_primary(app));
         self.clipboard.flush_core(app.rt_mut());
     }
@@ -22,7 +22,8 @@ impl OverlayCore {
         let sub = if !self.subtree_readbacks.is_empty() {
             let device = self.gpu.as_deref().map(|g| &g.device);
             let lost = self.gpu.as_deref().is_none_or(|g| g.is_lost());
-            self.subtree_readbacks.poll(device, lost, app.rt_mut())
+            let completed = self.subtree_readbacks.poll(device, lost);
+            app.rt_mut().resolve_subtree_captures(completed)
         } else {
             false
         };
@@ -36,6 +37,8 @@ impl OverlayCore {
     /// Delivers drag ends a host reported. An `on_drag_start` may have hidden the overlay;
     /// its `on_drag_end` still runs.
     pub(in crate::overlay) fn drag_ends_due(&mut self, app: &mut dyn OverlayApp) {
+        #[cfg(x11)]
+        crate::platform::x11::drag_source::pump();
         if !app.rt().drag_ends_pending() { return; }
         self.dirty = true;
         if self.frameless() { self.advance(app); }
@@ -46,7 +49,12 @@ impl OverlayCore {
     /// An overlay that draws nothing delivers queued input without drawing, such as the
     /// releases of the modifier keys held when it hid, rather than when it next shows.
     pub(in crate::overlay) fn hidden_input(&mut self, app: &mut dyn OverlayApp) {
-        if !self.presence.drawing() && (app.rt().has_input_waiting() || app.rt().keys_queued() || app.rt().drag_ends_pending()) { self.advance(app); }
+        if !self.presence.drawing()
+            && !self.dialog_suspend.is_suspended()
+            && (app.rt().has_input_waiting() || app.rt().keys_queued() || app.rt().drag_ends_pending())
+        {
+            self.advance(app);
+        }
     }
 
     /// Drains queued keyboard input immediately without acquiring, encoding, or presenting a
@@ -95,9 +103,14 @@ impl OverlayCore {
             self.window_backdrop = backdrop;
             self.sync_window_backdrop(app.rt_mut(), false);
         }
+        let closed = self.take_shell_close(app);
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
+        if closed {
+            return true;
+        }
         self.open_popup(app);
+        self.open_file_dialog(app);
         let live = self.presence.shown() && !self.presence.occluded();
         if self.presence.shown() {
             let _ = self.sync_ime(app);
@@ -125,14 +138,18 @@ impl OverlayCore {
         let can_hold = self.can_hold_frame(app, now);
         if woken { app.rt_mut().invalidate(); }
         if queued || woken { self.clipboard.flush_core(app.rt_mut()); }
+        if self.take_shell_close(app) {
+            return;
+        }
         let urgent = app.rt_mut().take_urgent_frame();
         let asked_hold = app.rt_mut().take_hold_frame();
         if !woken && !updated {
             if !queued { return; }
-            // A pop-up they asked for may be answered at once, running its callback: a change.
+            // A pop-up or file dialog they asked for may be answered at once, running its callback: a change.
             let stale = app.rt().needs_commit();
             self.open_popup(app);
-            if (stale || !app.rt().needs_commit()) && !app.rt().has_pending_input() {
+            let dialog_answered = self.open_file_dialog(app);
+            if !dialog_answered && (stale || !app.rt().needs_commit()) && !app.rt().has_pending_input() {
                 app.rt_mut().schedule_pending_wakes();
                 return;
             }
@@ -149,9 +166,13 @@ impl OverlayCore {
         let _ = urgent;
         if self.frameless() {
             self.reset_frame_hold();
-            // Register timer requests even before the first show; hidden or occluded overlays
-            // don't draw.
-            self.advance(app);
+            // While suspended for an active file dialog, defer advancing queued input/answers so
+            // suspension reconciliation restores the overlay before `on_answer` runs.
+            if !self.dialog_suspend.is_suspended() {
+                // Register timer requests even before the first show; hidden or occluded overlays
+                // don't draw.
+                self.advance(app);
+            }
         } else {
             self.arm_frame_hold(asked_hold, can_hold, now);
             if self.frame_hold.is_holding() {
@@ -201,9 +222,14 @@ impl OverlayCore {
         if !polls_only { return self.commit_at(app, now); }
         if app.poll_hidden_for_wake() { return self.commit_at(app, now); }
         let _ = app.rt_mut().take_hold_frame();
+        let closed = self.take_shell_close(app);
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
+        if closed {
+            return;
+        }
         self.open_popup(app);
+        self.open_file_dialog(app);
         if self.presence.drawing() {
             self.dirty = true;
         } else if app.rt().needs_commit() {
@@ -223,9 +249,13 @@ impl OverlayCore {
         }
         app.drain_hidden_input();
         let _ = app.rt_mut().take_hold_frame();
+        let closed = self.take_shell_close(app);
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
-        self.open_popup(app);
+        if !closed {
+            self.open_popup(app);
+            self.open_file_dialog(app);
+        }
         let rt = app.rt();
         if !self.presence.drawing() && rt.stats.commits != commits { self.hidden_pace.rendered(now); }
         // Even a transition that finished in this step needs its current pixels submitted.
@@ -233,6 +263,9 @@ impl OverlayCore {
         if rt.stats.commits != commits || rt.animating || !self.idle {
             self.dirty = true;
             self.idle = false;
+        }
+        if self.masks_released() {
+            app.rt_mut().drop_hidden_masks();
         }
     }
 

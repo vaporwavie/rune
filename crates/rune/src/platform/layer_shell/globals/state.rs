@@ -1,14 +1,19 @@
 //! Wayland registry state, protocol dispatchers, and queue drain helpers for `SharedGlobals`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use rustc_hash::FxHashMap;
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
+use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
     self, ExtBackgroundEffectManagerV1,
@@ -19,11 +24,14 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1:
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
+use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
@@ -75,6 +83,14 @@ pub(super) fn release_pointer_gestures(conn: &Connection, pg: ZwpPointerGestures
     }
 }
 
+pub(super) fn release_kde_appmenu_manager(conn: &Connection, mgr: OrgKdeKwinAppmenuManager) {
+    if mgr.version() >= 2 {
+        mgr.release();
+    } else {
+        conn.backend().destroy_object(&mgr.id()).ok();
+    }
+}
+
 /// User data tag on `WlOutput` proxies bound by `SharedGlobals` so any `LayerSurface` can
 /// identify an output's registry global name from `wl_surface.enter` / `wl_surface.leave`
 /// without locking `SharedGlobals` or colliding with winit's own `WlOutput` proxies.
@@ -82,21 +98,24 @@ pub(in crate::platform::layer_shell) struct OutputGlobal(pub(in crate::platform:
 
 #[derive(Default)]
 pub(super) struct GlobalsState {
-    pub(super) outputs: HashMap<u32, WlOutput>,
+    pub(super) outputs: FxHashMap<u32, WlOutput>,
     /// Current `wl_output.mode` refresh rate in millihertz per bound `wl_output` global name.
-    pub(super) output_refresh_mhz: HashMap<u32, u32>,
+    pub(super) output_refresh_mhz: FxHashMap<u32, u32>,
     pub(super) released_outputs: Arc<ReleasedOutputs>,
     /// Set once a surface created with no explicit output asks to follow `wl_surface.enter` /
     /// `wl_surface.leave`, so hot-plugged `wl_output` globals are bound automatically.
     pub(super) bind_all_outputs: bool,
     pub(super) shell: Option<(u32, ZwlrLayerShellV1)>,
+    pub(super) subcompositor: Option<(u32, WlSubcompositor)>,
     pub(super) cursor_shapes: Option<(u32, WpCursorShapeManagerV1)>,
     pub(super) pointer_gestures: Option<(u32, ZwpPointerGesturesV1)>,
     pub(super) fractional_scale_manager: Option<(u32, WpFractionalScaleManagerV1)>,
     pub(super) viewporter: Option<(u32, WpViewporter)>,
     pub(super) single_pixel_buffer_manager: Option<(u32, WpSinglePixelBufferManagerV1)>,
     pub(super) shm: Option<(u32, WlShm)>,
+    pub(super) data_device_manager: Option<(u32, WlDataDeviceManager)>,
     pub(super) idle_inhibit_manager: Option<(u32, ZwpIdleInhibitManagerV1)>,
+    pub(super) shortcuts_inhibit_manager: Option<(u32, ZwpKeyboardShortcutsInhibitManagerV1)>,
     pub(super) text_input_manager: Option<(u32, ZwpTextInputManagerV3)>,
     pub(super) activation: Option<(u32, XdgActivationV1)>,
     pub(super) session_lock_manager: Option<(u32, ExtSessionLockManagerV1)>,
@@ -105,7 +124,18 @@ pub(super) struct GlobalsState {
     pub(super) ext_blur: Option<(u32, ExtBackgroundEffectManagerV1)>,
     pub(super) ext_blur_capable: bool,
     pub(super) kde_blur: Option<(u32, OrgKdeKwinBlurManager)>,
+    pub(super) kde_appmenu: Option<(u32, OrgKdeKwinAppmenuManager)>,
     pub(super) blur_capability_gen: u64,
+}
+
+/// The value `slot` holds when it was bound from the registry global `name`, taken out so the
+/// caller can destroy it. A removal for another global leaves the binding alone.
+fn take_bound<T>(slot: &mut Option<(u32, T)>, name: u32) -> Option<T> {
+    if slot.as_ref().is_some_and(|(bound, _)| *bound == name) {
+        slot.take().map(|(_, value)| value)
+    } else {
+        None
+    }
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
@@ -132,75 +162,61 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     state.released_outputs.note(output.id().protocol_id(), name);
                     release_output(conn, output);
                 }
-                if state.shell.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, shell)) = state.shell.take()
-                {
+                if let Some(shell) = take_bound(&mut state.shell, name) {
                     destroy_shell(conn, shell);
                 }
-                if state.cursor_shapes.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, shapes)) = state.cursor_shapes.take()
-                {
+                if let Some(sub) = take_bound(&mut state.subcompositor, name) {
+                    sub.destroy();
+                }
+                if let Some(shapes) = take_bound(&mut state.cursor_shapes, name) {
                     shapes.destroy();
                 }
-                if state.pointer_gestures.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, pg)) = state.pointer_gestures.take()
-                {
+                if let Some(pg) = take_bound(&mut state.pointer_gestures, name) {
                     release_pointer_gestures(conn, pg);
                 }
-                if state.fractional_scale_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.fractional_scale_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.fractional_scale_manager, name) {
                     mgr.destroy();
                 }
-                if state.viewporter.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, vp)) = state.viewporter.take()
-                {
+                if let Some(vp) = take_bound(&mut state.viewporter, name) {
                     vp.destroy();
                 }
-                if state.single_pixel_buffer_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.single_pixel_buffer_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.single_pixel_buffer_manager, name) {
                     mgr.destroy();
                 }
-                if state.shm.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, shm)) = state.shm.take()
-                {
+                if let Some(shm) = take_bound(&mut state.shm, name) {
                     release_shm(conn, shm);
                 }
-                if state.idle_inhibit_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.idle_inhibit_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.data_device_manager, name) {
+                    conn.backend().destroy_object(&mgr.id()).ok();
+                }
+                if let Some(mgr) = take_bound(&mut state.idle_inhibit_manager, name) {
                     mgr.destroy();
                 }
-                if state.text_input_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, tim)) = state.text_input_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.shortcuts_inhibit_manager, name) {
+                    mgr.destroy();
+                }
+                if let Some(tim) = take_bound(&mut state.text_input_manager, name) {
                     tim.destroy();
                 }
-                if state.activation.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, act)) = state.activation.take()
-                {
+                if let Some(act) = take_bound(&mut state.activation, name) {
                     act.destroy();
                 }
-                if state.session_lock_manager.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, mgr)) = state.session_lock_manager.take()
-                {
+                if let Some(mgr) = take_bound(&mut state.session_lock_manager, name) {
                     mgr.destroy();
                 }
-                if state.ext_blur.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, ext)) = state.ext_blur.take()
-                {
+                if let Some(ext) = take_bound(&mut state.ext_blur, name) {
                     ext.destroy();
                     if state.ext_blur_capable {
                         state.ext_blur_capable = false;
                         state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
                     }
                 }
-                if state.kde_blur.as_ref().is_some_and(|(n, _)| *n == name)
-                    && let Some((_, kde)) = state.kde_blur.take()
-                {
+                if let Some(kde) = take_bound(&mut state.kde_blur, name) {
                     conn.backend().destroy_object(&kde.id()).ok();
                     state.blur_capability_gen = state.blur_capability_gen.wrapping_add(1);
+                }
+                if let Some(mgr) = take_bound(&mut state.kde_appmenu, name) {
+                    release_kde_appmenu_manager(conn, mgr);
                 }
             }
             _ => {}
@@ -214,6 +230,18 @@ impl Dispatch<WlCompositor, ()> for GlobalsState {
 
 impl Dispatch<WlRegion, ()> for GlobalsState {
     fn event(_: &mut Self, _: &WlRegion, _: <WlRegion as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSurface, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlSurface, _: <WlSurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSubcompositor, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlSubcompositor, _: <WlSubcompositor as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSubsurface, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlSubsurface, _: <WlSubsurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwlrLayerShellV1, ()> for GlobalsState {
@@ -244,12 +272,20 @@ impl Dispatch<WlShm, ()> for GlobalsState {
     fn event(_: &mut Self, _: &WlShm, _: <WlShm as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
+impl Dispatch<WlDataDeviceManager, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlDataDeviceManager, _: <WlDataDeviceManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
 impl Dispatch<ZwpIdleInhibitManagerV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &ZwpIdleInhibitManagerV1, _: <ZwpIdleInhibitManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwpIdleInhibitorV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &ZwpIdleInhibitorV1, _: <ZwpIdleInhibitorV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &ZwpKeyboardShortcutsInhibitManagerV1, _: <ZwpKeyboardShortcutsInhibitManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwpTextInputManagerV3, ()> for GlobalsState {
@@ -297,6 +333,14 @@ impl Dispatch<OrgKdeKwinBlurManager, ()> for GlobalsState {
 
 impl Dispatch<OrgKdeKwinBlur, ()> for GlobalsState {
     fn event(_: &mut Self, _: &OrgKdeKwinBlur, _: <OrgKdeKwinBlur as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<OrgKdeKwinAppmenuManager, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &OrgKdeKwinAppmenuManager, _: <OrgKdeKwinAppmenuManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<OrgKdeKwinAppmenu, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &OrgKdeKwinAppmenu, _: <OrgKdeKwinAppmenu as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WlOutput, OutputGlobal> for GlobalsState {
@@ -356,4 +400,24 @@ pub(super) struct GlobalsInner {
     pub(super) globals: Option<GlobalList>,
     pub(super) queue: EventQueue<GlobalsState>,
     pub(super) state: GlobalsState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_bound;
+
+    #[test]
+    fn take_bound_removes_only_the_named_global() {
+        let mut slot = Some((7u32, "manager"));
+        assert_eq!(take_bound(&mut slot, 8), None);
+        assert_eq!(slot, Some((7u32, "manager")), "an unrelated removal must keep the binding");
+        assert_eq!(take_bound(&mut slot, 7), Some("manager"));
+        assert_eq!(slot, None, "the binding is taken out for the caller to destroy");
+    }
+
+    #[test]
+    fn take_bound_of_an_empty_slot_is_none() {
+        let mut slot: Option<(u32, u8)> = None;
+        assert_eq!(take_bound(&mut slot, 3), None);
+    }
 }

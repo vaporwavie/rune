@@ -103,6 +103,8 @@ pub struct G {
     pub search: TextEdit,
     /// Whether the explorer sidebar is open.
     pub sidebar_open: bool,
+    /// Live tuning knobs (`⌘⇧K`).
+    pub knobs: rune_knobs::Knobs,
 }
 
 impl G {
@@ -200,6 +202,7 @@ fn init() -> G {
         appearance: explorer::Appearance::System,
         search: TextEdit::new(""),
         sidebar_open: true,
+        knobs: rune_knobs::Knobs::default(),
     }
 }
 
@@ -315,6 +318,21 @@ pub fn kit(s: &G, dark: bool) -> &'static Kit {
     rune_theme_opencode::kit(dark)
 }
 
+fn contrasted(k: &'static Kit) -> &'static Kit {
+    thread_local! {
+        static MADE: std::cell::RefCell<Vec<(*const Kit, &'static Kit)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key: *const Kit = k;
+    MADE.with_borrow_mut(|made| {
+        if let Some((_, more)) = made.iter().find(|(from, _)| std::ptr::eq(*from, key)) {
+            return *more;
+        }
+        let more: &'static Kit = Box::leak(Box::new(k.increased_contrast()));
+        made.push((key, more));
+        more
+    })
+}
+
 fn view(s: &G, cx: &mut Cx<G>) -> El {
     if s.reduced {
         cx.reduced_motion(true);
@@ -323,6 +341,7 @@ fn view(s: &G, cx: &mut Cx<G>) -> El {
     }
     let dark = s.appearance.resolve(cx.system_dark());
     let k = kit(s, dark);
+    let k = if cx.system_increased_contrast() { contrasted(k) } else { k };
     if s.story == "rune-tooltip--help-arrow" {
         cx.help_look(
             rune_kit::TooltipStyle::from_kit(k, rune_kit::TooltipAppearance::Compact)
@@ -366,7 +385,15 @@ fn view(s: &G, cx: &mut Cx<G>) -> El {
                 .child(body)
         }
     };
+    if s.knobs.open {
+        let kst = if dark { rune_knobs::Style::dark() } else { rune_knobs::Style::light() };
+        overlays.push(rune_knobs::layer(&s.knobs, stories::KNOB_GROUPS, kst, |s: &mut G| &mut s.knobs));
+    }
     rune_kit::root(frame, overlays)
+}
+
+fn on_key(s: &mut G, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {
+    rune_knobs::key(&mut s.knobs, ev)
 }
 
 pub fn build_app() -> rune::App<G> {
@@ -386,6 +413,7 @@ pub fn build_app() -> rune::App<G> {
         }),
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
+        on_key: Some(on_key),
         ..AppSpec::new("Rune Components", (1120.0, 720.0), init, view)
     })
     .on_field_menu(|s: &mut G, req, _| {

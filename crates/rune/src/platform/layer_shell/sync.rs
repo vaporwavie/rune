@@ -52,6 +52,7 @@ enum Phase {
 
 /// One in-flight `wl_display.sync` callback on a private `EventQueue`.
 pub(crate) struct HideSync {
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     queue: EventQueue<SyncState>,
     state: SyncState,
@@ -70,6 +71,8 @@ impl HideSync {
     }
 
     pub(crate) fn from_connection(conn: Connection) -> Option<Self> {
+        let liveness =
+            crate::platform::wayland::teardown::display_liveness(conn.backend().display_ptr() as usize);
         let (kind, _) = classify_turn_error(None, None, conn.backend().last_error());
         if kind.is_some_and(connection::is_fatal) {
             return None;
@@ -85,6 +88,7 @@ impl HideSync {
             return None;
         }
         Some(Self {
+            liveness,
             conn,
             queue,
             state,
@@ -139,6 +143,16 @@ impl HideSync {
 
 impl Drop for HideSync {
     fn drop(&mut self) {
+        if matches!(self.phase, Phase::Failed)
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+        {
+            if let Phase::Pending(cb) = std::mem::replace(&mut self.phase, Phase::Failed) {
+                std::mem::forget(cb);
+            }
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         while matches!(self.queue.dispatch_pending(&mut self.state), Ok(n) if n > 0) {}
         let next = if self.state.answered { Phase::Answered } else { Phase::Failed };
         if let Phase::Pending(cb) = std::mem::replace(&mut self.phase, next)

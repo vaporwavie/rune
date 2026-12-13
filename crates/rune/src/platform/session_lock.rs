@@ -281,16 +281,30 @@ impl SessionLockWire {
                 ))
     }
 
+    /// Marks this wire and its shared foreign `Connection` dead without calling into
+    /// `libwayland-client`, so dropping either skips all proxy teardown once `wl_display` fails
+    /// or is closed by winit.
+    pub(crate) fn mark_dead(&mut self) {
+        self.dead = true;
+        self.globals.mark_dead();
+    }
+
     /// True while `unlock_and_destroy` has been sent and `wl_display.sync` is still pending.
     pub(crate) fn is_unlocking(&self) -> bool {
-        !self.dead && self.globals.session_lock().is_unlocking()
+        !self.dead && !self.globals.is_dead() && self.globals.session_lock().is_unlocking()
     }
 
     /// Requests a new `ext_session_lock_v1` lock.
     pub(crate) fn request_lock(&mut self) -> Vec<WireOutcome> {
-        if self.dead || self.display_is_fatal(None, None) {
-            self.dead = true;
-            return vec![WireOutcome::Active(SessionLockEvent::Unsupported("the Wayland display connection failed".into()))];
+        if self.dead {
+            return vec![WireOutcome::Active(SessionLockEvent::ConnectionLost)];
+        }
+        if self.display_is_fatal(None, None) {
+            let mut out = self.handle_connection_failed();
+            if out.is_empty() {
+                out.push(WireOutcome::Active(SessionLockEvent::ConnectionLost));
+            }
+            return out;
         }
         let manager = self.globals.session_lock_manager();
         let supported = manager.is_some();
@@ -326,6 +340,9 @@ impl SessionLockWire {
                 Effect::RejectDuplicate => {
                     out.push(WireOutcome::Duplicate("a session lock is already active".into()));
                 }
+                Effect::EmitConnectionLost => {
+                    out.push(WireOutcome::Active(SessionLockEvent::ConnectionLost));
+                }
                 Effect::EmitUnsupported => {
                     out.push(WireOutcome::Active(SessionLockEvent::Unsupported("compositor does not advertise ext_session_lock_manager_v1".into())));
                 }
@@ -337,6 +354,12 @@ impl SessionLockWire {
 
     /// Requests unlocking the currently held `Locked` session.
     pub(crate) fn request_unlock(&mut self) -> Vec<WireOutcome> {
+        if self.dead {
+            return Vec::new();
+        }
+        if self.display_is_fatal(None, None) {
+            return self.handle_connection_failed();
+        }
         let effects = {
             let shared = self.globals.session_lock();
             let mut inner = shared.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -533,6 +556,7 @@ impl SessionLockWire {
                 }
                 Effect::EmitLocked => out.push(WireOutcome::Active(SessionLockEvent::Locked)),
                 Effect::EmitFinished => out.push(WireOutcome::Active(SessionLockEvent::Finished)),
+                Effect::EmitConnectionLost => out.push(WireOutcome::Active(SessionLockEvent::ConnectionLost)),
                 Effect::EmitUnlocked => out.push(WireOutcome::Active(SessionLockEvent::Unlocked)),
                 Effect::EmitUnsupported => {
                     out.push(WireOutcome::Active(SessionLockEvent::Unsupported("compositor does not advertise ext_session_lock_manager_v1".into())));
@@ -581,6 +605,7 @@ impl SessionLockWire {
 
     fn handle_connection_failed(&mut self) -> Vec<WireOutcome> {
         self.dead = true;
+        self.globals.mark_dead();
         self.flush_pending = false;
         if let Some((_, cb)) = self.unlock_sync.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
@@ -595,8 +620,8 @@ impl SessionLockWire {
         };
         let mut out = Vec::new();
         for effect in effects {
-            if effect == Effect::EmitFinished {
-                out.push(WireOutcome::Active(SessionLockEvent::Finished));
+            if effect == Effect::EmitConnectionLost {
+                out.push(WireOutcome::Active(SessionLockEvent::ConnectionLost));
             }
         }
         out
@@ -606,6 +631,13 @@ impl SessionLockWire {
 impl Drop for SessionLockWire {
     fn drop(&mut self) {
         // Fail-closed: NEVER send `unlock_and_destroy` or `destroy` on a held `ext_session_lock_v1`.
+        if self.dead || self.globals.is_dead() {
+            self.globals.mark_dead();
+            if let Some((_, cb)) = self.unlock_sync.take() {
+                std::mem::forget(cb);
+            }
+            return;
+        }
         // Only destroy any unanswered local `wl_callback` proxy so `EventQueue` releases cleanly.
         if let Some((_, cb)) = self.unlock_sync.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
@@ -616,4 +648,4 @@ impl Drop for SessionLockWire {
 
 #[cfg(test)]
 #[path = "session_lock_tests.rs"]
-mod tests;
+pub(crate) mod tests;

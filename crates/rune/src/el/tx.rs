@@ -19,23 +19,42 @@ mod commit;
 mod elements;
 mod focus;
 mod hover;
+mod keymap;
 mod keys;
 mod pick;
 mod press;
+mod quit;
 mod rects;
 mod scroll;
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
+mod wake;
 mod window;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use appearance::PreparedRequest;
 pub(crate) use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
 pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
-pub(crate) use focus::{FocusAsk, SelectRequest};
+pub(crate) use elements::GpuResourcesRead;
+pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
+pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};
+pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
+pub use press::PressActivation;
+pub use scroll::ScrollGlide;
+pub use wake::WakeKey;
+pub(crate) use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub(crate) use window::FullScreenRequest;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use window::Shell;
 
 #[cfg(test)]
 mod cold_tests;
+
+#[cfg(test)]
+mod test_support_tests;
 
 #[cfg(test)]
 #[path = "tx/wake_tests.rs"]
@@ -50,25 +69,29 @@ pub struct Tx {
     pub(crate) key_repeat: bool,
     /// `Tx::key_inferred`.
     pub(crate) key_inferred: bool,
+    /// `Tx::key_fallback`.
+    pub(crate) key_fallback: Option<crate::KeyFallback>,
     /// `Tx::key_direction`.
     pub(crate) key_rtl: bool,
+    /// `Tx::key_on_focused`: whether the active element key handler sits directly on the focused
+    /// element itself (not an ancestor, not a window-level handler, and not a focused text input
+    /// or inline link).
+    pub(crate) key_on_focused: bool,
     /// `Tx::drag_repeat`.
     pub(crate) drag_repeat: bool,
-    /// `Tx::drag_repeat_after`.
-    pub(crate) drag_repeat_after: Option<std::time::Duration>,
     /// `Tx::input_time`.
     pub(crate) input_time: Option<crate::time::Instant>,
     /// `Tx::input_waiting`.
     pub(crate) input_waiting: bool,
     pub(crate) physical_key: Option<crate::PhysicalKeyCode>,
     pub(crate) key_base: Option<char>,
-    pub(crate) focused: Option<String>,
+    pub(crate) focused: Option<Box<str>>,
     /// `Tx::text_focused`.
     pub(crate) text_focused: bool,
-    /// Full tree path of the focused element, for [`Tx::focus_within`].
-    pub(crate) focused_path: Option<String>,
+    /// Full tree path of the focused element, for [`Tx::focused_path`] and [`Tx::focus_within`].
+    pub(crate) focused_path: Option<Box<str>>,
     /// Focused inline link id (when focus sits on a [`Link`](crate::Link)), for [`Tx::focus_within`].
-    pub(crate) focused_link: Option<String>,
+    pub(crate) focused_link: Option<Box<str>>,
     /// Hovered element(s) and link snapshot, for [`Tx::hovered`] and [`Tx::is_hovered`].
     pub(crate) hover: Option<Rc<HoverSnapshot>>,
     /// What this change does with motion ([`Tx::instant`], [`Tx::animated`], [`Tx::settle`]).
@@ -87,6 +110,9 @@ pub struct Tx {
     pub(crate) polled_change: bool,
     pub(crate) color_motion: Option<Spring>,
     pub(crate) relayout: bool,
+    /// Internal bookkeeping commit (virtual-window remount, stale-extent pass, focus follow-up)
+    /// that snaps newly mounted layout without landing active stick-to-bottom scroll `Slack`.
+    pub(crate) preserve_scroll_slack: bool,
     /// The viewport moved only because the window's own resize animation stepped it.
     pub(crate) window_step: bool,
     pub(crate) wakes: Vec<std::time::Duration>,
@@ -96,7 +122,7 @@ pub struct Tx {
     /// `Tx::drag_id`.
     pub(crate) drag_id: Option<FileDragId>,
     /// `Tx::drop_point`.
-    pub(crate) drop_point: Option<PointerEvent>,
+    pub(crate) drop_point: Option<Box<PointerEvent>>,
     /// `Tx::drag_paths`.
     pub(crate) drag_paths: Option<Rc<[std::path::PathBuf]>>,
     /// `Tx::drag_mods`.
@@ -110,21 +136,29 @@ pub struct Tx {
     /// Whether any mouse button was held down anywhere in the window ([`Tx::pressing`]).
     pub(crate) pressing: bool,
     pub(crate) touch_tap: bool,
+    /// [`Tx::press_activation`].
+    pub(crate) press_activation: Option<PressActivation>,
     /// `Tx::press_point`.
-    pub(crate) press_point: Option<PointerEvent>,
-    /// `Tx::link_rect`.
-    pub(crate) link_rect: Option<[f32; 4]>,
+    pub(crate) press_point: Option<Box<PointerEvent>>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
     /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
     pub(crate) key_modifier_state: crate::KeyModifierState,
+    /// Per-runtime [`KeyPlatform`](crate::KeyPlatform) override (`Tx::key_platform`).
+    pub(crate) key_platform: Option<crate::KeyPlatform>,
     pub(crate) blur: bool,
     /// `Tx::focus_visible`.
     pub(crate) focus_visible: bool,
+    /// `Tx::keyboard_focus_only`.
+    pub(crate) keyboard_focus_only: bool,
+    /// `Tx::keyboard_cues_latched`.
+    pub(crate) keyboard_cues_latched: bool,
     /// `Tx::assistive_technology`.
     pub(crate) assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
     pub(crate) window_hidden: bool,
+    /// Key of the host window (`Tx::window_key`).
+    pub(crate) window_key: Option<Rc<str>>,
     /// Confirmed maximized state of the host window (`Tx::window_maximized`).
     pub(crate) window_maximized: bool,
     /// Platform-applied programmatic pointer mode (`Tx::pointer_mode`).
@@ -141,10 +175,22 @@ pub struct Tx {
     pub(crate) selection: Option<Rc<crate::TextSelection>>,
     /// `Tx::live_only`: this handler changed nothing the view reads.
     pub(crate) live_only: bool,
+    /// `Tx::local_only`: this handler's changes only affect the active window, not peer shared
+    /// windows or sibling web islands.
+    pub(crate) local_only: bool,
     /// `Tx::clock`.
     pub(crate) clock: f64,
+    /// Current wall-clock timestamp in nanoseconds since `UNIX_EPOCH` when constructed by a
+    /// runtime (`Tx::wall_time`, `Tx::unix_ms`). `None` falls back to `crate::time::system_now`.
+    pub(crate) wall_time_ns: Option<i128>,
+    /// `Tx::t`.
+    pub(crate) t: f64,
     /// `Tx::scale` (0 when unset on `Tx::default()`, which reads as 1.0).
     pub(crate) scale: f32,
+    /// `Tx::press_clicks` (1-based consecutive pointer press count; 0 outside pointer presses).
+    pub(crate) press_clicks: u32,
+    /// `Tx::double_click_interval` (0 when unset on `Tx::default()`, which reads as 0.5).
+    pub(crate) double_click_interval: f64,
     /// Requests few handlers make, boxed the first time one is asked for ([`Tx::cold_mut`]).
     /// `None` on `Tx::default()`, and on the `Tx` the runtime hands a handler unless a motion or
     /// tooling trace is attached (its trace calls live here).
@@ -175,6 +221,23 @@ impl Tx {
         self.cold_mut().evict_memos.push(prefix.into());
     }
 
+    /// Queues an isolated invalidation of a [`RetainedRegion`](crate::RetainedRegion) in call
+    /// order. Rolls back automatically if this handler panics under panic recovery.
+    pub fn invalidate_region(&mut self, token: crate::memo::retained::RegionToken) {
+        self.cold_mut().retained_invalidations.push(token);
+    }
+
+    /// Marks that this handler mutated state read only by the targeted
+    /// [`RetainedRegion`](crate::RetainedRegion), skipping a full root `view()` rebuild unless
+    /// another handler, environment change, focus/IME constraint, or layout-bounds escape requires
+    /// fallback. Call alongside additional [`invalidate_region`](Self::invalidate_region) calls
+    /// when one handler updates multiple retained regions.
+    pub fn retained_only(&mut self, token: crate::memo::retained::RegionToken) {
+        let cold = self.cold_mut();
+        cold.retained_invalidations.push(token);
+        cold.retained_only = true;
+    }
+
     /// Whether this runtime has an attached motion or tooling trace.
     pub fn tracing(&self) -> bool { self.cold().is_some_and(|cold| cold.trace.is_some()) }
 
@@ -182,9 +245,9 @@ impl Tx {
     /// or a text flight. A `wake_after` only schedules.
     pub(crate) fn frame_work(&self) -> bool {
         self.cold().is_some_and(|cold| {
-            !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty()
-                || !cold.scroll_stops.is_empty() || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || cold.recover_panic
+            cold.scrolls()
+                || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
+                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
         })
     }
 
@@ -207,7 +270,7 @@ impl Tx {
     /// Whether a scroll this change asked for moves a viewport: a reveal, an end, a page or
     /// an offset (a stop or a hold doesn't).
     pub(crate) fn scroll_asked(&self) -> bool {
-        self.cold().is_some_and(|cold| !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty())
+        self.cold().is_some_and(TxCold::scroll_requested)
     }
 
     /// Forgets the live growth and unclipped flights a commit already carried, as the next
@@ -333,6 +396,34 @@ impl Tx {
         self.clock
     }
 
+    /// The current wall-clock time as this handler or `poll` runs (from the runtime's virtual
+    /// wall clock in headless tests when configured via
+    /// [`Runtime::set_wall_time`](crate::Runtime::set_wall_time), or
+    /// [`rune::time::system_now`](crate::time::system_now) live).
+    pub fn wall_time(&self) -> crate::time::SystemTime {
+        match self.wall_time_ns {
+            Some(ns) => crate::clock::unix_ns_to_system_time(ns),
+            None => crate::time::system_now(),
+        }
+    }
+
+    /// The current wall-clock time in milliseconds since `UNIX_EPOCH` (matching
+    /// [`LocalTime::at`](crate::time::LocalTime::at)).
+    pub fn unix_ms(&self) -> i64 {
+        let ns = self
+            .wall_time_ns
+            .unwrap_or_else(|| crate::clock::system_time_to_unix_ns(crate::time::system_now()));
+        crate::clock::unix_ns_to_unix_ms(ns)
+    }
+
+    /// The window's scaled animation time in seconds (`Runtime::t`) as this handler or `poll`
+    /// runs, slowed or paused by [`Cx::time_scale`](crate::Cx::time_scale) and the playground's
+    /// stage time controls. Use this beside [`Self::clock`] for app-stepped motion so it slows,
+    /// pauses and steps with Rune's tracks and loops. `0.0` for a `Tx` no runtime made.
+    pub fn t(&self) -> f64 {
+        self.t
+    }
+
     /// The window's display scale in device pixels per view point (matching
     /// [`Cx::env`](crate::Cx::env)`.scale`, including any [`Cx::zoom`](crate::Cx::zoom)) as
     /// this handler or `poll` runs. `1.0` for a `Tx` no runtime made.
@@ -378,8 +469,9 @@ impl Tx {
     /// re-run the view or lay it out. The frame still draws the new live values, hit tests
     /// against where they put elements, and reports [`El::on_drawn_layout`]. Whatever else the
     /// handler asked of its `Tx` (a scroll, a copy, `wake_after`) still happens. It works in
-    /// pointer, gesture, key, press and hover handlers and in [`El::on_layout_tx`] and
-    /// [`El::on_drawn_layout_tx`].
+    /// pointer, gesture, key, press and hover handlers, in [`El::on_layout_tx`] and
+    /// [`El::on_drawn_layout_tx`], and in pick and read callbacks such as [`Tx::element_at`] and
+    /// [`Tx::read_layout`].
     /// Editing, paste and file-drop actions still commit Rune's own changes. A handler that
     /// declines its event (returns false) takes it back, and an event several handlers take is
     /// live-only only if each says so. It's the handler form of
@@ -412,9 +504,40 @@ impl Tx {
         self.live_only = true;
     }
 
-    /// A handler that declined its event (`taken` false) takes back its `live_only`.
+    /// This handler's state changes only affect the window it ran in, not peer shared windows
+    /// ([`App::shared_window`](crate::App::shared_window), [`Tx::open_shared_window`]) or sibling
+    /// web islands ([`WebIsland`](crate::WebIsland)).
+    ///
+    /// Unlike [`Tx::live_only`], the active window still commits and rebuilds its own view
+    /// normally, while the shared revision is not bumped and peer windows are not woken. Use this
+    /// when per-window UI state (an open menu, hovered row, filter text, local selection) lives
+    /// in shared `S` and other windows do not read it.
+    ///
+    /// A handler that declines its event (returns `false`) takes back its `local_only`, and an
+    /// event or frame with multiple handlers stays local only if every handler that ran asked for
+    /// `local_only` (or `live_only`). Works across input handlers, `poll`, `update` / `update_if`,
+    /// `on_mount`, `on_focus`, `on_visibility`, popup callbacks, and pick reads.
+    ///
+    /// For `Tx`-less handlers such as [`El::on_edit`], [`El::on_press`], and [`El::on_hover`],
+    /// mark the element (or its enclosing subtree) with [`El::local_only`]`(true)`.
+    pub fn local_only(&mut self) {
+        self.local_only = true;
+    }
+
+    /// Whether this transaction's changes stay local to the active window (either `live_only` or
+    /// `local_only`) and should not bump the shared revision or wake peer windows.
+    #[inline]
+    pub(crate) fn stays_local(&self) -> bool {
+        self.live_only || self.local_only
+    }
+
+    /// A handler that declined its event (`taken` false) takes back its `live_only` and
+    /// `local_only`.
     pub(crate) fn took(taken: bool, tx: &mut Tx) -> bool {
-        if !taken { tx.live_only = false; }
+        if !taken {
+            tx.live_only = false;
+            tx.local_only = false;
+        }
         taken
     }
 
@@ -478,8 +601,27 @@ impl Tx {
         self.commit = Commit::Settle;
     }
 
+    /// Apply this change with no animation and land every running track without re-pinning
+    /// scrolled-up stick-to-bottom viewports to their end (returning to a scrolled-up session).
+    pub fn settle_keep_scroll(&mut self) {
+        self.commit = Commit::SettleKeepScroll;
+    }
+
     /// Animate this change's colours with `spring` (a theme change uses `tok::motion::CALM`).
     pub fn color_motion(&mut self, spring: Spring) {
         self.color_motion = Some(spring);
+    }
+
+    /// Whether an in-app payload drag session is currently active in this process.
+    #[inline]
+    pub fn is_app_dragging(&self) -> bool {
+        crate::app_drag::is_globally_active()
+    }
+
+    /// Read-only snapshot of the currently active in-app payload drag session (including the
+    /// pointer's current position in this window's logical points, when inside the window).
+    #[inline]
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
+        crate::app_drag::active_info_at(self.cold().and_then(|cold| cold.app_drag_pointer))
     }
 }

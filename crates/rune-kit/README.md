@@ -13,7 +13,8 @@ Try every component live in your browser at [anoma.ly/rune/components/](https://
 | Crate | Holds | Brand-specific? |
 |---|---|---|
 | `crates/rune` | Elements, layout, renderer, `Theme::from_json`, box shadows, gradients, `El::anchored` overlays. | No |
-| `crates/rune-kit` | `Kit` token schema (`Palette`, `Elevation`, `Type`, `Radius`, `Motion`, `Glyphs`, `Metrics`), components, and `Kit::neutral`. | No |
+| `crates/rune-kit-core` | Canonical `Kit` token schema (`Palette`, `Elevation`, `Type`, `Radius`, `Motion`, `Glyphs`, `Metrics`), core components, `Kit::neutral`, and opt-in per-widget features (`ansi-log`, `chart`, `code-editor`, `media-viewer`, `node-graph`, `number-pad`, `sortable`, `swipe-row`, `timeline`, `wheel-picker`, `zoom-pan`, or the umbrella `studio` bundle). | No |
+| `crates/rune-kit` | 100%-compatible re-export facade over `rune-kit-core` with `studio` always enabled. | No |
 | `themes/opencode` (`rune-theme-opencode`) | OpenCode's resolved light/dark theme tokens (`assets/theme.json`), fonts, icons, and `Kit` mapping. | Yes (only here) |
 | `examples/kit-gallery` | One scene per story ID (`--kit neutral` renders on `Kit::neutral`). | Uses the theme |
 
@@ -49,20 +50,25 @@ rune_kit::root(body, layer)
 See rustdoc on each builder and `examples/kit-gallery` for every option and scene.
 
 - **Controls & indicators:** `Button` (10 variants × 5 `ControlSize`s, optional `.rolling(key)`
-  and inline `.shortcut(..)`), `IconButton`, `Switch` (compact, standard, `.flat()`),
-  `SegmentedControl` (icons, badges, `.as_tabs()`), `Checkbox`, `RadioGroup`/`RadioItem`,
-  `Slider`, `ColorPicker`, `TimeField`, `DateTimeField`, `TabStrip` (with `TabGroup` drag reorder
-  and tear-out), `LineChart`, `BarChart`, `Badge`, `Keybind`, `Divider`, `Card`, `Accordion`,
-  `Collapsible`, `Spinner`, `Loader`, `Progress`, `ProgressCircle`, and `ScrollBarStyle`
+  and inline `.shortcut(..)`), `IconButton`, `Link` (standalone inline `role("link")` with
+  `LinkVariant`, `LinkUnderline`, icons, `href`, and `on_press`), `Switch` (compact, standard, `.flat()`),
+  `SegmentedControl` (icons, badges, `.as_tabs()`, `.scrolls(..)`), `Checkbox`, `RadioGroup`/`RadioItem`,
+  `Slider`, `RangeSlider`, `ColorPicker`, `TimeField`, `DateTimeField`, `TabStrip` (with `TabGroup` drag reorder,
+  tear-out, and `TabStrip::title_floor` at large text), `ScrollOverflow` (edge chevrons that page a sideways
+  scroll viewport), `LineChart`, `BarChart`, `Badge`, `Keybind`, `Divider`, `Card`, `Callout`
+  (semantic `Info`/`Warning`/`Danger`/`Success`/`Neutral` banners), `Accordion`,
+  `Collapsible`, `Spinner`, `Loader`, `Progress`, `ProgressCircle`, `Skeleton`, and `ScrollBarStyle`
   (`.scroll_bar(&k)`, `.scroll_bars_xy(&k)`, `windows` preset, and `row_pitch` with zero view
   commits per scroll frame).
 - **Text inputs & forms:** `TextInput` and `TextArea` wrap `rune::TextEdit` (single-line,
   auto-growing, or scrolling; rich `Mark`s, `Mark::Pill` chips, line fills, `.plain()` composer
   mode, `.read_only(true)`, and `on_change` / `on_submit` / `on_blur` hooks; see
-  [`crates/rune-kit/examples/rich_editor.rs`](examples/rich_editor.rs)). Wrap inputs or `Select` in `Field` for a
-  visible label and wrapped `.prefix()` / `.suffix()` help or validation text (passing `.label(..)`
+  [`crates/rune-kit/examples/rich_editor.rs`](examples/rich_editor.rs)). Multi-line layout does
+  not imply newline insertion on Return: `TextArea` defaults to submit-on-Return for chat
+  composers, so document editors should opt in with `.return_inserts_newline(true)`. Wrap inputs or `Select` in `Field` for a
+  visible label, wrapped `.prefix()` / `.suffix()` help text, and assertive `.error()` / `.error_opt()` validation messages (passing `.label(..)`
   on the inner editor for screen readers; prefer `Field` + `TextInput` over legacy `TextField`).
-- **Overlays & menus:** `Dialog`, `Popover`, `HoverCard` (all 12 Floating UI `Placement`s),
+- **Overlays & menus:** `Dialog` (modal or non-modal, pinned footer band, draggable header, and corner resizing), `Popover`, `HoverCard` (all 12 Floating UI `Placement`s),
   `Select`, `Combobox` / `PopupList` (virtualized fuzzy-filtered listboxes), `Menu` and
   `context_menu` (checkbox/radio items, nested `on_submenu` WAI-ARIA navigation, viewport-clamped
   scrolling, `Menu::from_popup_menu`), `Tooltip`, and `Toast` / `ToastRegion`.
@@ -82,8 +88,9 @@ See rustdoc on each builder and `examples/kit-gallery` for every option and scen
   sideways arrow keys, `frozen_columns`, and `virtual_columns` across 100k+ rows (`--example table`).
 - **Markdown (feature `markdown`):** streaming-friendly CommonMark + GFM tables (`Markdown::new`),
   cross-block `selectable(true)` copy, `markdown::find` byte-range highlights, `MissingImage`
-  fallback modes, `diff` fences, 80-language build-time syntax highlighting via `rune_kit::syntax`
-  (`rune-highlights`), and 17 native diagram types via `mermaid` fences (feature `mermaid`,
+  fallback modes, `diff` fences, optional 80-language build-time syntax highlighting via
+  `rune_kit::syntax` (default feature `syntax`, `rune-highlights`), and 17 native diagram types via
+  `mermaid` fences (feature `mermaid`,
   `rune-mermaid`).
 - **Diff (`rune_kit::diff`):** `diff::parse` and `FileDiff::from_texts` feed a virtualized
   `DiffView` supporting unified and split modes (wrapped via `set_wrap(true)` or unwrapped with

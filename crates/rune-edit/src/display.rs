@@ -4,6 +4,29 @@
 use super::*;
 use rune_text::Span;
 
+struct LineCursor<'a> {
+    bytes: &'a [u8],
+    byte: usize,
+    line: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { bytes: text.as_bytes(), byte: 0, line: 0 }
+    }
+
+    fn line_of_byte(&mut self, byte: usize) -> usize {
+        let target = byte.min(self.bytes.len());
+        if target >= self.byte {
+            self.line += count_newlines(&self.bytes[self.byte..target]);
+        } else {
+            self.line = count_newlines(&self.bytes[..target]);
+        }
+        self.byte = target;
+        self.line
+    }
+}
+
 impl TextEdit {
     /// Map a model byte range `start..end` (in `self.text`) onto `self.display().0` byte ranges,
     /// shifting or splitting around any active IME `preedit` splice.
@@ -18,7 +41,7 @@ impl TextEdit {
             return Vec::new();
         }
         if self.has_display_transforms() {
-            return self.display_map().map_range(s, e);
+            return self.display_map_cow().map_range(s, e);
         }
         let Some((p, _)) = self.preedit() else {
             return vec![(s as u32, e as u32)];
@@ -31,7 +54,8 @@ impl TextEdit {
         } else if s >= b {
             vec![((s - del_len + ins_len) as u32, (e - del_len + ins_len) as u32)]
         } else {
-            let mut out = Vec::new();
+            // At most the part before the preedit and the part after it.
+            let mut out = Vec::with_capacity(2);
             if s < a {
                 out.push((s as u32, a as u32));
             }
@@ -68,7 +92,8 @@ impl TextEdit {
         } else {
             &self.text
         };
-        let display_blocks = self.display_blocks(disp_text);
+        let map = self.display_map_cow();
+        let display_blocks = self.display_blocks(disp_text, &map);
         let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
         let push_block_span = |line_idx: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
             if start >= end {
@@ -179,14 +204,14 @@ impl TextEdit {
         // Emit non-link marks (including `Mark::Color`) before `Mark::Link` so link colour
         // and underline always win over an overlapping `Mark::Color`.
         for m in self.marks.iter().filter(|m| !matches!(m.mark, Mark::Link(_))) {
-            for (ds, de) in self.map_range_to_display(m.start, m.end) {
+            Self::for_each_display_range(&self.text, &map, m.start, m.end, |ds, de| {
                 push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links);
-            }
+            });
         }
         for m in self.marks.iter().filter(|m| matches!(m.mark, Mark::Link(_))) {
-            for (ds, de) in self.map_range_to_display(m.start, m.end) {
+            Self::for_each_display_range(&self.text, &map, m.start, m.end, |ds, de| {
                 push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links);
-            }
+            });
         }
 
         // If IME preedit is active, style the preedit range with `self.active_marks()` (which
@@ -208,6 +233,45 @@ impl TextEdit {
         (spans, strikes, links, display_blocks)
     }
 
+    /// Map a model byte range `start..end` (in `self.text`) onto `self.display().0` byte ranges
+    /// using a pre-fetched `map` from [`Self::display_map_cow`], emitting each merged segment
+    /// without rebuilding the map or allocating a temporary `Vec`.
+    #[doc(hidden)]
+    pub fn for_each_display_range_in(
+        &self,
+        map: &DisplayMap,
+        start: usize,
+        end: usize,
+        emit: impl FnMut(u32, u32),
+    ) {
+        if self.is_masked() {
+            return;
+        }
+        Self::for_each_display_range(&self.text, map, start, end, emit);
+    }
+
+    fn for_each_display_range(
+        text: &str,
+        map: &DisplayMap,
+        start: usize,
+        end: usize,
+        mut emit: impl FnMut(u32, u32),
+    ) {
+        if start >= end {
+            return;
+        }
+        let s = Self::clamp_char_boundary(text, start);
+        let e = Self::clamp_char_boundary(text, end);
+        if s >= e {
+            return;
+        }
+        if map.is_identity() {
+            emit(s as u32, e as u32);
+        } else {
+            map.for_each_mapped_range(s, e, emit);
+        }
+    }
+
     /// Each [`Mark::Pill`]'s byte range in `self.display().0`, with its id.
     #[doc(hidden)]
     pub fn display_pills(&self) -> Vec<(u32, u32, &str)> {
@@ -227,47 +291,53 @@ impl TextEdit {
                 })
                 .collect();
         }
+        let map = self.display_map_cow();
+        let t = &self.text;
         self.marks
             .iter()
             .filter_map(|m| {
                 let id = m.mark.pill_id()?;
-                match self.map_range_to_display(m.start, m.end)[..] {
-                    [(s, e)] if (e - s) as usize == m.end - m.start => Some((s, e, id)),
+                let s = Self::clamp_char_boundary(t, m.start);
+                let e = Self::clamp_char_boundary(t, m.end);
+                if s >= e {
+                    return None;
+                }
+                match map.map_range(s, e)[..] {
+                    [(ds, de)] if (de - ds) as usize == m.end - m.start => Some((ds, de, id)),
                     _ => None,
                 }
             })
             .collect()
     }
 
-    fn display_blocks(&self, disp_text: &str) -> Vec<Block> {
+    fn display_blocks(&self, disp_text: &str, map: &DisplayMap) -> Vec<Block> {
         let line_count = 1 + count_newlines(disp_text.as_bytes());
         if self.blocks.is_empty() {
             return vec![Block::Paragraph; line_count];
         }
         if self.has_display_transforms() {
-            let map = self.display_map();
             let mut out = Vec::with_capacity(line_count);
             let mut line_start = 0usize;
+            let mut cursor = LineCursor::new(&self.text);
             for (i, b) in disp_text.bytes().enumerate() {
                 if b == b'\n' {
-                    let ml = self.line_of_byte(map.display_to_model(line_start));
-                    out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+                    let ml = cursor.line_of_byte(map.display_to_model(line_start));
+                    out.push(self.blocks.get(ml));
                     line_start = i + 1;
                 }
             }
-            let ml = self.line_of_byte(map.display_to_model(line_start));
-            out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+            let ml = cursor.line_of_byte(map.display_to_model(line_start));
+            out.push(self.blocks.get(ml));
             return out;
         }
         if self.preedit().is_none() {
-            let mut out = self.blocks.clone();
-            out.resize(line_count, Block::Paragraph);
-            return out;
+            return self.blocks.to_dense(line_count);
         }
         let (a, b) = self.range();
         let line_a = self.line_of_byte(a);
         let line_b = self.line_of_byte(b);
-        let mut out = self.blocks.clone();
+        let model_lines = 1 + count_newlines(self.text.as_bytes());
+        let mut out = self.blocks.to_dense(model_lines);
         if line_b > line_a && line_b < out.len() {
             out.drain(line_a + 1..=line_b);
         }
@@ -275,20 +345,71 @@ impl TextEdit {
         out
     }
 
+    /// Remaps committed per-source-line entries onto `self.display().0` paragraphs across active
+    /// IME preedit (spanning or inserting newlines) and display transforms (`conceal` /
+    /// `replace_range`) without shifting later untouched lines onto wrong indices.
+    ///
+    /// Returns an empty `Vec` when `items` is empty or the field is secure.
+    #[doc(hidden)]
+    pub fn remap_lines<T: Copy>(&self, items: &[T], default: T) -> Vec<T> {
+        if items.is_empty() || self.secure {
+            return Vec::new();
+        }
+        if self.has_display_transforms() {
+            let (disp_text, _) = self.display();
+            let map = self.display_map_cow();
+            let line_count = 1 + count_newlines(disp_text.as_bytes());
+            let mut out = Vec::with_capacity(line_count);
+            let mut line_start = 0usize;
+            let mut cursor = LineCursor::new(&self.text);
+            for (i, b) in disp_text.bytes().enumerate() {
+                if b == b'\n' {
+                    let ml = cursor.line_of_byte(map.display_to_model(line_start));
+                    out.push(items.get(ml).copied().unwrap_or(default));
+                    line_start = i + 1;
+                }
+            }
+            let ml = cursor.line_of_byte(map.display_to_model(line_start));
+            out.push(items.get(ml).copied().unwrap_or(default));
+            return out;
+        }
+        let Some((pre, _)) = self.preedit() else {
+            return items.to_vec();
+        };
+        let (a, b) = self.range();
+        let line_a = self.line_of_byte(a);
+        let line_b = self.line_of_byte(b);
+        let pre_newlines = count_newlines(pre.as_bytes());
+        let removed = line_b.saturating_sub(line_a) + 1;
+        let inserted = 1 + pre_newlines;
+        if removed == inserted || line_a >= items.len() {
+            return items.to_vec();
+        }
+        let base = items[line_a];
+        let suffix_start = line_b + 1;
+        let suffix = items.get(suffix_start..).unwrap_or(&[]);
+        let mut out = Vec::with_capacity(line_a + inserted + suffix.len());
+        out.extend_from_slice(&items[..=line_a]);
+        out.resize(line_a + inserted, base);
+        out.extend_from_slice(suffix);
+        out
+    }
+
     /// Soft-break line indices mapped into `self.display().0` when whole lines are concealed.
     #[doc(hidden)]
     pub fn display_soft_breaks(&self) -> Vec<u32> {
         if self.soft_breaks.is_empty() || !self.has_display_transforms() {
-            return self.soft_breaks.clone();
+            return self.soft_breaks.to_vec();
         }
         let (disp_text, _) = self.display();
-        let map = self.display_map();
-        let mut out = Vec::new();
+        let map = self.display_map_cow();
+        let mut out = Vec::with_capacity(self.soft_breaks.len());
         let mut line_idx = 0u32;
+        let mut cursor = LineCursor::new(&self.text);
         for (i, b) in disp_text.bytes().enumerate() {
             if b == b'\n' {
                 line_idx += 1;
-                let ml = self.line_of_byte(map.display_to_model(i + 1)) as u32;
+                let ml = cursor.line_of_byte(map.display_to_model(i + 1)) as u32;
                 if self.soft_breaks.binary_search(&ml).is_ok() {
                     out.push(line_idx);
                 }
@@ -327,6 +448,16 @@ impl TextEdit {
         if cur < end {
             out.push_str(&self.text[cur..end]);
         }
+    }
+
+    /// Whether [`Self::display`] returns a verbatim copy of `self.text` (non-secure, no active
+    /// display transforms, and no active IME preedit).
+    ///
+    /// Always `false` for secure fields (including revealed ones) so secrets stay on the
+    /// separately audited owned display path.
+    #[inline]
+    pub fn is_direct_display(&self) -> bool {
+        !self.secure && !self.has_display_transforms() && self.preedit().is_none()
     }
 
     /// The text to lay out: committed text with any concealed ranges omitted, replacement ranges

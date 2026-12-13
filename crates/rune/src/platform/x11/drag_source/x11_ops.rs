@@ -4,27 +4,29 @@
 
 #![allow(unsafe_code)]
 
+mod grab;
+
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use x11rb::connection::{Connection, RequestConnection};
+use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, GrabStatus, KeyButMask,
-    MapState, PropMode, WindowClass,
+    AtomEnum, ConnectionExt as _, EventMask, KeyButMask, MapState, PropMode,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::icon::PreparedX11Icon;
 use super::icon::window::DragIconWindow;
 use super::machine::TargetInfo;
-use super::protocol::{XdndAction, XdndAtoms, parse_xdnd_aware_version};
+use super::protocol::{XdndAtoms, parse_xds_destination, parse_xdnd_aware_version};
 use crate::Mods;
 use crate::platform::wayland::pipe::timeout_ms;
+
+pub(super) use grab::setup_session;
 
 const XK_ESCAPE: u32 = 0xFF1B;
 const MAX_TREE_DEPTH: usize = 64;
@@ -291,12 +293,20 @@ fn read_aware_version(conn: &RustConnection, window: u32, aware_atom: u32) -> Op
     parse_xdnd_aware_version(&vals)
 }
 
+pub(super) struct XdsState {
+    pub(super) xds_atom: u32,
+    pub(super) text_plain_atom: u32,
+    pub(super) promise: crate::drag_out::PromisedFile,
+}
+
 pub(super) struct SessionSetup {
     pub(super) conn: RustConnection,
     pub(super) root: u32,
     pub(super) source_window: u32,
     pub(super) atoms: XdndAtoms,
     pub(super) offers: Vec<(u32, Arc<[u8]>)>,
+    pub(super) lazy_offers: Vec<(u32, crate::platform::wayland::drag_source::mime::LazyPayload)>,
+    pub(super) xds: Option<XdsState>,
     pub(super) timestamp: u32,
     pub(super) max_direct_bytes: usize,
     pub(super) escape_keycode: Option<u8>,
@@ -307,6 +317,7 @@ pub(super) struct SessionSetup {
 pub(super) fn cleanup_setup(setup: SessionSetup) {
     setup.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
     setup.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+    setup.conn.unmap_window(setup.source_window).ok();
     if let Some(icon) = setup.icon_window {
         icon.destroy(&setup.conn);
     }
@@ -314,161 +325,53 @@ pub(super) fn cleanup_setup(setup: SessionSetup) {
     setup.conn.flush().ok();
 }
 
-pub(super) fn setup_session(
-    window: &winit::window::Window,
-    _origin_window: u32,
-    screen_hint: Option<usize>,
-    offered_ops: crate::drag_out::DragOperations,
-    offers_raw: &[crate::platform::wayland::drag_source::mime::OfferedMime],
-    icon: Option<&PreparedX11Icon>,
-) -> Option<SessionSetup> {
-    let (conn, default_screen) = x11rb::connect(None).ok()?;
-    let screen_index = screen_hint
-        .filter(|&s| s < conn.setup().roots.len())
-        .unwrap_or(default_screen);
-    let screen = conn.setup().roots.get(screen_index)?;
-    let root = screen.root;
-    let root_depth = screen.root_depth;
-    let root_visual = screen.root_visual;
-
-    let atoms = intern_xdnd_atoms(&conn)?;
-
-    // Intern all offered MIME/target atoms in one pipelined batch.
-    let offer_cookies: Vec<_> = offers_raw
-        .iter()
-        .map(|o| conn.intern_atom(false, o.mime.as_bytes()))
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let mut offers = Vec::with_capacity(offers_raw.len());
-    for (cookie, offer) in offer_cookies.into_iter().zip(offers_raw.iter()) {
-        let atom = cookie.reply().ok()?.atom;
-        if atom != 0 && !offers.iter().any(|(a, _)| *a == atom) {
-            offers.push((atom, offer.bytes.clone()));
-        }
+/// Handles an XDS (`XdndDirectSave0`) `SelectionRequest` off the UI thread.
+///
+/// Returns `true` if `sr` targeted XDS and a reply (`"S"` success, `"E"` error, or `"F"` fallback)
+/// was sent, `false` otherwise.
+pub(super) fn handle_xds_selection(
+    setup: &SessionSetup,
+    sr: &x11rb::protocol::xproto::SelectionRequestEvent,
+) -> bool {
+    let Some(xds) = &setup.xds else { return false };
+    if sr.selection != setup.atoms.selection || sr.target != xds.xds_atom {
+        return false;
     }
-    if offers.is_empty() {
-        return None;
-    }
-
-    // Create dedicated unmapped source window owning XdndSelection and receiving XDND replies.
-    let source_window = conn.generate_id().ok()?;
-    let aux = CreateWindowAux::new()
-        .override_redirect(1)
-        .event_mask(EventMask::PROPERTY_CHANGE | EventMask::KEY_PRESS | EventMask::KEY_RELEASE);
-    conn.create_window(
-        root_depth,
-        source_window,
-        root,
-        -100,
-        -100,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_OUTPUT,
-        root_visual,
-        &aux,
-    )
-    .ok()?;
-
-    // Write XdndTypeList, XdndActionList, and XdndActionDescription onto source_window.
-    let type_atoms: Vec<u32> = offers.iter().map(|(a, _)| *a).collect();
-    conn.change_property32(
-        PropMode::REPLACE,
-        source_window,
-        atoms.type_list,
-        AtomEnum::ATOM,
-        &type_atoms,
-    ).ok();
-    let (action_atoms, action_desc) = XdndAction::action_list(offered_ops, &atoms);
-    if !action_atoms.is_empty() {
-        conn.change_property32(
-            PropMode::REPLACE,
-            source_window,
-            atoms.action_list,
-            AtomEnum::ATOM,
-            &action_atoms,
-        ).ok();
-        conn.change_property8(
-            PropMode::REPLACE,
-            source_window,
-            atoms.action_description,
-            AtomEnum::STRING,
-            &action_desc,
-        ).ok();
-    }
-
-    let timestamp = acquire_timestamp(&conn, source_window, atoms.timestamp);
-
-    // Claim XdndSelection ownership and verify per ICCCM.
-    conn.set_selection_owner(source_window, atoms.selection, timestamp).ok()?;
-    let owner = conn.get_selection_owner(atoms.selection).ok()?.reply().ok()?.owner;
-    if owner != source_window {
-        conn.destroy_window(source_window).ok();
-        conn.flush().ok();
-        return None;
-    }
-
-    // Release winit's implicit ButtonPress pointer grab on the UI thread before our private
-    // connection grabs the pointer (otherwise GrabPointer fails with AlreadyGrabbed).
-    ungrab_winit_pointer(window);
-
-    let grab = conn
-        .grab_pointer(
-            false,
-            source_window,
-            EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE | EventMask::BUTTON_PRESS,
-            GrabMode::ASYNC,
-            GrabMode::ASYNC,
-            x11rb::NONE,
-            x11rb::NONE,
-            x11rb::CURRENT_TIME,
-        )
-        .ok()?
-        .reply()
-        .ok()?;
-    if grab.status != GrabStatus::SUCCESS {
-        conn.destroy_window(source_window).ok();
-        conn.flush().ok();
-        return None;
-    }
-
-    // Best-effort keyboard grab for Escape cancellation and modifier updates.
-    conn.grab_keyboard(
-        false,
-        source_window,
-        x11rb::CURRENT_TIME,
-        GrabMode::ASYNC,
-        GrabMode::ASYNC,
-    ).ok();
-
-    // Confirm primary button is still pressed; if already released during handoff, cancel cleanly.
-    let ptr = conn.query_pointer(root).ok()?.reply().ok()?;
-    if !ptr.mask.contains(KeyButMask::BUTTON1) {
-        conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-        conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
-        conn.destroy_window(source_window).ok();
-        conn.flush().ok();
-        return None;
-    }
-
-    let escape_keycode = find_escape_keycode(&conn);
-    let icon_window = icon.and_then(|img| {
-        DragIconWindow::create(&conn, screen_index, img, ptr.root_x, ptr.root_y)
-    });
-    let max_direct_bytes = (conn.maximum_request_bytes() / 4).clamp(4096, 262_144);
-    conn.flush().ok();
-
-    Some(SessionSetup {
-        conn,
-        root,
-        source_window,
-        atoms,
-        offers,
-        timestamp,
-        max_direct_bytes,
-        escape_keycode,
-        icon_window,
-        initial_pointer: (ptr.root_x, ptr.root_y, mods_from_mask(ptr.mask)),
-    })
+    let dest_prop = if sr.property == x11rb::NONE { sr.target } else { sr.property };
+    let status: u8 = setup
+        .conn
+        .get_property(false, setup.source_window, xds.xds_atom, AtomEnum::ANY, 0, 1024)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|reply| parse_xds_destination(&reply.value))
+        .map_or(b'F', |dest| match xds.promise.fulfill_to(&dest) {
+            Ok(()) => b'S',
+            Err(_) => b'E',
+        });
+    let write_ok = setup
+        .conn
+        .change_property8(PropMode::REPLACE, sr.requestor, dest_prop, xds.text_plain_atom, &[status])
+        .is_ok();
+    let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+        response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+        sequence: 0,
+        time: sr.time,
+        requestor: sr.requestor,
+        selection: sr.selection,
+        target: sr.target,
+        property: if write_ok { dest_prop } else { x11rb::NONE },
+    };
+    setup.conn.send_event(false, sr.requestor, EventMask::NO_EVENT, notify).ok();
+    setup.conn.flush().ok();
+    true
 }
 
+/// If `target_atom` corresponds to a lazy promised-file offer, resolves its bytes now and returns
+/// `Some(resolved)`; returns `None` for eager offers.
+pub(super) fn resolve_lazy_offer(
+    setup: &SessionSetup,
+    target_atom: u32,
+) -> Option<Option<Arc<[u8]>>> {
+    let (_, producer) = setup.lazy_offers.iter().find(|(a, _)| *a == target_atom)?;
+    Some(producer.resolve())
+}

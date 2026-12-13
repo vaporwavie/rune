@@ -48,7 +48,16 @@ fn native_urls_name_files_and_refuse_the_network() {
         assert_eq!(file_path("FILE://localhost/tmp/x.png").unwrap(), std::path::PathBuf::from("/tmp/x.png"));
     }
     assert_eq!(file_path(r"C:\art\x.png").unwrap(), std::path::PathBuf::from(r"C:\art\x.png"), "a drive letter isn't a scheme");
-    for url in ["https://example.com/a.png", "data:image/png;base64,AAAA", "file:relative.png", "file:///bad%zz.png"] {
+    for url in [
+        "https://example.com/a.png",
+        "data:image/png;base64,AAAA",
+        "file:relative.png",
+        "file:///bad%zz.png",
+        r"\\host\share\a.png",
+        "file:////host/share/a.png",
+        r"\\.\NUL",
+        r"\\?\C:\a.png",
+    ] {
         assert!(file_path(url).is_err(), "{url}");
     }
 }
@@ -91,13 +100,15 @@ fn a_source_set_loads_the_narrowest_wide_enough_and_keeps_every_size() {
 fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     let image_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-image/Cargo.toml");
+    let image_default = feature_list(&image_manifest, "default")
+        .expect("rune-image manifest must declare a default feature");
     assert!(
-        image_manifest.contains(r#"default = ["png", "svg"]"#),
-        "rune-image must enable png by default"
+        image_default.contains(&"png") && image_default.contains(&"svg"),
+        "rune-image must enable png and svg by default, got {image_default:?}"
     );
     assert!(
-        image_manifest.contains(r#"png = ["dep:image", "dep:moxcms"]"#),
-        "rune-image png feature must gate optional wasm32 image and moxcms dependencies"
+        image_manifest.contains(r#"png = ["dep:image", "dep:moxcms", "dep:png"]"#),
+        "rune-image png feature must gate optional wasm32 image, moxcms, and png dependencies"
     );
     assert!(
         image_manifest.contains(r#"image = { workspace = true, features = ["png"], optional = true }"#),
@@ -106,6 +117,10 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     assert!(
         image_manifest.contains(r#"moxcms = { workspace = true, optional = true }"#),
         "rune-image wasm32 moxcms dependency must be optional"
+    );
+    assert!(
+        image_manifest.contains(r#"png = { workspace = true, optional = true }"#),
+        "rune-image wasm32 png dependency must be optional"
     );
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
@@ -121,6 +136,11 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         rune_manifest.contains(r#"png = { workspace = true, optional = true }"#),
         "rune wasm32 png dependency must be optional"
     );
+
+    let image_jxl = feature_list(&image_manifest, "jxl").expect("rune-image manifest must declare a jxl feature");
+    assert_eq!(image_jxl, vec!["dep:jxl-oxide"]);
+    let rune_jxl = feature_list(&rune_manifest, "jxl").expect("rune manifest must declare a jxl feature");
+    assert_eq!(rune_jxl, vec!["rune-image/jxl"]);
 }
 
 fn feature_list<'a>(manifest: &'a str, feature: &str) -> Option<Vec<&'a str>> {
@@ -224,7 +244,7 @@ fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
     use crate::pixels::{ImageAtlas, Pixels};
 
     let solid = |rgba: [u8; 4]| mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips;
-    let frame0_bytes: usize = solid([255, 0, 0, 255]).iter().map(|m| m.pixels.len()).sum();
+    let frame0_bytes: usize = solid([255, 0, 0, 255]).materialized_bytes();
 
     // Infinite loop: frame 0 has 10 ms delay (clamped to 100 ms), frame 1 has 250 ms delay.
     let mut builder = BrowserAnimationBuilder::new(2, f64::INFINITY, ImageLimits::new(), None);
@@ -244,17 +264,17 @@ fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
     let (p0, next0) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.0)).unwrap();
     assert!((next0.unwrap() - 0.1).abs() < 1e-6, "10 ms delay clamps to 100 ms: {next0:?}");
     let page = &atlas.pages[p0.page];
-    let px0 = &page.data[0..4];
+    let px0 = &page.data()[0..4];
     assert_eq!(px0, &[255, 0, 0, 255], "t=0 draws frame 0 (red)");
 
     let (p1, next1) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.1)).unwrap();
     assert!((next1.unwrap() - 0.35).abs() < 1e-6, "frame 1 ends at 0.35 s: {next1:?}");
-    let px1 = &atlas.pages[p1.page].data[0..4];
+    let px1 = &atlas.pages[p1.page].data()[0..4];
     assert_eq!(px1, &[0, 0, 255, 255], "t=0.1 draws frame 1 (blue)");
 
     let (p2, next2) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.35)).unwrap();
     assert!((next2.unwrap() - 0.45).abs() < 1e-6, "infinite loop wraps back to frame 0");
-    assert_eq!(&atlas.pages[p2.page].data[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&atlas.pages[p2.page].data()[0..4], &[255, 0, 0, 255]);
 
     // Finite repetitionCount = 0.0 plays once and stops on frame 1 with next == None.
     let mut once = BrowserAnimationBuilder::new(2, 0.0, ImageLimits::new(), None);
@@ -270,7 +290,7 @@ fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
     assert!(n0.is_some());
     let (done, n_done) = once_atlas.place_at(&once_pixels, [4.0, 4.0], Some(0.2)).unwrap();
     assert_eq!(n_done, None, "repetitionCount = 0 must stop after 1 play");
-    assert_eq!(&once_atlas.pages[done.page].data[0..4], &[0, 0, 255, 255]);
+    assert_eq!(&once_atlas.pages[done.page].data()[0..4], &[0, 0, 255, 255]);
 }
 
 #[test]
@@ -282,7 +302,7 @@ fn browser_animation_builder_enforces_limits_budget_fallback_and_dimension_consi
 
     // Tight max_alloc fits frame 0 (16*8*4 = 512) but not 2 frames (2 * 16*8*16/3 = 1365).
     let tight = ImageLimits::new().with_max_alloc(1024);
-    let frame0_bytes: usize = solid([255, 0, 0, 255]).iter().map(|m| m.pixels.len()).sum();
+    let frame0_bytes: usize = solid([255, 0, 0, 255]).materialized_bytes();
     let mut capped = BrowserAnimationBuilder::new(3, f64::INFINITY, tight, None);
     assert_eq!(capped.check_frame(16, 8).unwrap(), BrowserFrameStep::Continue);
     assert_eq!(capped.push_frame(100_000.0, solid([255, 0, 0, 255])), BrowserFrameStep::FallBackToStill);
@@ -310,4 +330,30 @@ fn browser_animation_builder_enforces_limits_budget_fallback_and_dimension_consi
     assert_eq!(scaled.check_frame(64, 32).unwrap(), BrowserFrameStep::Continue);
     assert_eq!(scaled.push_frame(100_000.0, solid([0, 255, 0, 255])), BrowserFrameStep::Continue);
     assert!(scaled.finish().unwrap().motion.is_some());
+
+    // first_frame_only disables browser animation on both unscaled and scaled loads, taking
+    // precedence over stream_animations_over, and stops BrowserAnimationBuilder after frame 0.
+    use crate::animated::web::allow_browser_animation;
+    let def = ImageLimits::new();
+    let stream = ImageLimits::new().with_stream_animations_over(0);
+    let first = ImageLimits::new().with_first_frame_only(true);
+    let both = stream.with_first_frame_only(true);
+    assert!(allow_browser_animation(None, def));
+    assert!(allow_browser_animation(None, stream));
+    assert!(!allow_browser_animation(None, first));
+    assert!(!allow_browser_animation(None, both));
+    assert!(!allow_browser_animation(Some(64), def));
+    assert!(allow_browser_animation(Some(64), stream));
+    assert!(!allow_browser_animation(Some(64), first));
+    assert!(!allow_browser_animation(Some(64), both));
+
+    let mut first_builder = BrowserAnimationBuilder::new(3, f64::INFINITY, first, None);
+    assert_eq!(first_builder.check_frame(16, 8).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(
+        first_builder.push_frame(100_000.0, solid([255, 0, 0, 255])),
+        BrowserFrameStep::FallBackToStill,
+    );
+    let first_only = first_builder.finish().unwrap();
+    assert!(first_only.motion.is_none());
+    assert_eq!(first_only.decoded_bytes(), frame0_bytes);
 }

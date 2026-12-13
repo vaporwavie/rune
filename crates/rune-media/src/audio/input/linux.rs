@@ -1,136 +1,44 @@
-//! Linux runtime-`dlopen` audio input device enumeration (ALSA `snd_device_name_hint`) and
-//! live `f32` PCM capture (PulseAudio `PA_STREAM_RECORD` with ALSA `SND_PCM_STREAM_CAPTURE`
-//! fallback). Neither library is linked at build time.
+//! Linux runtime-`dlopen` audio input device enumeration (PulseAudio / PipeWire `libpulse.so.0`
+//! introspection with ALSA `snd_device_name_hint` fallback) and live `f32` PCM capture
+//! (PulseAudio `PA_STREAM_RECORD` with ALSA `SND_PCM_STREAM_CAPTURE` fallback). Shares the
+//! process-wide `PulseFns` and `AlsaFns` tables in `crate::audio::linux`.
 
 #![allow(unsafe_code)]
 
+use super::linux_sources::{
+    AlsaHintRecord, PulseOpenError, build_alsa_devices, classify_open_failure, pulse_device_param,
+    resolved_pulse_device_id, select_linux_devices,
+};
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
-use crate::audio::linux::{dlopen_library, dlsym_fn, sanitize_c_string};
-use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
-use std::sync::{Arc, OnceLock};
+use crate::audio::linux::{
+    AlsaFns, PA_SAMPLE_FLOAT32LE, PA_STREAM_RECORD, PaBufferAttr, PaSampleSpec, PulseFns,
+    SND_PCM_ACCESS_RW_INTERLEAVED, SND_PCM_FORMAT_FLOAT_LE, SND_PCM_STREAM_CAPTURE, alsa_error,
+    alsa_fns, pa_error, pulse_fns, sanitize_c_string,
+};
+use introspect::{query_pulse_default_source, query_pulse_sources};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
-const PA_STREAM_RECORD: c_int = 2;
-const PA_SAMPLE_FLOAT32LE: c_int = 5;
-const SND_PCM_STREAM_CAPTURE: c_int = 1;
-const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
-const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+mod introspect;
+
+#[cfg(test)]
+pub(super) use introspect::{
+    PA_CONTEXT_FAILED, PA_CONTEXT_READY, PA_OPERATION_CANCELLED, PA_OPERATION_RUNNING, PaCVolume,
+    PaChannelMap, PaServerInfo, PaServerInfoCb, PaSourceInfo, PaSourceInfoCb, PulseIntrospectFns,
+    query_pulse_with_api,
+};
+
 const ALSA_CAPTURE_LATENCY_US: c_uint = 40_000;
 
-#[repr(C)]
-struct PaSampleSpec {
-    format: c_int,
-    rate: u32,
-    channels: u8,
-}
-
-#[repr(C)]
-struct PaBufferAttr {
-    maxlength: u32,
-    tlength: u32,
-    prebuf: u32,
-    minreq: u32,
-    fragsize: u32,
-}
-
-type PaSimpleNew = unsafe extern "C" fn(
-    server: *const c_char,
-    name: *const c_char,
-    dir: c_int,
-    dev: *const c_char,
-    stream_name: *const c_char,
-    ss: *const PaSampleSpec,
-    map: *const c_void,
-    attr: *const PaBufferAttr,
-    error: *mut c_int,
-) -> *mut c_void;
-type PaSimpleRead =
-    unsafe extern "C" fn(s: *mut c_void, data: *mut c_void, bytes: usize, error: *mut c_int) -> c_int;
-type PaSimpleFree = unsafe extern "C" fn(s: *mut c_void);
-type PaStrerror = unsafe extern "C" fn(error: c_int) -> *const c_char;
-
-#[derive(Clone, Copy)]
-struct PulseCaptureApi {
-    new: PaSimpleNew,
-    read: PaSimpleRead,
-    free: PaSimpleFree,
-    strerror: PaStrerror,
-}
-
-type SndDeviceNameHint = unsafe extern "C" fn(card: c_int, iface: *const c_char, hints: *mut *mut *mut c_void) -> c_int;
-type SndDeviceNameFreeHint = unsafe extern "C" fn(hints: *mut *mut c_void) -> c_int;
-type SndDeviceNameGetHint = unsafe extern "C" fn(hint: *const c_void, id: *const c_char) -> *mut c_char;
-type SndPcmOpen = unsafe extern "C" fn(pcmp: *mut *mut c_void, name: *const c_char, stream: c_int, mode: c_int) -> c_int;
-type SndPcmClose = unsafe extern "C" fn(pcm: *mut c_void) -> c_int;
-type SndPcmSetParams = unsafe extern "C" fn(
-    pcm: *mut c_void,
-    format: c_int,
-    access: c_int,
-    channels: c_uint,
-    rate: c_uint,
-    soft_resample: c_int,
-    latency: c_uint,
-) -> c_int;
-type SndPcmReadi = unsafe extern "C" fn(pcm: *mut c_void, buffer: *mut c_void, size: c_ulong) -> c_long;
-type SndPcmRecover = unsafe extern "C" fn(pcm: *mut c_void, err: c_int, silent: c_int) -> c_int;
-type SndStrerror = unsafe extern "C" fn(errnum: c_int) -> *const c_char;
-
-#[derive(Clone, Copy)]
-struct AlsaCaptureApi {
-    name_hint: SndDeviceNameHint,
-    name_free_hint: SndDeviceNameFreeHint,
-    name_get_hint: SndDeviceNameGetHint,
-    open: SndPcmOpen,
-    close: SndPcmClose,
-    set_params: SndPcmSetParams,
-    readi: SndPcmReadi,
-    recover: SndPcmRecover,
-    strerror: SndStrerror,
-}
-
-fn load_pulse_api() -> Result<PulseCaptureApi, String> {
-    static API: OnceLock<Result<PulseCaptureApi, String>> = OnceLock::new();
-    API.get_or_init(|| {
-        let handle = dlopen_library(c"libpulse-simple.so.0")?;
-        // SAFETY: Symbols match `pulse/simple.h` and `pulse/error.h` C ABI.
-        unsafe {
-            Ok(PulseCaptureApi {
-                new: dlsym_fn(handle, c"pa_simple_new")?,
-                read: dlsym_fn(handle, c"pa_simple_read")?,
-                free: dlsym_fn(handle, c"pa_simple_free")?,
-                strerror: dlsym_fn(handle, c"pa_strerror")?,
-            })
-        }
-    })
-    .clone()
-}
-
-fn load_alsa_api() -> Result<AlsaCaptureApi, String> {
-    static API: OnceLock<Result<AlsaCaptureApi, String>> = OnceLock::new();
-    API.get_or_init(|| {
-        let handle = dlopen_library(c"libasound.so.2")?;
-        // SAFETY: Symbols match `alsa/control.h`, `alsa/pcm.h`, and `alsa/error.h` C ABI.
-        unsafe {
-            Ok(AlsaCaptureApi {
-                name_hint: dlsym_fn(handle, c"snd_device_name_hint")?,
-                name_free_hint: dlsym_fn(handle, c"snd_device_name_free_hint")?,
-                name_get_hint: dlsym_fn(handle, c"snd_device_name_get_hint")?,
-                open: dlsym_fn(handle, c"snd_pcm_open")?,
-                close: dlsym_fn(handle, c"snd_pcm_close")?,
-                set_params: dlsym_fn(handle, c"snd_pcm_set_params")?,
-                readi: dlsym_fn(handle, c"snd_pcm_readi")?,
-                recover: dlsym_fn(handle, c"snd_pcm_recover")?,
-                strerror: dlsym_fn(handle, c"snd_strerror")?,
-            })
-        }
-    })
-    .clone()
-}
-
-fn read_hint_string(api: AlsaCaptureApi, hint: *const c_void, field: &CStr) -> Option<String> {
+fn read_hint_string(
+    get_hint: unsafe extern "C" fn(*const c_void, *const c_char) -> *mut c_char,
+    hint: *const c_void,
+    field: &CStr,
+) -> Option<String> {
     // SAFETY: `hint` is a valid ALSA hint element; returned C string is freed via `libc::free`.
-    let ptr = unsafe { (api.name_get_hint)(hint, field.as_ptr()) };
+    let ptr = unsafe { get_hint(hint, field.as_ptr()) };
     if ptr.is_null() {
         return None;
     }
@@ -141,43 +49,42 @@ fn read_hint_string(api: AlsaCaptureApi, hint: *const c_void, field: &CStr) -> O
     Some(text)
 }
 
-pub(super) fn list_devices() -> Vec<AudioInputDevice> {
-    let Ok(api) = load_alsa_api() else {
+fn list_alsa_devices() -> Vec<AudioInputDevice> {
+    let Ok(api) = alsa_fns() else {
+        return Vec::new();
+    };
+    let (Some(name_hint), Some(free_hint), Some(get_hint)) =
+        (api.device_name_hint, api.free_hint, api.get_hint)
+    else {
         return Vec::new();
     };
     let mut hints: *mut *mut c_void = std::ptr::null_mut();
     // SAFETY: Queries ALSA PCM device hints across all cards (`-1`).
-    let rc = unsafe { (api.name_hint)(-1, c"pcm".as_ptr(), &mut hints) };
+    let rc = unsafe { name_hint(-1, c"pcm".as_ptr(), &mut hints) };
     if rc != 0 || hints.is_null() {
         return Vec::new();
     }
-    let mut devices = Vec::new();
+    let mut records = Vec::new();
     let mut cursor = hints;
     // SAFETY: `hints` is a NULL-terminated array of opaque hint pointers.
     unsafe {
         while !(*cursor).is_null() {
             let hint = *cursor;
             cursor = cursor.add(1);
-            let ioid = read_hint_string(api, hint, c"IOID");
-            if ioid.as_deref() == Some("Output") {
-                continue;
-            }
-            let Some(name_id) = read_hint_string(api, hint, c"NAME") else {
+            let ioid = read_hint_string(get_hint, hint, c"IOID");
+            let Some(name) = read_hint_string(get_hint, hint, c"NAME") else {
                 continue;
             };
-            if name_id == "null" {
-                continue;
-            }
-            let desc = read_hint_string(api, hint, c"DESC")
-                .and_then(|d| d.lines().next().map(str::trim).map(str::to_owned))
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| name_id.clone());
-            let is_default = name_id == "default";
-            devices.push(AudioInputDevice::new(name_id, desc, is_default, 1, 48_000));
+            let description = read_hint_string(get_hint, hint, c"DESC");
+            records.push(AlsaHintRecord { name, description, ioid });
         }
-        let _ = (api.name_free_hint)(hints);
+        let _ = free_hint(hints);
     }
-    devices
+    build_alsa_devices(records)
+}
+
+pub(super) fn list_devices() -> Vec<AudioInputDevice> {
+    select_linux_devices(query_pulse_sources(), list_alsa_devices)
 }
 
 pub(super) struct PlatformHandle {
@@ -186,17 +93,17 @@ pub(super) struct PlatformHandle {
 
 impl PlatformHandle {
     pub(super) fn stop(mut self) {
-        if let Some(worker) = self.worker.take() {
-            if worker.thread().id() != std::thread::current().id() {
-                worker.join().ok();
-            }
+        if let Some(worker) = self.worker.take()
+            && worker.thread().id() != std::thread::current().id()
+        {
+            worker.join().ok();
         }
     }
 }
 
 enum LinuxCapture {
-    Pulse { api: PulseCaptureApi, handle: *mut c_void, channels: u16, sample_rate: u32 },
-    Alsa { api: AlsaCaptureApi, handle: *mut c_void, channels: u16, sample_rate: u32 },
+    Pulse { api: PulseFns, handle: *mut c_void, channels: u16, sample_rate: u32 },
+    Alsa { api: AlsaFns, handle: *mut c_void, channels: u16, sample_rate: u32 },
 }
 
 // SAFETY: The open stream handle is moved once into the dedicated capture worker thread.
@@ -211,17 +118,23 @@ impl Drop for LinuxCapture {
             }
             Self::Alsa { api, handle, .. } => {
                 // SAFETY: `handle` came from `snd_pcm_open` and is closed once here.
-                unsafe { let _ = (api.close)(handle); }
+                unsafe {
+                    let _ = (api.close)(handle);
+                }
             }
         }
     }
 }
 
-fn open_pulse(device_id: Option<&str>, sample_rate: u32, channels: u16) -> Result<LinuxCapture, String> {
-    let api = load_pulse_api()?;
+fn open_pulse(
+    device_id: Option<&str>,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<LinuxCapture, PulseOpenError> {
+    let api = pulse_fns().map_err(|message| PulseOpenError { code: 0, message })?;
     let app = sanitize_c_string("Rune", "Rune");
     let stream = sanitize_c_string("Audio Input", "Audio Input");
-    let dev_cstr = device_id.map(|id| sanitize_c_string(id, "default"));
+    let dev_cstr = pulse_device_param(device_id).map(|id| sanitize_c_string(&id, "default"));
     let dev_ptr = dev_cstr.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
     let ss = PaSampleSpec {
         format: PA_SAMPLE_FLOAT32LE,
@@ -253,27 +166,22 @@ fn open_pulse(device_id: Option<&str>, sample_rate: u32, channels: u16) -> Resul
         )
     };
     if handle.is_null() {
-        // SAFETY: `pa_strerror` returns a static NUL-terminated string (or NULL) for any error code.
-        let msg = unsafe { (api.strerror)(err) };
-        let desc = if msg.is_null() {
-            format!("error {err}")
-        } else {
-            // SAFETY: `msg` is non-null and NUL-terminated.
-            unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned()
-        };
-        return Err(format!("pa_simple_new failed: {desc}"));
+        return Err(PulseOpenError {
+            code: err,
+            message: format!("pa_simple_new failed: {}", pa_error(api, err)),
+        });
     }
     Ok(LinuxCapture::Pulse { api, handle, channels, sample_rate })
 }
 
 fn open_alsa(device_id: Option<&str>, sample_rate: u32, channels: u16) -> Result<LinuxCapture, String> {
-    let api = load_alsa_api()?;
+    let api = alsa_fns()?;
     let dev = sanitize_c_string(device_id.unwrap_or("default"), "default");
     let mut handle: *mut c_void = std::ptr::null_mut();
     // SAFETY: Opens an ALSA PCM capture device by name.
     let rc = unsafe { (api.open)(&mut handle, dev.as_ptr(), SND_PCM_STREAM_CAPTURE, 0) };
     if rc < 0 || handle.is_null() {
-        return Err(alsa_err(api, rc));
+        return Err(alsa_error(api, rc));
     }
     // SAFETY: Configures interleaved 32-bit float capture parameters on the open handle.
     let rc = unsafe {
@@ -289,21 +197,12 @@ fn open_alsa(device_id: Option<&str>, sample_rate: u32, channels: u16) -> Result
     };
     if rc < 0 {
         // SAFETY: `handle` was opened above and is closed once on parameter setup failure.
-        unsafe { let _ = (api.close)(handle); }
-        return Err(alsa_err(api, rc));
+        unsafe {
+            let _ = (api.close)(handle);
+        }
+        return Err(alsa_error(api, rc));
     }
     Ok(LinuxCapture::Alsa { api, handle, channels, sample_rate })
-}
-
-fn alsa_err(api: AlsaCaptureApi, rc: c_int) -> String {
-    // SAFETY: `snd_strerror` returns a static NUL-terminated string for any error code.
-    let ptr = unsafe { (api.strerror)(rc) };
-    if ptr.is_null() {
-        format!("ALSA error {rc}")
-    } else {
-        // SAFETY: `ptr` is non-null and NUL-terminated.
-        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
-    }
 }
 
 pub(super) fn open_stream(
@@ -312,18 +211,24 @@ pub(super) fn open_stream(
     sample_rate: u32,
     channels: u16,
 ) -> Result<PlatformHandle, AudioInputError> {
-    let capture = match open_pulse(device_id, sample_rate, channels) {
-        Ok(c) => c,
+    let (capture, resolved_id) = match open_pulse(device_id, sample_rate, channels) {
+        Ok(c) => {
+            let default_source = if pulse_device_param(device_id).is_none() {
+                query_pulse_default_source()
+            } else {
+                None
+            };
+            let id = resolved_pulse_device_id(device_id, default_source.as_deref());
+            (c, id)
+        }
         Err(pulse_err) => match open_alsa(device_id, sample_rate, channels) {
-            Ok(c) => c,
+            Ok(c) => (c, device_id.unwrap_or("default").to_owned()),
             Err(alsa_err) => {
-                return Err(AudioInputError::OpenFailed(format!(
-                    "PulseAudio: {pulse_err}; ALSA: {alsa_err}"
-                )));
+                return Err(classify_open_failure(device_id, pulse_err, alsa_err));
             }
         },
     };
-    shared.set_resolved_device_id(Some(device_id.unwrap_or("default").to_owned()));
+    shared.set_resolved_device_id(Some(resolved_id));
 
     let shared_thread = Arc::clone(shared);
     let worker = std::thread::Builder::new()
@@ -348,7 +253,10 @@ impl LinuxCapture {
                     let rc = unsafe { (api.read)(*handle, bytes.as_mut_ptr().cast::<c_void>(), bytes.len(), &mut err) };
                     if rc < 0 {
                         if !shared.is_stopped() {
-                            shared.mark_device_lost(format!("PulseAudio capture read failed (error {err})"));
+                            shared.mark_device_lost(format!(
+                                "PulseAudio capture read failed ({})",
+                                pa_error(*api, err)
+                            ));
                         }
                         break;
                     }
@@ -367,7 +275,7 @@ impl LinuxCapture {
                         let recovered = unsafe { (api.recover)(*handle, rc as c_int, 1) };
                         if recovered < 0 {
                             if !shared.is_stopped() {
-                                shared.mark_device_lost(alsa_err(*api, recovered));
+                                shared.mark_device_lost(alsa_error(*api, recovered));
                             }
                             break;
                         }

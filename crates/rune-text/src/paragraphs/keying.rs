@@ -60,14 +60,14 @@ pub(super) fn count_newlines(s: &[u8]) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_key: u64, disjoint_spans: bool, a: usize, z: usize, start_flow: Flow, forced: Option<Flow>, runs: Option<Runs<'_>>, scan: &mut Option<LineScan>, found: &mut Vec<Found>) {
     // The other width's keying of these bytes, this layout pass, read them already.
-    let key = [spec.content.as_ptr() as usize, spec.content.len(), a, z];
+    let key = [spec.content.as_ptr().addr(), spec.content.len(), a, z];
     let cache = scan.take_if(|s| runs.is_some() && s.key == key);
     let lines = match (&cache, runs) {
         (Some(c), _) => c.ends.len(),
         (None, Some(_)) => count_newlines(&spec.content.as_bytes()[a..z]) + 1,
         (None, None) => 0,
     };
-    let runs = runs.filter(|r| !r.edit || lines > LAZY_MIN || r.ascii.narrow(r.max_width));
+    let runs = runs.filter(|r| !r.edit || lines > LAZY_MIN || (!spec.wrap_anywhere && r.ascii.narrow(r.max_width)));
     let mut record = (runs.is_some() && cache.is_none()).then(|| LineScan { key, ends: Vec::with_capacity(lines), flags: Vec::with_capacity(lines) });
     let mut split = spec.content[a..z].split('\n');
     // The run being gathered: its first byte, last byte, height, width, lines and last flow.
@@ -100,7 +100,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         let last_flow = run.map(|r| r.5).or_else(|| found.last().map(|f| f.2)).unwrap_or(start_flow);
         if let Some(r) = runs {
             // A measure of the narrowest width is never shown: none of its lines needs shaping.
-            let near = r.edit && !r.ascii.narrow(r.max_width) && (j < r.eager.0 || j + r.eager.1 >= lines);
+            let near = r.edit && !(!spec.wrap_anywhere && r.ascii.narrow(r.max_width)) && (j < r.eager.0 || j + r.eager.1 >= lines);
             let has_span = if layout_spans.is_empty() {
                 false
             } else if disjoint_spans {
@@ -118,8 +118,8 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             let flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
             let fits = if near || has_span || words.is_empty() || printable == Some(false) || (spec.by_line && flow == Flow::Rtl) {
                 None
-            } else if r.ascii.narrow(r.max_width) {
-                r.ascii.narrowest(words, floor)
+            } else if !spec.wrap_anywhere && r.ascii.narrow(r.max_width) {
+                spec.hanging_indent.is_none().then(|| r.ascii.narrowest(words, floor)).flatten()
             } else {
                 r.ascii.one_line(words, r.max_width, floor, printable == Some(true))
             };
@@ -247,7 +247,7 @@ pub(super) fn reuse_keys(
     let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow)?;
     let (old, new) = (keyed.content.as_bytes(), content.as_bytes());
     // The same two texts as the last comparison this commit (both are alive till it ends).
-    let texts = [old.as_ptr() as usize, old.len(), new.as_ptr() as usize, new.len()];
+    let texts = [old.as_ptr().addr(), old.len(), new.as_ptr().addr(), new.len()];
     let (raw_prefix, raw_suffix) = match *last {
         Some((t, p, s)) if t == texts => (p, s),
         _ => {
@@ -262,13 +262,13 @@ pub(super) fn reuse_keys(
     let suffix = suffix.min(old.len().min(new.len()) - prefix);
     let ps = &prev.paragraphs;
     // Before the edit: its newline too. After it: the newline before it too.
-    let h = ps.partition_point(|p| next_line_start(old, p.end) <= prefix);
-    let t = ps.partition_point(|p| p.start + suffix <= old.len());
+    let h = ps.partition_point(|p| next_line_start(old, p.end_byte()) <= prefix);
+    let t = ps.partition_point(|p| p.start_byte() + suffix <= old.len());
     let moved = |at: usize| at + new.len() - old.len();
     Some(Reuse {
-        head: ps[..h].iter().map(|p| (p.start, p.end, p.flow, p.key, Box::default(), p.run.then_some((p.height, p.widths[0], p.lines)))).collect(),
-        tail: ps[t..].iter().map(|p| (moved(p.start), moved(p.end), p.flow, p.key, Box::default(), p.run.then_some((p.height, p.widths[0], p.lines)))).collect(),
-        entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow),
+        head: ps[..h].iter().map(|p| (p.start_byte(), p.end_byte(), p.flow(), p.key, Box::default(), p.is_run().then_some((p.height, p.widths[0], p.lines)))).collect(),
+        tail: ps[t..].iter().map(|p| (moved(p.start_byte()), moved(p.end_byte()), p.flow(), p.key, Box::default(), p.is_run().then_some((p.height, p.widths[0], p.lines)))).collect(),
+        entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow()),
     })
 }
 

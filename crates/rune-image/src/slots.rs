@@ -1,7 +1,7 @@
 //! `ImageAtlas`'s slot table. Every insert and removal goes through it, so each page's
 //! `ImagePage::live_slots` stays exact and "is this page empty?" never scans the table.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use crate::pixels::FrameInner;
 use crate::shelf::ImagePage;
@@ -15,6 +15,10 @@ pub(crate) struct Slot {
     pub(crate) w: u32,
     pub(crate) h: u32,
     pub(crate) generation: u64,
+    /// Monotonic GPU head allocation identity bound to this slot (`0` for shelves/tails/unbudgeted).
+    pub(crate) gpu_alloc_id: u64,
+    /// Monotonic revision assigned on every slot pixel write so upload gating is lossless.
+    pub(crate) upload_rev: u64,
     /// The animation frame copied in.
     pub(crate) frame: usize,
     /// Weak reference to the `Pixels` backing storage; once dropped and not drawn this frame,
@@ -29,6 +33,11 @@ pub(crate) struct Slot {
     /// Set on slots left on overflow pages above `IMAGE_ATLAS_MAX_PAGES` so their next draw
     /// relocates them onto an earlier page.
     pub(crate) relocate: bool,
+    /// Colour gamut of the frame bytes stored in this slot.
+    pub(crate) gamut: crate::ColorGamut,
+    /// True when this slot holds straight RGBA8 bytes (`Rgba`/`SharedRgba`, level 0, non-animated),
+    /// enabling the unlocked single-probe fast path in `ImageAtlas`.
+    pub(crate) static_rgba: bool,
 }
 
 impl Slot {
@@ -41,6 +50,7 @@ impl Slot {
 pub(crate) struct Slots {
     map: HashMap<SlotKey, Slot>,
     visits: Visits,
+    probes: Visits,
 }
 
 impl Slots {
@@ -53,15 +63,18 @@ impl Slots {
     }
 
     pub(crate) fn get(&self, key: &SlotKey) -> Option<&Slot> {
+        self.probes.tick();
         self.map.get(key)
     }
 
     /// The slot for `key`. Callers may change its flags and contents but never its `page`.
     pub(crate) fn get_mut(&mut self, key: &SlotKey) -> Option<&mut Slot> {
+        self.probes.tick();
         self.map.get_mut(key)
     }
 
     pub(crate) fn contains_key(&self, key: &SlotKey) -> bool {
+        self.probes.tick();
         self.map.contains_key(key)
     }
 
@@ -82,6 +95,7 @@ impl Slots {
     }
 
     pub(crate) fn insert(&mut self, pages: &mut [ImagePage], key: SlotKey, slot: Slot) {
+        self.probes.tick();
         pages[slot.page].live_slots += 1;
         if let Some(old) = self.map.insert(key, slot) {
             pages[old.page].live_slots -= 1;
@@ -89,6 +103,7 @@ impl Slots {
     }
 
     pub(crate) fn remove(&mut self, pages: &mut [ImagePage], key: &SlotKey) -> Option<Slot> {
+        self.probes.tick();
         let slot = self.map.remove(key)?;
         pages[slot.page].live_slots -= 1;
         Some(slot)
@@ -117,8 +132,27 @@ impl Slots {
         debug_assert_eq!(pages[index].live_slots, 0);
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.map.clear();
+    pub(crate) fn clear_and_shrink(&mut self) {
+        self.map = HashMap::default();
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(SlotKey, Slot)>() + 1)
+    }
+
+    /// Releases excess bucket capacity after a burst of evicted slots while keeping 2x headroom.
+    pub(crate) fn shrink_sparse(&mut self) {
+        let cap = (self.map.len().saturating_mul(2)).max(64);
+        if self.map.capacity() > cap {
+            self.map.shrink_to(cap);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.map.capacity()
     }
 
     /// Per page in `..limit`: the area of slots drawn this frame or the last, which an eviction
@@ -150,20 +184,26 @@ impl Slots {
     }
 
     /// Slots visited by scans since the table was made, so tests can bound the work per call.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn visits(&self) -> usize {
         self.visits.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Hash lookups performed since the table was made, so tests can verify single-probe hits.
+    #[cfg(test)]
+    pub(crate) fn probes(&self) -> usize {
+        self.probes.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 /// Counts slots visited by `Slots` scans in tests; nothing otherwise.
 #[derive(Default)]
-struct Visits(#[cfg(test)] std::sync::atomic::AtomicUsize);
+struct Visits(#[cfg(any(test, feature = "test-hooks"))] std::sync::atomic::AtomicUsize);
 
 impl Visits {
     #[inline]
     fn tick(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 

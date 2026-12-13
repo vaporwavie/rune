@@ -10,12 +10,30 @@ mod pulse;
 #[cfg(test)]
 mod tests;
 
-use super::{AudioOutputError, SinkDevice, ValidatedSpec};
+pub(in crate::audio) use alsa::{
+    AlsaFns, SND_PCM_ACCESS_RW_INTERLEAVED, SND_PCM_FORMAT_FLOAT_LE, SND_PCM_STREAM_CAPTURE,
+    alsa_error, alsa_fns,
+};
+pub(in crate::audio) use pulse::{
+    PA_SAMPLE_FLOAT32LE, PA_STREAM_RECORD, PaBufferAttr, PaSampleSpec, PulseFns, pa_error,
+    pulse_fns,
+};
+
+use super::{AudioOutputError, OpenedSink, ReopenSpec, SinkDevice, ValidatedSpec};
 use std::ffi::{CStr, CString, c_void};
 
+/// Whether this backend can open real OS audio devices.
+pub(in crate::audio) const IS_SUPPORTED: bool = true;
+
 /// Opens the best available Linux audio output sink for `spec`: PulseAudio first, then ALSA.
-pub(in crate::audio) fn open(spec: &ValidatedSpec) -> Result<Box<dyn SinkDevice>, AudioOutputError> {
-    open_with(spec, pulse::open, alsa::open)
+pub(in crate::audio) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
+    let validated = spec.to_backend_spec();
+    let device = open_with(&validated, pulse::open, alsa::open)?;
+    Ok(OpenedSink {
+        device,
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
+    })
 }
 
 pub(super) fn open_with(
@@ -81,16 +99,26 @@ pub(super) unsafe fn dlsym_opt<F: Copy>(handle: *mut c_void, symbol: &CStr) -> O
 /// Strips interior NUL bytes from `input` so it can be passed to C APIs safely, falling back to
 /// `fallback` when empty.
 pub(in crate::audio) fn sanitize_c_string(input: &str, fallback: &str) -> CString {
-    let cleaned: Vec<u8> = input.bytes().filter(|&b| b != 0).collect();
-    if !cleaned.is_empty()
-        && let Ok(cs) = CString::new(cleaned)
-    {
+    if !input.is_empty() {
+        if let Ok(cs) = CString::new(input) {
+            return cs;
+        }
+        let cleaned: Vec<u8> = input.bytes().filter(|&b| b != 0).collect();
+        if !cleaned.is_empty()
+            && let Ok(cs) = CString::new(cleaned)
+        {
+            return cs;
+        }
+    }
+    if let Ok(cs) = CString::new(fallback) {
         return cs;
     }
     let fb: Vec<u8> = fallback.bytes().filter(|&b| b != 0).collect();
     CString::new(fb).unwrap_or_default()
 }
 
+#[cold]
+#[inline(never)]
 fn last_dlerror() -> String {
     // SAFETY: `dlerror` returns either NULL or a thread-local NUL-terminated error string.
     let ptr = unsafe { libc::dlerror() };

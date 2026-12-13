@@ -7,11 +7,12 @@
 //! reader (`platform::wayland::pipe`), and non-blocking pipe writer (`platform::wayland::pipe_write`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, mpsc};
 
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use rustc_hash::FxHashMap;
 use wayland_backend::client::Backend;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -37,11 +38,9 @@ use crate::machine::Attempt;
 use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::drop::watch::{destroy_globals, seat_globals};
 use crate::platform::wayland::pipe::ReadOutcome;
-use crate::platform::wayland::pipe::unix::{
-    CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded,
-};
+use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
 use crate::platform::wayland::pipe_write::PIPE_WRITE_TIMEOUT;
-use crate::platform::wayland::pipe_write::unix::{WriteCancel, write_fd_bounded};
+use crate::platform::wayland::pipe_write::unix::ActiveWriter;
 use crate::platform::wayland::serial::wire::{SerialGuard, attach as attach_serial, latest_input};
 
 mod lazy;
@@ -49,7 +48,7 @@ pub(crate) use lazy::{ClaimDispatch, provide, take_wanted, try_claim};
 
 thread_local! {
     /// One per-`wl_display` primary-selection slot on the UI thread, torn down before `wl_display` closes.
-    static CONTROLLERS: RefCell<HashMap<usize, DisplaySlot>> = RefCell::new(HashMap::new());
+    static CONTROLLERS: RefCell<FxHashMap<usize, DisplaySlot>> = RefCell::new(FxHashMap::default());
 }
 
 
@@ -66,55 +65,24 @@ enum DisplaySlot {
     Live(Box<Controller>),
 }
 
-struct ActiveWriter {
-    cancel: Arc<WriteCancel>,
-    done: DoneFlag,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ActiveWriter {
-    fn cancel_and_join(mut self) {
-        self.cancel.cancel();
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
-        }
-    }
-}
-
-struct ActiveReader {
-    attempt: Attempt,
-    cancel: Arc<CancelToken>,
-    done: DoneFlag,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ActiveReader {
-    fn cancel_and_join(mut self) {
-        self.cancel.cancel();
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
-        }
-    }
-}
-
 struct QueueState {
     machine: State,
     manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
     manager_global_name: Option<u32>,
-    seats: HashMap<SeatId, WlSeat>,
-    devices: HashMap<SeatId, ZwpPrimarySelectionDeviceV1>,
-    offers: HashMap<OfferId, ZwpPrimarySelectionOfferV1>,
-    sources: HashMap<SourceId, ZwpPrimarySelectionSourceV1>,
+    seats: FxHashMap<SeatId, WlSeat>,
+    devices: FxHashMap<SeatId, ZwpPrimarySelectionDeviceV1>,
+    offers: FxHashMap<OfferId, ZwpPrimarySelectionOfferV1>,
+    sources: FxHashMap<SourceId, ZwpPrimarySelectionSourceV1>,
     next_fd_id: WriteFdId,
-    pending_fds: HashMap<WriteFdId, OwnedFd>,
+    pending_fds: FxHashMap<WriteFdId, OwnedFd>,
     writers: Vec<ActiveWriter>,
     writer_done_tx: mpsc::Sender<()>,
     writer_done_rx: mpsc::Receiver<()>,
-    reader: Option<ActiveReader>,
+    reader: Option<(Attempt, ActiveReader)>,
     cancelled_readers: Vec<ActiveReader>,
     read_done_tx: mpsc::Sender<(Attempt, ReadOutcome)>,
     read_done_rx: mpsc::Receiver<(Attempt, ReadOutcome)>,
-    pending_deliveries: HashMap<Attempt, DeliverFn>,
+    pending_deliveries: FxHashMap<Attempt, DeliverFn>,
     /// Our own middle-click paste waiting for the lazy source's text.
     parked_delivery: Option<DeliverFn>,
     /// The lazy source whose text a peer (or our paste) asked for since the last `take_wanted`.
@@ -132,12 +100,12 @@ impl QueueState {
             machine: State::new(Availability::Available),
             manager: Some(manager),
             manager_global_name: Some(manager_global_name),
-            seats: HashMap::new(),
-            devices: HashMap::new(),
-            offers: HashMap::new(),
-            sources: HashMap::new(),
+            seats: FxHashMap::default(),
+            devices: FxHashMap::default(),
+            offers: FxHashMap::default(),
+            sources: FxHashMap::default(),
             next_fd_id: 1,
-            pending_fds: HashMap::new(),
+            pending_fds: FxHashMap::default(),
             writers: Vec::new(),
             writer_done_tx,
             writer_done_rx,
@@ -145,7 +113,7 @@ impl QueueState {
             cancelled_readers: Vec::new(),
             read_done_tx,
             read_done_rx,
-            pending_deliveries: HashMap::new(),
+            pending_deliveries: FxHashMap::default(),
             parked_delivery: None,
             wanted: None,
             selection_lost: false,
@@ -155,9 +123,10 @@ impl QueueState {
     }
 
     fn bind_seat(&mut self, registry: &WlRegistry, qh: &QueueHandle<Self>, name: u32, version: u32) {
-        if self.tearing_down || self.seats.contains_key(&name) { return; }
+        if self.tearing_down { return; }
+        let Entry::Vacant(entry) = self.seats.entry(name) else { return };
         let seat = registry.bind::<WlSeat, _, _>(name, version.min(5), qh, name);
-        self.seats.insert(name, seat);
+        entry.insert(seat);
         let effects = machine::step(&mut self.machine, Event::SeatAdded { seat: name });
         self.apply_effects(effects, qh, None, None, true);
         self.needs_flush = true;
@@ -176,23 +145,12 @@ impl QueueState {
         while self.writer_done_rx.try_recv().is_ok() {
             let _ = machine::step(&mut self.machine, Event::WriterFinished);
         }
-        let mut i = 0;
-        while i < self.writers.len() {
-            if self.writers[i].done.is_done() {
-                if let Some(thread) = self.writers.swap_remove(i).thread { thread.join().ok(); }
-            } else { i += 1; }
-        }
-        let mut j = 0;
-        while j < self.cancelled_readers.len() {
-            if self.cancelled_readers[j].done.is_done() {
-                if let Some(thread) = self.cancelled_readers.swap_remove(j).thread { thread.join().ok(); }
-            } else { j += 1; }
-        }
-        if self.reader.as_ref().is_some_and(|r| r.done.is_done())
-            && let Some(mut r) = self.reader.take()
-            && let Some(thread) = r.thread.take()
+        ActiveWriter::reap_done(&mut self.writers);
+        ActiveReader::reap_done(&mut self.cancelled_readers);
+        if self.reader.as_ref().is_some_and(|(_, r)| r.is_done())
+            && let Some((_, r)) = self.reader.take()
         {
-            thread.join().ok();
+            r.join();
         }
     }
 
@@ -207,21 +165,24 @@ impl QueueState {
     }
 
     fn spawn_writer(&mut self, fd_id: WriteFdId, bytes: Arc<[u8]>) {
-        let (Some(fd), Some(cancel)) = (self.pending_fds.remove(&fd_id), WriteCancel::new().map(Arc::new)) else {
+        let Some(fd) = self.pending_fds.remove(&fd_id) else {
             let _ = machine::step(&mut self.machine, Event::WriterFinished);
             return;
         };
-        let (done_wait, done_signal) = DoneFlag::new();
-        let worker_cancel = Arc::clone(&cancel);
         let done_tx = self.writer_done_tx.clone();
-        let spawned = std::thread::Builder::new().name("rune-primary-write".into()).spawn(move || {
-            let _signal = SignalOnDrop(done_signal);
-            let _ = write_fd_bounded(fd, &bytes, &worker_cancel, MAX_PRIMARY_BYTES, PIPE_WRITE_TIMEOUT);
-            done_tx.send(()).ok();
-        });
-        match spawned {
-            Ok(thread) => self.writers.push(ActiveWriter { cancel, done: done_wait, thread: Some(thread) }),
-            Err(_) => { let _ = machine::step(&mut self.machine, Event::WriterFinished); }
+        if let Some(writer) = ActiveWriter::spawn(
+            "rune-primary-write",
+            fd,
+            bytes,
+            MAX_PRIMARY_BYTES,
+            PIPE_WRITE_TIMEOUT,
+            move || {
+                done_tx.send(()).ok();
+            },
+        ) {
+            self.writers.push(writer);
+        } else {
+            let _ = machine::step(&mut self.machine, Event::WriterFinished);
         }
     }
 
@@ -245,29 +206,28 @@ impl QueueState {
         drop(write_fd);
         self.needs_flush = true;
         if let Some(d) = deliver { self.pending_deliveries.insert(attempt, d); }
-        let (done_wait, done_signal) = DoneFlag::new();
-        let worker_cancel = Arc::clone(&cancel);
         let done_tx = self.read_done_tx.clone();
-        let spawned = std::thread::Builder::new().name("rune-primary-read".into()).spawn(move || {
-            let _signal = SignalOnDrop(done_signal);
-            if let Some(outcome) = read_fd_bounded(read_fd, &worker_cancel, MAX_PRIMARY_BYTES, PRIMARY_READ_TIMEOUT)
-                && done_tx.send((attempt, outcome)).is_ok()
-                && let Some(wake) = wake
-            {
-                wake();
-            }
-        });
-        match spawned {
-            Ok(thread) => {
-                if let Some(prev) = self.reader.replace(ActiveReader { attempt, cancel, done: done_wait, thread: Some(thread) }) {
-                    prev.cancel.cancel();
-                    self.cancelled_readers.push(prev);
+        if let Some(reader) = ActiveReader::spawn(
+            "rune-primary-read",
+            read_fd,
+            cancel,
+            MAX_PRIMARY_BYTES,
+            PRIMARY_READ_TIMEOUT,
+            move |outcome| {
+                if done_tx.send((attempt, outcome)).is_ok()
+                    && let Some(wake) = wake
+                {
+                    wake();
                 }
+            },
+        ) {
+            if let Some((_, prev)) = self.reader.replace((attempt, reader)) {
+                prev.cancel();
+                self.cancelled_readers.push(prev);
             }
-            Err(_) => {
-                self.pending_deliveries.remove(&attempt);
-                let _ = machine::step(&mut self.machine, Event::ReadFinished { attempt, outcome: ReadOutcome::Error });
-            }
+        } else {
+            self.pending_deliveries.remove(&attempt);
+            let _ = machine::step(&mut self.machine, Event::ReadFinished { attempt, outcome: ReadOutcome::Error });
         }
     }
 
@@ -283,11 +243,11 @@ impl QueueState {
             match effect {
                 Effect::GetDevice { seat } => {
                     if !self.tearing_down
-                        && !self.devices.contains_key(&seat)
                         && let Some(manager) = self.manager.as_ref()
                         && let Some(wl_seat) = self.seats.get(&seat)
+                        && let Entry::Vacant(entry) = self.devices.entry(seat)
                     {
-                        self.devices.insert(seat, manager.get_device(wl_seat, qh, seat));
+                        entry.insert(manager.get_device(wl_seat, qh, seat));
                         self.needs_flush = true;
                     }
                 }
@@ -320,10 +280,10 @@ impl QueueState {
                 }
                 Effect::CancelRead { attempt } => {
                     self.pending_deliveries.remove(&attempt);
-                    if self.reader.as_ref().is_some_and(|r| r.attempt == attempt)
-                        && let Some(prev) = self.reader.take()
+                    if self.reader.as_ref().is_some_and(|(cur, _)| *cur == attempt)
+                        && let Some((_, prev)) = self.reader.take()
                     {
-                        prev.cancel.cancel();
+                        prev.cancel();
                         self.cancelled_readers.push(prev);
                     }
                 }
@@ -478,16 +438,19 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, SourceId> for QueueState {
 
 struct Controller {
     display_ptr: usize,
+    liveness: Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
     state: QueueState,
     _serial_guard: Option<SerialGuard>,
+    dead: bool,
 }
 
 impl Controller {
     #[allow(unsafe_code)]
     fn open(display_ptr: usize) -> Option<DisplaySlot> {
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr);
         // SAFETY: winit owns `wl_display` while the event loop runs, and `shutdown()` clears
         // every controller strictly before winit closes `wl_display`.
         let backend = unsafe { Backend::from_foreign_display((display_ptr as *mut std::ffi::c_void).cast()) };
@@ -524,15 +487,27 @@ impl Controller {
         queue.flush().ok();
         Some(DisplaySlot::Live(Box::new(Self {
             display_ptr,
+            liveness,
             conn,
             globals: Some(globals),
             queue,
             state,
             _serial_guard: serial_guard,
+            dead: false,
         })))
     }
 
+    fn is_dead(&self) -> bool {
+        self.dead
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     fn dispatch_pending(&mut self) {
+        if self.is_dead() {
+            self.dead = true;
+            return;
+        }
         if self.state.machine.availability() == Availability::Dead { return; }
         let ok = drain_queue(&mut self.queue, &mut self.state);
         if !ok || self.conn.backend().last_error().is_some() {
@@ -552,10 +527,12 @@ impl Controller {
         }
     }
 
-    fn needs_wake_on_read(&self) -> bool { self.state.machine.needs_wake_on_read() }
+    fn needs_wake_on_read(&self) -> bool {
+        !self.is_dead() && self.state.machine.needs_wake_on_read()
+    }
 
     fn has_pending_events(&self) -> bool {
-        self.state.machine.needs_wake_on_read() && self.queue.prepare_read().is_none()
+        self.needs_wake_on_read() && self.queue.prepare_read().is_none()
     }
 }
 
@@ -565,9 +542,14 @@ impl Drop for Controller {
         self.state.pending_deliveries.clear();
         self.state.parked_delivery = None;
         self.state.pending_fds.clear();
-        if let Some(reader) = self.state.reader.take() { reader.cancel_and_join(); }
-        for reader in self.state.cancelled_readers.drain(..) { reader.cancel_and_join(); }
-        for writer in self.state.writers.drain(..) { writer.cancel_and_join(); }
+        if let Some((_, reader)) = self.state.reader.take() { reader.cancel_and_join(); }
+        ActiveReader::cancel_and_join_all(self.state.cancelled_readers.drain(..));
+        ActiveWriter::cancel_and_join_all(&mut self.state.writers);
+        if self.is_dead() {
+            self.dead = true;
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         let qh = self.queue.handle();
         let effects = machine::step(&mut self.state.machine, Event::Shutdown);
@@ -600,8 +582,11 @@ pub(crate) fn ensure_for_display(display: RawDisplayHandle) {
     let display_ptr = display.display.as_ptr() as usize;
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
-        if map.contains_key(&display_ptr) { return; }
-        if let Some(slot) = Controller::open(display_ptr) { map.insert(display_ptr, slot); }
+        if let Entry::Vacant(entry) = map.entry(display_ptr)
+            && let Some(slot) = Controller::open(display_ptr)
+        {
+            entry.insert(slot);
+        }
     });
 }
 
@@ -616,7 +601,7 @@ pub(crate) fn try_read(target: String, wake: Waker, deliver: DeliverFn) -> ReadD
         };
         let (target, wake, deliver) = args.take()?;
         controller.dispatch_pending();
-        if controller.state.machine.availability() == Availability::Dead {
+        if controller.is_dead() || controller.state.machine.availability() == Availability::Dead {
             return Some(ReadDispatch::Handled);
         }
         let preferred_seat = latest_input(controller.display_ptr).map(|c| c.seat);
@@ -682,7 +667,31 @@ pub(crate) fn has_pending_events() -> bool {
     }).unwrap_or(false)
 }
 
+/// Marks the primary-selection controller for `display_ptr` dead so `Drop` skips
+/// `libwayland-client` teardown after a fatal display error or once winit closes `wl_display`.
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    CONTROLLERS
+        .try_with(|map| {
+            if let Ok(mut map) = map.try_borrow_mut()
+                && let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr)
+            {
+                controller.dead = true;
+            }
+        })
+        .ok();
+}
+
 /// Tears down all primary-selection controllers strictly before winit closes `wl_display`.
 pub(crate) fn shutdown() {
-    CONTROLLERS.try_with(|map| { map.borrow_mut().clear(); }).ok();
+    let drained = CONTROLLERS
+        .try_with(|map| {
+            map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default()
+        })
+        .unwrap_or_default();
+    drop(drained);
+}
+
+#[cfg(test)]
+pub(crate) fn has_controller(display_ptr: usize) -> bool {
+    CONTROLLERS.try_with(|map| map.borrow().contains_key(&display_ptr)).unwrap_or(false)
 }

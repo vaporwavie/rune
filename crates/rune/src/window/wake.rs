@@ -15,9 +15,12 @@ pub(crate) enum WakeEvent {
     Live(usize),
     Window(usize, WindowRequest),
     Focus(usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    Flash(usize, Option<Attention>),
     Position(usize, (i32, i32)),
     LogicalPosition(usize, (f64, f64)),
-    #[cfg(not(target_arch = "wasm32"))]
+    OuterFrame(usize, (f64, f64), (f32, f32)),
+    Zoom(usize),
     Level(usize, bool),
     #[cfg(not(target_arch = "wasm32"))]
     ExcludeFromCapture(usize, bool),
@@ -25,10 +28,13 @@ pub(crate) enum WakeEvent {
     ColorScheme(usize, crate::ColorScheme),
     #[cfg(not(target_arch = "wasm32"))]
     WindowBackdrop(usize, crate::WindowBackdrop),
+    #[cfg(not(target_arch = "wasm32"))]
+    WindowTransparent(usize, bool),
     ResizeAnchor(usize, crate::ResizeAnchor),
     SizeLimits(usize, crate::window::spec::WindowSizeLimits),
     AspectRatio(usize, Option<(f32, f32)>),
     KeepAwake(usize, bool),
+    SystemChrome(usize, crate::SystemChrome),
     /// App-wide color scheme changed (`AppHandle::set_color_scheme`): every host syncs with
     /// `app_color_scheme()`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -36,9 +42,12 @@ pub(crate) enum WakeEvent {
     AppColorScheme,
     Place(usize, Box<crate::windows::PlaceRequest>),
     Frame(usize, crate::window::frame::FrameRequest),
-    /// Windows: the window's or an overlay's swap chain can take the frame it waits for (`slot`).
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    FrameSlot(usize),
+    Opacity(usize, crate::window::opacity::OpacityRequest),
+    BindOpacity(usize, Box<crate::live::Bound>),
+    /// Windows/macOS: the window's or an overlay's swap chain / Metal frame slot can take the
+    /// frame it waits for (`slot`, monotonic non-zero `ticket`).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    FrameSlot(usize, u64),
     /// The app was reopened (macOS: its Dock icon clicked; Windows: launched again while it
     /// runs, see `single_instance`); for `Windows`, not one host.
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
@@ -51,6 +60,9 @@ pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     QuitRequest,
+    /// The last outstanding `QuitCleanup` token finished or dropped during interactive quit cleanup.
+    #[cfg(not(target_arch = "wasm32"))]
+    QuitCleanup,
     /// An assistive client asked something of a surface's accessibility tree (`crate::a11y`):
     /// the host answers at the end of the turn this wakes.
     #[cfg_attr(not(feature = "accessibility"), allow(dead_code))]
@@ -79,15 +91,48 @@ pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     DisplaysChanged,
+    /// macOS: coalesced screen-parameter or window-screen notification; re-check EDR headroom.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    EdrChanged(usize),
     /// System sleep, wake, or screen lock/unlock (`crate::power`); delivered to every live host's `App::on_power`.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
     Power(crate::PowerEvent),
+    /// OS clipboard changed (`crate::clipboard::watch`); delivered to every live host's `App::on_clipboard_change`.
+    #[cfg(not(target_arch = "wasm32"))]
+    ClipboardChange,
+    /// Windows / X11: queued global desktop pointer samples are ready for UI-thread dispatch
+    /// (`crate::desktop_pointer::drain`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
+    DesktopPointer,
+    /// Desktop OS memory-pressure warning (`crate::platform::memory_pressure`); trims Rune's own
+    /// caches and runs `App::on_rest` / `App::on_memory_warning` on every live host.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MemoryWarning,
+    /// OS network reachability or path change (`crate::platform::network`); delivered to every
+    /// live host's `Cx::network_status` and `App::on_network_change`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+    NetworkStatus(crate::NetworkStatus),
+    /// System wall-clock, time-zone, or sleep/wake change (`crate::clock`); updates
+    /// `Cx::clock_generation`, invalidates views/memos, re-evaluates wall-clock deadlines, and
+    /// runs `App::on_clock_change` on every live host.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+    ClockChange(crate::ClockChangeKind),
     /// Windows: system effects policy changed (Transparency effects, Energy/Battery Saver,
     /// `CompositionCapabilities`, High Contrast, or Remote Desktop); every host reconciles
     /// `El::system_material` native vs fallback state.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     MaterialPolicyChanged,
+    /// Windows: `WM_WTSSESSION_CHANGE` signalled a console/RDP attach or desktop unlock;
+    /// revalidate live GPU/DirectComposition surfaces without unconditionally recreating healthy
+    /// devices.
+    #[cfg(target_os = "windows")]
+    SessionRevalidate,
     /// Desktop dev restart handoff: run `App::dev_state` save hooks on the UI thread and write
     /// the snapshot off-thread, acknowledging on the optional channel once flushed.
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
@@ -97,6 +142,10 @@ pub(crate) enum WakeEvent {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     #[cfg_attr(not(unix), allow(dead_code))]
     SaveDevStateAndExit,
+    /// `--inspect-socket`: one or more JSON-RPC 2.0 requests are queued for the UI thread.
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    InspectSocket,
 }
 
 /// What `Windows` needs of a host, whatever its state type: an app window or an overlay.
@@ -110,12 +159,26 @@ pub(crate) trait AnyHost {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent);
     /// Raw relative mouse motion from the OS device while pointer lock may be active.
     fn pointer_motion(&mut self, _dx: f64, _dy: f64) {}
-    /// Desktop pixel coordinates when this host owns an active in-app drag and `pos` lies outside it.
-    fn app_drag_outside_screen(&self, _pos: winit::dpi::PhysicalPosition<f64>) -> Option<(i32, i32)> { None }
-    /// Last desktop pixel coordinates when this host owns an active in-app drag outside its bounds.
-    fn app_drag_last_outside_screen(&self) -> Option<(i32, i32)> { None }
+    /// Desktop pixel coordinates and OS topmost-window probe when this host owns an active in-app drag.
+    fn app_drag_screen(&self, _pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> { None }
+    /// Last desktop pixel coordinates and OS topmost-window probe when this host owns an active in-app drag.
+    fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> { None }
+    /// Candidate metadata for cross-window in-app drag z-order hit-testing at desktop pixels `(sx, sy)`.
+    fn app_drag_target_candidate(&self, _slot: usize, _sx: i32, _sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> { None }
     /// Delivers a cross-window in-app drag move or release at desktop pixels `(sx, sy)`.
     fn deliver_cross_window_app_drag(&mut self, _sx: i32, _sy: i32, _release: bool) -> bool { false }
+    /// Clears any stale cross-window in-app drag hover on this host.
+    fn clear_cross_window_app_drag_hover(&mut self) {}
+    /// Records pointer coordinates on the drag source while another window covers it, clearing local hover.
+    fn track_covered_app_drag_move(&mut self, _pos: winit::dpi::PhysicalPosition<f64>) {}
+    /// Attempts to hand off an active dual in-app drag owned by this host to an OS drag-out when
+    /// the pointer moves outside every visible Rune window.
+    fn handoff_app_drag_to_os(&mut self, _pos: winit::dpi::PhysicalPosition<f64>) -> bool { false }
+    /// Notes that the active in-app drag is currently over a visible Rune window, re-arming
+    /// window-exit handoff checks if the pointer later leaves again.
+    fn note_app_drag_in_app(&mut self) {}
+    /// Finishes an active in-app drag owned by this host when released outside or over own chrome.
+    fn finish_covered_app_drag_release(&mut self, _outside: bool, _screen: Option<(i32, i32)>) -> bool { false }
     /// Requests a redraw if this host has pending cross-window in-app drag outcomes or stale hover.
     fn wake_if_app_drag_pending(&mut self) {}
     /// Draws what has no redraw event (a layer surface); true while it needs more frames.
@@ -125,6 +188,9 @@ pub(crate) trait AnyHost {
     /// Whether this host has unread platform events already queued in memory (for example a
     /// Wayland layer surface whose queue filled during a mid-turn read).
     fn has_pending_platform_events(&self) -> bool { false }
+    /// Reconciles an opt-in Wayland `flash(true)` close/quit wait; returns whether still blocking.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn reconcile_wayland_flash(&mut self, _event_loop: &ActiveEventLoop, _mode: crate::platform::wayland::flash::FlashReconcile) -> bool { false }
     /// Called when the Wayland compositor cancels our owned primary-selection source so the
     /// runtime clears its last claimed selection's key.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -140,15 +206,37 @@ pub(crate) trait AnyHost {
     fn has_dev_state(&self) -> bool { false }
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn save_dev_state(&mut self) -> Option<Vec<u8>> { None }
+    /// Direct mutable access to a native window `Host` for `--inspect-socket` (overlays return `None`).
+    fn as_inspect_host(&mut self) -> Option<&mut Host> { None }
+    /// Direct shared access to a native window `Host` for `--inspect-socket` (overlays return `None`).
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+    fn as_inspect_host_ref(&self) -> Option<&Host> { None }
+    /// Direct mutable access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay(&mut self) -> Option<&mut crate::overlay::OverlayHost> { None }
+    /// Direct shared access to a live [`OverlayHost`] for `--inspect-socket` (windows return `None`).
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn as_inspect_overlay_ref(&self) -> Option<&crate::overlay::OverlayHost> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }
     /// Builds and returns any overlays queued through this host's `AppHandle::overlay`.
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> { Vec::new() }
+    /// For a `WaylandSurface::SessionLock` overlay, clears its coalesced `WakeEvent::App` gate
+    /// and snapshots pending handle requests before polling the session lock, returning `true`
+    /// when the caller should poll the session lock before resuming or delivering `WakeEvent::App`.
+    fn prepare_session_lock_app_wake(&mut self) -> bool { false }
     /// Whether secondary shared windows were queued through `Tx::open_shared_window` or
     /// `AppHandle::open_shared_window` on this host.
     fn has_pending_shared_windows(&self) -> bool { false }
     /// Promotes this host to shared state if needed and returns queued shared secondary windows.
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
+    /// Whether this host has a pending `Tx::focus_window(key)` request.
+    fn has_pending_focus_window(&self) -> bool { false }
+    /// Takes the latest `Tx::focus_window(key)` request and its monotonic call order.
+    fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> { None }
+    /// Activates this host's live shown window (restoring minimized targets). Returns `true` when
+    /// a shown window was targeted; overlays, hidden windows, and finished hosts return `false`.
+    fn focus(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Whether this host has ever created a native window.
     fn has_shown(&self) -> bool { false }
     /// The error that finished this host when its first window couldn't be created.
@@ -162,6 +250,12 @@ pub(crate) trait AnyHost {
     fn quit_request_hook(&mut self, _event_loop: &ActiveEventLoop, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
     /// The app starts to quit: runs `App::on_quit` (including in a window whose close ended the app).
     fn quit_hook(&mut self) {}
+    /// Timeout registered via `App::on_quit_cleanup`, or `None` when this host has no cleanup hook.
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { None }
+    /// Whether this window opted to remain visible during an active quit cleanup phase.
+    fn keep_visible_during_quit_cleanup(&self) -> bool { false }
+    /// Runs `App::on_quit_cleanup` with its completion token (including in a window whose close ended the app).
+    fn quit_cleanup_hook(&mut self, _event_loop: &ActiveEventLoop, _cleanup: crate::QuitCleanup) {}
     /// The app quits: off the screen now, before any hook runs.
     fn vanish(&mut self) {}
     /// Runs `App::on_window_released` once for this host's live native window before teardown or
@@ -174,9 +268,19 @@ pub(crate) trait AnyHost {
     fn release_wayland_surface(&mut self) {}
     /// The close about to come ends the app (`Host::close`).
     fn closing_ends_app(&mut self) {}
+    /// Finishes a last-main-window close after `App::on_quit_request` allowed it.
+    fn close_after_quit_consent(&mut self, _event_loop: &ActiveEventLoop) {}
     /// Ends a tracking pop-up menu and answers waiting ones `None`, before the host drops or
     /// the loop exits.
     fn cancel_menus(&mut self) {}
+    /// Polls any in-flight native file dialog so completed dialogs clear before suspension
+    /// reconciliation runs (ensuring suspended overlays restore before delivering `on_answer`).
+    fn poll_file_dialog(&mut self) {}
+    /// Whether this host currently owns an active native (or virtual `--inspect-socket`) file dialog.
+    fn has_active_file_dialog(&self) -> bool { false }
+    /// Reconciles opt-in overlay suspension against whether any host in the app currently has an
+    /// active file dialog. Regular windows are no-ops.
+    fn sync_file_dialog_suspension(&mut self, _event_loop: &ActiveEventLoop, _active: bool) {}
     /// Hard-stops an active or coasting macOS display link immediately when a panic is caught so
     /// no further display ticks fire while the loop unwinds.
     #[cfg(target_os = "macos")]
@@ -193,6 +297,18 @@ pub(crate) trait AnyHost {
     fn has_power_hook(&self) -> bool { false }
     /// Runs `App::on_power` as an update.
     fn power_hook(&mut self, _event_loop: &ActiveEventLoop, _event: crate::PowerEvent) {}
+    /// Whether this live host has `App::on_clipboard_change` registered (overlays return false).
+    fn has_clipboard_change_hook(&self) -> bool { false }
+    /// Runs `App::on_clipboard_change` as an update.
+    fn clipboard_change_hook(&mut self, _event_loop: &ActiveEventLoop) {}
+    /// Trims caches and runs `App::on_rest` / `App::on_memory_warning` on desktop memory pressure.
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {}
+    /// Whether this live host watches network status (`App::on_network_change` or `Cx::network_status`).
+    fn wants_network_watch(&self) -> bool { false }
+    /// Delivers a host network reachability update to `Cx::network_status` and `App::on_network_change`.
+    fn network_status_changed(&mut self, _event_loop: &ActiveEventLoop, _status: crate::NetworkStatus) {}
+    /// Delivers a system wall-clock, time-zone, or sleep/wake notification to this host.
+    fn clock_change(&mut self, _event_loop: &ActiveEventLoop, _kind: crate::ClockChangeKind) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than
     /// when that wake arrives.
     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}
@@ -205,6 +321,24 @@ pub(crate) trait AnyHost {
     /// policy notification.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     fn on_material_policy_changed(&mut self) {}
+    /// Identity and health of a `release_gpu_when_closed` parked `Gpu` held by this host.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn parked_gpu_info(&self) -> Option<ParkedGpuInfo> { None }
+    /// Drops any parked `(Arc<Gpu>, Renderer)` held by this host.
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn drop_parked_gpu(&mut self) {}
+}
+
+/// Snapshot of a host's parked `(Arc<Gpu>, Renderer)` slot for multi-window reconciliation.
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParkedGpuInfo {
+    /// Raw pointer identity of the parked `Arc<Gpu>`.
+    pub(crate) gpu_id: usize,
+    /// Current `Arc::strong_count(&gpu)`.
+    pub(crate) strong_count: usize,
+    /// `true` when the parked device is lost or this host's terminal latch has failed.
+    pub(crate) invalid: bool,
 }
 
 /// Coalesces repeated app-wake calls onto one in-flight event-loop wake until the UI thread clears

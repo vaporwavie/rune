@@ -1,4 +1,6 @@
 pub(crate) mod activation;
+#[cfg(any(test, x11))]
+pub(crate) mod appmenu;
 pub(crate) mod aspect_ratio;
 pub(crate) mod drag_source;
 #[cfg(x11)]
@@ -6,6 +8,7 @@ pub(crate) mod overlay;
 #[cfg(x11)]
 pub(crate) mod pointer;
 pub(crate) mod query;
+pub(crate) mod resize_sync;
 pub(crate) mod transient;
 pub(crate) mod window_menu;
 pub(crate) mod wm_state;

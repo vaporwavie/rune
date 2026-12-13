@@ -224,6 +224,7 @@ impl LayerSurface {
             regions: std::cell::RefCell::new(None),
             seat,
             options: options.clone(),
+            pointer_edge: crate::PointerEdgePolicy::Clamp,
             layer_config: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             output_area: None,
             pointer_anchor: None,
@@ -236,6 +237,7 @@ impl LayerSurface {
             seen_drain_gen,
             close_reason: None,
             wake: None,
+            secure_focus: false,
             key_watchdog: None,
             #[cfg(test)]
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,

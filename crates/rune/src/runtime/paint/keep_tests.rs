@@ -81,8 +81,8 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     assert_eq!(rt.core().paint.keep.check_mismatches, 0, "debug keep_check must find zero mismatches");
     for k in ["cells", "cell_a", "plain_a", "cell_b", "plain_b", "wrapped", "trunc", "clamped", "rounded_box", "rounded"] {
         let i = idx_of(&rt, k);
-        assert!(rt.core().paint.keep.fits[i], "{k} must pass static_ok");
-        assert!(rt.core().paint.keep.clean[i], "{k} must be clean when unchanged");
+        assert!(rt.core().paint.keep.scan_flag(i, SCAN_FITS), "{k} must pass static_ok");
+        assert!(rt.core().paint.keep.scan_flag(i, SCAN_CLEAN), "{k} must be clean when unchanged");
     }
     let cells_idx = idx_of(&rt, "cells");
     let cells_subtree = rt.core().paint.keep.end[cells_idx] as usize - cells_idx;
@@ -96,9 +96,9 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
 
     assert_eq!(rt.stats.commits, commits, "LiveText::set must not trigger a commit");
     assert_eq!(rt.core().paint.keep.check_mismatches, 0, "debug keep_check must stay clean after LiveText update");
-    assert!(!rt.core().paint.keep.clean[idx_of(&rt, "plain_a")], "updated LiveText must repaint");
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "plain_b")], "unchanged sibling LiveText must stay clean");
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "cell_b")], "unchanged sibling cell must stay clean");
+    assert!(!rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN), "updated LiveText must repaint");
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_b"), SCAN_CLEAN), "unchanged sibling LiveText must stay clean");
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN), "unchanged sibling cell must stay clean");
     assert!(rt.core().paint.keep.kept >= 7, "unchanged sibling cells must still be copied");
 
     let after_bytes = bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec();
@@ -144,7 +144,7 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     rt.frame(dt);
     assert!(rt.core().paint.keep.on);
     assert_eq!(rt.core().paint.keep.check_mismatches, 0);
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "plain_a")]);
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN));
     assert_eq!(rt.core().paint.keep.kept, cells_subtree);
 
     // Mutate wrapped, truncated, clamped, and rounded-clip LiveText nodes to overflowing strings.
@@ -160,10 +160,10 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     assert_eq!(rt.stats.commits, commits);
     assert_eq!(rt.core().paint.keep.check_mismatches, 0);
     for k in ["wrapped", "trunc", "clamped", "rounded"] {
-        assert!(!rt.core().paint.keep.clean[idx_of(&rt, k)], "{k} must repaint on update");
+        assert!(!rt.core().paint.keep.scan_flag(idx_of(&rt, k), SCAN_CLEAN), "{k} must repaint on update");
     }
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "cell_a")]);
-    assert!(rt.core().paint.keep.clean[idx_of(&rt, "cell_b")]);
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_a"), SCAN_CLEAN));
+    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN));
 
     let mut fresh2 = make_rt("987.65 bar", "200.00 bar", w_long, t_long, c_long, r_long);
     fresh2.frame(0.0);
@@ -324,6 +324,7 @@ fn held_header_after_dropping_sticky_never_copies_stale_paint() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn record_mismatch_counts_both_plain_and_scroll_and_enforces_strict_policy() {
     // Downstream debug builds (is_test = false) must never panic by default.
@@ -679,7 +680,15 @@ fn paint_order_scratch_unresolved_anchor_and_scroll_paths_reuse_and_rest_cleanly
     assert_eq!(rt.paint.unresolved_anchor_warnings.len(), 1);
     let first_ptr = rt.paint.order_first.as_ptr();
     let ranks_ptr = rt.paint.order_ranks.as_ptr();
-    assert!(rt.paint.order_first.capacity() > 200 && rt.paint.order_ranks.capacity() > 200);
+    assert!(
+        rt.paint.order_first.capacity() > 200
+            && rt.paint.order_ranks.capacity() > 100
+            && rt.paint.order_ranks.len() < rt.paint.order_first.len(),
+        "order_ranks should retain only non-default-rank nodes (len={}, first_len={}, cap={})",
+        rt.paint.order_ranks.len(),
+        rt.paint.order_first.len(),
+        rt.paint.order_ranks.capacity(),
+    );
     let vscroll_ptr = rt.commit.virtuals.values().next().unwrap().scroll_path.as_ptr();
 
     rt.update(|s, tx| {
@@ -752,7 +761,7 @@ fn a_kept_child_paints_again_when_its_parent_starts_or_stops_dissolving() {
 
         let child = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("child")).unwrap();
         assert_eq!(
-            strict.core().paint.keep.clean[child],
+            strict.core().paint.keep.scan_flag(child, SCAN_CLEAN),
             expect_clean,
             "step {step} dissolving={dissolving}: clean mismatch"
         );
@@ -818,7 +827,7 @@ fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
         );
         let kept = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("kept")).unwrap();
         assert_eq!(
-            strict.core().paint.keep.clean[kept],
+            strict.core().paint.keep.scan_flag(kept, SCAN_CLEAN),
             expect_clean,
             "step {step} alpha={alpha}: clean mismatch"
         );
@@ -830,4 +839,108 @@ fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
             "step {step} alpha={alpha}: force_copy instances differ from fresh paint"
         );
     }
+}
+#[test]
+fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
+    struct State {
+        sidebar_live: LiveText,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let spinner = el()
+            .key("spinner")
+            .size(16.0, 16.0)
+            .fill(Color::WHITE)
+            .looping(LoopSpec::rotation(1.0));
+        let sidebar = col()
+            .key("sidebar")
+            .w(180.0)
+            .gap(4.0)
+            .child(text("\u{6F22}").key("live_cjk").live_text(&s.sidebar_live))
+            .child(text("\u{6F22}").key("static_cjk"));
+        col().w_full().h_full().padding(8.0).child(spinner).child(sidebar)
+    }
+
+    let make = || {
+        Runtime::new(
+            State { sidebar_live: LiveText::new("\u{6F22}") },
+            view,
+            (240.0, 160.0),
+            Env::new(true, 1.0),
+        )
+    };
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+
+    let dt = 1.0 / 60.0;
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(dt);
+        r.frame(dt);
+    }
+
+    let idx_of = |rt: &Runtime<State>, k: &str| {
+        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+    };
+    let live_i = idx_of(&strict, "live_cjk");
+    let stat_i = idx_of(&strict, "static_cjk");
+    assert!(strict.core().paint.keep.on, "PaintKeep must be active on steady frames");
+    assert!(strict.core().paint.keep.scan_flag(live_i, SCAN_CLEAN), "steady live CJK label is kept");
+    assert!(strict.core().paint.keep.scan_flag(stat_i, SCAN_CLEAN), "steady static CJK label is kept");
+
+    let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
+    let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
+    let live_layout0 = strict.core().tree.nodes[live_i].text_layout().unwrap().clone();
+    let stat_layout0 = strict.core().tree.nodes[stat_i].text_layout().unwrap().clone();
+
+    let (orig_sans, orig_mono) = {
+        let (s, m) = strict.text.families();
+        (s.to_owned(), m.to_owned())
+    };
+    let next_sans = if orig_sans == "monospace" { "sans-serif" } else { "monospace" };
+
+    // Simulate font-family / async-fallback arrival (`drop_shaped()` + `follow_font_families()` relayout).
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        assert!(r.core_mut().text.set_families(next_sans, &orig_mono));
+        r.core_mut().commit.layout.mark_all_dirty();
+        r.core_mut().commit.relayout = true;
+    }
+
+    let relayouts0 = strict.stats.relayouts;
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+
+    assert_eq!(strict.stats.relayouts, relayouts0 + 1, "font change must commit via Relayout");
+    assert_ne!(strict.core().tree.nodes[live_i].epoch, live_epoch0, "live CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.nodes[stat_i].epoch, stat_epoch0, "static CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.nodes[live_i].text_layout().unwrap().address(), live_layout0.address());
+    assert_ne!(strict.core().tree.nodes[stat_i].text_layout().unwrap().address(), stat_layout0.address());
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+        "force_copy PaintKeep must repaint fresh CJK quads after text_epoch relayout",
+    );
+
+    // Next steady frame resumes copying the newly painted sidebar cleanly.
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(strict.core().paint.keep.on);
+    assert!(strict.core().paint.keep.scan_flag(live_i, SCAN_CLEAN));
+    assert!(strict.core().paint.keep.scan_flag(stat_i, SCAN_CLEAN));
+    #[cfg(debug_assertions)]
+    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches after settling");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+        "steady frame after relayout must match fresh paint byte-for-byte",
+    );
+
+    let _ = strict.core_mut().text.set_families(&orig_sans, &orig_mono);
 }
