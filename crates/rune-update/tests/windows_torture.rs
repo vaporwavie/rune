@@ -28,7 +28,7 @@ use rune_update::{
     fault::{FaultAction, FaultLedger, FaultPlan, FaultSite, with_fault_plan},
     handoff::windows::PublishFailure,
     store::MemoryUpdateStore,
-    tx::{BundleTx, TxState},
+    tx::{BundleTx, TxState, windows::os_has_txf_driver},
     windows::{
         FAULT_CROSS_DEVICE_EXDEV, beside,
         bundle::{self, FAULT_WIN_DISABLE_FILE_ID_INFO},
@@ -182,22 +182,6 @@ fn run_version(exe: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn wait_for_receipt_version(dir: &Path, ver: &str, timeout: Duration) -> bool {
-    let needle = format!("\"rune\":\"{ver}\"");
-    let start = now();
-    while now().saturating_duration_since(start) < timeout {
-        if let Ok(entries) = std::fs::read_dir(dir)
-            && entries
-                .flatten()
-                .any(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains(&needle)))
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    false
-}
-
 fn mk_apply_args(
     wait: u32,
     root: &Path,
@@ -234,12 +218,13 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     stamp_single_mode(&root.join(exe_name), "my-app", "1.0.0", "happy");
     assert_eq!(run_version(&root.join(exe_name)), "my-app 1.0.0 (dev)");
 
-    // (a) BundleTx direct lock + KTM TxF swap + rollback.
+    // (a) BundleTx direct lock + KTM TxF swap + rollback (or plain-fallback without txf.sys).
+    let expected_mode = if os_has_txf_driver() { "transacted" } else { "plain-fallback" };
     let tx_stage = stage_probe_dir(&root, "ready-tx-0", exe_name, "1.1.0", "happy");
     let mut tx = BundleTx::new(&root);
     tx.acquire_lock(false).expect("acquire InstallLock");
     assert_eq!(tx.state(), TxState::Locked);
-    assert_eq!(tx.swap(&tx_stage).unwrap().strategy, "transacted");
+    assert_eq!(tx.swap(&tx_stage).unwrap().strategy, expected_mode);
     assert_eq!(run_version(&root.join(exe_name)), "my-app 1.1.0 (dev)");
     tx.rollback().expect("BundleTx::rollback");
     assert_eq!(tx.state(), TxState::RolledBack);
@@ -264,10 +249,7 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     let def_upd = default_updates_dir(&root, None);
     let inside_upd = default_updates_dir(&root, Some(&root.join(".updates")));
     assert!(!rune_core::handoff::is_inside_install_dir(&def_upd, &root));
-    assert!(!rune_core::handoff::is_inside_install_dir(
-        &inside_upd,
-        &root
-    ));
+    assert!(!rune_core::handoff::is_inside_install_dir(&inside_upd, &root));
     assert!(
         hand_off_staged(
             &root,
@@ -317,7 +299,7 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     assert!(
         std::fs::read_to_string(updates.join("apply.log"))
             .unwrap()
-            .contains("2.0.0 is in place (transacted)")
+            .contains(&format!("2.0.0 is in place ({expected_mode})"))
     );
     #[cfg(feature = "win-install")]
     assert_eq!(
@@ -376,8 +358,8 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     assert_eq!(run_version(&root.join(exe_name)), "my-app 3.0.0 (dev)");
     assert!(!old_aside.exists());
 
-    // (f) Post-swap early-crash AND exit-0-without-receipt rollback (RUNE_READY_DIR unset ->
-    // supervisor creates <updates>\ready-<pid>, rolls back 3.0.0 -> root, keeps HKCU at 3.0.0!).
+    // (f) Post-swap early-crash AND exit-0-without-receipt rollback: retires crashed discard
+    // without moving it back to `st`, dual-writes `apply-failed.json`, and keeps HKCU at 3.0.0!
     for (tag, ver, mode) in [
         ("ready-v5-crash", "5.0.0", "crash_before_m"),
         ("ready-v5-no-receipt", "5.1.0", "install_on_quit"),
@@ -385,6 +367,8 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
         let st = stage_probe_dir(&root, tag, exe_name, ver, mode);
         let a = mk_apply_args(0, &root, &st, exe_name, ver, &updates, &sandbox, true);
         assert_eq!(supervisor::run_apply_args(&a, &iso_cfg), 1);
+        assert!(!st.exists(), "crashed bundle must not loop back into stage");
+        assert!(updates.join(receipt::LEGACY_APPLY_FAILED_FILE).is_file());
         assert_eq!(run_version(&root.join(exe_name)), "my-app 3.0.0 (dev)");
         let msg = receipt::take_apply_failure(&updates, "3.0.0", None).expect("apply-error.json");
         assert!(
@@ -407,8 +391,8 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
         );
     }
 
-    // (g) FailBeforeSwap honors retire_stage=true for a safe `.ready-*` sibling on publish failure.
-    let staged_bad = beside(&root, "ready-v6-retire");
+    // (g) PublishFailed preserves `.ready-*` (`retire_stage=false`) and dual-writes apply errors.
+    let staged_bad = beside(&root, "ready-v6-keep");
     std::fs::create_dir_all(&staged_bad).unwrap();
     std::fs::write(staged_bad.join("not-the-exe.txt"), b"incomplete").unwrap();
     let args_bad = mk_apply_args(
@@ -422,15 +406,14 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
         false,
     );
     assert_eq!(supervisor::run_apply_args(&args_bad, &iso_cfg), 1);
-    assert!(
-        !staged_bad.exists(),
-        "FailBeforeSwap retire_stage must remove stage"
-    );
+    assert!(staged_bad.exists(), "PublishFailed must preserve stage");
+    assert!(updates.join(receipt::APPLY_ERROR_FILE).is_file());
+    assert!(updates.join(receipt::LEGACY_APPLY_FAILED_FILE).is_file());
     #[cfg(feature = "win-install")]
     {
         rune_update::win_install::registry::remove_entry_under(&test_reg_base, &spec.app_id);
-        if let Err(e) = windows_registry::CURRENT_USER.remove_tree(&test_reg_base) {
-            assert_eq!(e.code().0, 0x8007_0002_u32 as i32, "remove_tree: {e:?}");
+        if let Err(e) = rune_core::win_reg::CURRENT_USER.remove_tree(&test_reg_base) {
+            assert_eq!(e.code(), 0x8007_0002_u32 as i32, "remove_tree: {e:?}");
         }
     }
     std::fs::remove_dir_all(&sandbox).ok();
@@ -520,11 +503,13 @@ fn windows_thin_launcher_exe_plus_dll_swap_and_helper_dll() {
         run_version(&root.join(exe_name)),
         "rune-thin-probe 2.0.0 (dev)"
     );
-    assert!(wait_for_receipt_version(
-        &ready_dir,
-        "2.0.0",
-        Duration::from_secs(5)
-    ));
+    // Inherited RUNE_READY_DIR must be ignored; supervisor uses its own `updates\ready-<pid>`.
+    assert!(std::fs::read_dir(&ready_dir).unwrap().next().is_none());
+    assert!(
+        std::fs::read_to_string(updates.join("apply.log"))
+            .unwrap()
+            .contains("replacement process ready")
+    );
 
     // install_on_quit (relaunch: false): v2.0.0 -> v3.0.0 with zero relaunched child.
     let ready_ioq = sandbox.join("ready-ioq");
@@ -719,10 +704,18 @@ fn windows_multi_profile_pid_tagged_ready_and_dead_helper_exe_dll_sweep() {
     let staging_dead = beside(&root, &format!("staging-{dead_pid}-1"));
     let old_dead = beside(&root, &format!("old-{dead_pid}"));
     let download_dead = updates.join(format!("download-{dead_pid}-1"));
+    let ready_dir_dead = updates.join(format!("ready-{dead_pid}"));
+    let ready_dir_live = updates.join(format!("ready-{live_pid}"));
     create_thin_bundle(&ready_live_old, exe_name, dll_name, "1.0.0");
     create_thin_bundle(&ready_dead_old, exe_name, dll_name, "1.0.0");
     create_thin_bundle(&ready_dead_new, exe_name, dll_name, "3.0.0");
-    for d in [&staging_dead, &old_dead, &download_dead] {
+    for d in [
+        &staging_dead,
+        &old_dead,
+        &download_dead,
+        &ready_dir_dead,
+        &ready_dir_live,
+    ] {
         std::fs::create_dir_all(d).unwrap();
     }
 
@@ -760,8 +753,13 @@ fn windows_multi_profile_pid_tagged_ready_and_dead_helper_exe_dll_sweep() {
     run_sweep();
     assert!(!oc_dead_exe.exists() && !oc_dead_dll.exists());
     assert!(!rn_dead_exe.exists() && !rn_dead_dll.exists());
-    assert!(!download_dead.exists() && !staging_dead.exists() && !old_dead.exists());
-    assert!(live_h_exe.is_file() && live_h_dll.is_file());
+    assert!(
+        !download_dead.exists()
+            && !ready_dir_dead.exists()
+            && !staging_dead.exists()
+            && !old_dead.exists()
+    );
+    assert!(ready_dir_live.is_dir() && live_h_exe.is_file() && live_h_dll.is_file());
 
     // Remove live helper files so `helper_running == false` while `live_pid` still owns `ready_live_old`.
     std::fs::remove_file(&live_h_exe).unwrap();

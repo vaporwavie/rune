@@ -457,7 +457,7 @@ fn unpack_dib_rejects_malformed_truncated_and_overflowing_headers() {
 
 #[test]
 fn dib_allows_fallback_only_for_size_valid_unsupported_formats() {
-    // Valid-sized legacy 8bpp / RLE4 / OS/2 BITMAPCOREHEADER may fall back to arboard.
+    // Valid-sized legacy 8bpp / RLE4 / OS/2 BITMAPCOREHEADER may enter legacy DIB decoding.
     assert!(dib_allows_fallback(&make_header(40, 64, 64, 8, BI_RGB)));
     assert!(dib_allows_fallback(&make_header(40, 64, 64, 4, BI_RLE4)));
     let mut core = vec![0u8; 12];
@@ -466,11 +466,11 @@ fn dib_allows_fallback_only_for_size_valid_unsupported_formats() {
     core[6..8].copy_from_slice(&16u16.to_le_bytes());
     assert!(dib_allows_fallback(&core));
 
-    // Oversized (>64 MP) and i32::MIN headers are blocked before reaching arboard.
+    // Oversized (>64 MP) and i32::MIN headers are blocked before legacy decoding.
     assert!(!dib_allows_fallback(&make_header(40, 10_000, 10_000, 8, BI_RLE8)));
     assert!(!dib_allows_fallback(&make_header(40, 1, i32::MIN, 8, BI_RGB)));
 
-    // Already-handled uncompressed 16/24/32bpp formats never re-enter arboard on failure.
+    // Already-handled uncompressed 16/24/32bpp formats never enter legacy DIB fallback on failure.
     assert!(!dib_allows_fallback(&make_header(124, 2, 2, 32, BI_BITFIELDS)));
     assert!(!dib_allows_fallback(&make_header(40, 2, 2, 24, BI_RGB)));
     assert!(!dib_allows_fallback(&[]));
@@ -678,4 +678,50 @@ fn windows_url_formats_encode_utf16le_ascii_fallback_and_round_trip() {
         bad_a.push(0);
         assert_eq!(decode_url_a(&bad_a), None, "{bad:?}");
     }
+}
+
+#[test]
+fn unpack_legacy_dib_decodes_indexed_rle_and_os2_core_headers() {
+    use super::windows::unpack_legacy_dib;
+
+    // 1. 8bpp BI_RGB 2x1 top-down: palette [red, blue]
+    let mut dib8 = make_header(40, 2, -1, 8, BI_RGB);
+    write_u32(&mut dib8, 32, 2);
+    dib8.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+    dib8.extend_from_slice(&[0, 1, 0, 0]);
+    assert_eq!(unpack_legacy_dib(&dib8), Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255])));
+
+    // 2. 4bpp BI_RGB 2x1 bottom-up: palette [green, white]
+    let mut dib4 = make_header(40, 2, 1, 4, BI_RGB);
+    write_u32(&mut dib4, 32, 2);
+    dib4.extend_from_slice(&[0, 255, 0, 0, 255, 255, 255, 0]);
+    dib4.extend_from_slice(&[0x01, 0, 0, 0]);
+    assert_eq!(unpack_legacy_dib(&dib4), Some((2, 1, vec![0, 255, 0, 255, 255, 255, 255, 255])));
+
+    // 3. 8bpp BI_RLE8 2x2: bottom row = [idx 0, idx 0], top row = [idx 1, idx 1]
+    let mut rle8 = make_header(40, 2, 2, 8, BI_RLE8);
+    write_u32(&mut rle8, 32, 2);
+    rle8.extend_from_slice(&[255, 0, 0, 0, 0, 0, 255, 0]); // idx 0 = blue, idx 1 = red
+    rle8.extend_from_slice(&[2, 0, 0, 0, 2, 1, 0, 1]); // 2x idx0, EOL, 2x idx1, EOF
+    assert_eq!(
+        unpack_legacy_dib(&rle8),
+        Some((
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 255, 0, 0, 255,
+                0, 0, 255, 255, 0, 0, 255, 255,
+            ]
+        ))
+    );
+
+    // 4. 12-byte OS/2 BITMAPCOREHEADER 24bpp 1x1
+    let mut core = vec![0u8; 12];
+    write_u32(&mut core, 0, 12);
+    core[4..6].copy_from_slice(&1u16.to_le_bytes());
+    core[6..8].copy_from_slice(&1u16.to_le_bytes());
+    core[8..10].copy_from_slice(&1u16.to_le_bytes());
+    core[10..12].copy_from_slice(&24u16.to_le_bytes());
+    core.extend_from_slice(&[10, 20, 30, 0]); // BGR + pad
+    assert_eq!(unpack_legacy_dib(&core), Some((1, 1, vec![30, 20, 10, 255])));
 }

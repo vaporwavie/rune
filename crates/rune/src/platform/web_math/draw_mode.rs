@@ -68,6 +68,22 @@ impl CpuReason {
     pub(crate) const fn allows_webgl_restore(self) -> bool {
         !self.awaits_initial_gpu()
     }
+
+    /// Settled window-scoped [`crate::RenderTier`] for a page drawing on `CpuCanvas` for this
+    /// reason: `None` while awaiting initial GPU startup (`PendingGpu`) or bounded WebGPU
+    /// device-loss recovery (`WebGpuRecovering`), matching `rune-host`, and
+    /// `Some(RenderTier::SoftwareCpu)` once settled on the CPU canvas.
+    pub(crate) const fn render_tier(self) -> Option<crate::RenderTier> {
+        match self {
+            Self::PendingGpu | Self::WebGpuRecovering => None,
+            Self::CpuOnly
+            | Self::InitFailed
+            | Self::ShaderFailed
+            | Self::HandoverTimedOut
+            | Self::WebGlLost
+            | Self::WebGpuExhausted => Some(crate::RenderTier::SoftwareCpu),
+        }
+    }
 }
 
 /// Payload-free mirror of `platform::web::gpu::Draw`, carrying [`CpuReason`] when drawing on
@@ -94,6 +110,9 @@ pub(crate) enum WebDrawEvent {
     /// Async WebGPU shader check failed on a CPU-fallback-eligible page; `has_cpu_canvas` is
     /// whether `CpuCanvas::under` succeeded when transitioning from `Gpu`.
     ShaderFailedFallback { has_cpu_canvas: bool },
+    /// Post-configure WebGPU swapchain acquisition failed on a CPU-fallback-eligible page;
+    /// `has_cpu_canvas` is whether `CpuCanvas::under` succeeded when transitioning from `Gpu`.
+    SwapchainFailedFallback { has_cpu_canvas: bool },
     /// `GpuLossPolicy::Terminal` latched (drops any GPU side and moves to `TerminalFailed`).
     TerminalLatch,
     /// `Browser::gpu_came` failed to build a `GpuSide` (`restoring` is `webgl_restoring`).
@@ -104,6 +123,8 @@ pub(crate) enum WebDrawEvent {
     HandoverCompleted,
     /// `HandoverState` timed out after `FINISH_LIMIT` (`fail_handover_timeout`).
     HandoverTimedOut,
+    /// `HandoverState` hit an uncaptured GPU error before flipping (`fail_handover_gpu_error`).
+    HandoverFailed,
     /// WebGPU device lost under `GpuLossPolicy::Recover` with `ScheduleRetry` and
     /// `LossAction::PauseForRestore`.
     WebGpuLostPause,
@@ -228,6 +249,14 @@ impl WebDrawMode {
                     clear_last_presented: true,
                 })
             }
+            (Self::Gpu, WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: true })
+            | (Self::HandingOver, WebDrawEvent::SwapchainFailedFallback { .. }) => {
+                *self = Self::Cpu(CpuReason::InitFailed);
+                Effects::one(WebDrawEffect::EnterCpu {
+                    reason: CpuReason::InitFailed,
+                    clear_last_presented: true,
+                })
+            }
             (Self::Gpu, WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: true }) => {
                 *self = Self::Cpu(CpuReason::WebGpuRecovering);
                 Effects::one(WebDrawEffect::EnterCpu {
@@ -258,6 +287,7 @@ impl WebDrawMode {
                 Self::Gpu,
                 WebDrawEvent::WebGlLostFallback { has_cpu_canvas: false }
                 | WebDrawEvent::ShaderFailedFallback { has_cpu_canvas: false }
+                | WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas: false }
                 | WebDrawEvent::WebGpuLostFallback { has_cpu_canvas: false }
                 | WebDrawEvent::WebGpuExhaustedFallback { has_cpu_canvas: false },
             ) => Effects::one(WebDrawEffect::FatalNoCpuCanvas),
@@ -265,6 +295,13 @@ impl WebDrawMode {
                 *self = Self::Cpu(CpuReason::HandoverTimedOut);
                 Effects::one(WebDrawEffect::EnterCpu {
                     reason: CpuReason::HandoverTimedOut,
+                    clear_last_presented: false,
+                })
+            }
+            (Self::HandingOver, WebDrawEvent::HandoverFailed) => {
+                *self = Self::Cpu(CpuReason::InitFailed);
+                Effects::one(WebDrawEffect::EnterCpu {
+                    reason: CpuReason::InitFailed,
                     clear_last_presented: false,
                 })
             }

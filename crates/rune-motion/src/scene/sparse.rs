@@ -16,6 +16,8 @@ const FLAG_RETIRING: u16 = 1 << 6;
 const FLAG_HAS_REVEAL: u16 = 1 << 7;
 const FLAG_HAS_ANCHOR: u16 = 1 << 8;
 const FLAG_HAS_RIDE_VERTICAL: u16 = 1 << 9;
+const FLAG_HAS_RESTING_CHILDREN: u16 = 1 << 10;
+const FLAG_EDGE_FRAME: u16 = 1 << 11;
 
 /// Default normalized transform anchor `(0.5, 0.5)` matching [`Effect::IDENTITY`].
 const DEFAULT_ANCHOR: Vec2 = Vec2::new(0.5, 0.5);
@@ -23,6 +25,16 @@ const DEFAULT_ANCHOR: Vec2 = Vec2::new(0.5, 0.5);
 #[inline]
 pub(super) fn is_default_anchor(a: Vec2) -> bool {
     a.x.to_bits() == DEFAULT_ANCHOR.x.to_bits() && a.y.to_bits() == DEFAULT_ANCHOR.y.to_bits()
+}
+
+/// True when `r` survives `Rect::edges()` -> `Rect::read_lanes()` without any ULP loss in `w`/`h`.
+#[inline]
+pub(super) fn rect_edges_roundtrip_exact(r: Rect) -> bool {
+    let rt = Rect::read_lanes(&r.edges());
+    rt.x.to_bits() == r.x.to_bits()
+        && rt.y.to_bits() == r.y.to_bits()
+        && rt.w.to_bits() == r.w.to_bits()
+        && rt.h.to_bits() == r.h.to_bits()
 }
 
 impl Node {
@@ -136,6 +148,37 @@ impl Node {
     }
 
     #[inline]
+    pub(super) const fn has_resting_children(&self) -> bool {
+        self.flag(FLAG_HAS_RESTING_CHILDREN)
+    }
+
+    #[inline]
+    pub(super) fn set_has_resting_children(&mut self, on: bool) {
+        self.set_flag(FLAG_HAS_RESTING_CHILDREN, on);
+    }
+
+    #[inline]
+    pub(super) const fn edge_frame(&self) -> bool {
+        self.flag(FLAG_EDGE_FRAME)
+    }
+
+    #[inline]
+    pub(super) fn set_edge_frame(&mut self, on: bool) {
+        self.set_flag(FLAG_EDGE_FRAME, on);
+    }
+
+    /// Presented local frame when no `prop::FRAME` track is allocated, matching edge-lane
+    /// reconstruction (`(x + w) - x`, `(y + h) - y`) after instant frame updates.
+    #[inline]
+    pub(super) fn display_frame(&self) -> Rect {
+        if self.edge_frame() {
+            Rect::read_lanes(&self.frame.edges())
+        } else {
+            self.frame
+        }
+    }
+
+    #[inline]
     pub(super) fn clear_present_dirty(&mut self) {
         self.node_flags &= !(FLAG_DIRTY | FLAG_PAINT_DIRTY | FLAG_CASCADES);
     }
@@ -203,5 +246,65 @@ impl Scene {
             self.nodes[i].set_has_ride_vertical(false);
             self.ride_verticals.remove(&(i as u32));
         }
+    }
+}
+
+/// Routes `u32` sorts through the workspace-shared [`rune_alloc::sort::sort_u32`] helper.
+#[inline]
+pub(in crate::scene) fn sort_u32(slice: &mut [u32]) {
+    rune_alloc::sort::sort_u32(slice);
+}
+
+/// Routes `(u64, u32)` sorts through the workspace-shared [`rune_alloc::sort::sort_u64_u32_pairs`]
+/// helper.
+#[inline]
+fn sort_u64_u32_pairs(slice: &mut [(u64, u32)]) {
+    rune_alloc::sort::sort_u64_u32_pairs(slice);
+}
+
+/// Sorts active slot indices in place by ascending `order_pos[slot]` via the `order` /
+/// `order_pos` bijection (`order[order_pos[slot]] == slot`), avoiding heap allocation and
+/// closure-monomorphized `ipnsort` copies.
+pub(in crate::scene) fn sort_slots_by_order(slots: &mut [u32], order_pos: &[u32], order: &[u32]) {
+    if slots.len() < 2 {
+        return;
+    }
+    for slot in slots.iter_mut() {
+        let pos = order_pos[*slot as usize];
+        debug_assert_eq!(order[pos as usize], *slot);
+        *slot = pos;
+    }
+    sort_u32(slots);
+    for pos in slots.iter_mut() {
+        *pos = order[*pos as usize];
+    }
+}
+
+/// Sorts `slots` in place by ascending `keys[slot]` via [`sort_u64_u32_pairs`], keeping small
+/// sibling runs on the stack without allocating.
+pub(in crate::scene) fn sort_slots_by_u64_keys(slots: &mut [u32], keys: &[u64]) {
+    const INLINE: usize = 32;
+    let len = slots.len();
+    if len < 2 {
+        return;
+    }
+    if len <= INLINE {
+        let mut buf = [(0u64, 0u32); INLINE];
+        for (dst, &slot) in buf[..len].iter_mut().zip(slots.iter()) {
+            *dst = (keys[slot as usize], slot);
+        }
+        sort_u64_u32_pairs(&mut buf[..len]);
+        for (dst, &(_, slot)) in slots.iter_mut().zip(buf[..len].iter()) {
+            *dst = slot;
+        }
+        return;
+    }
+    let mut buf: Vec<(u64, u32)> = slots
+        .iter()
+        .map(|&slot| (keys[slot as usize], slot))
+        .collect();
+    sort_u64_u32_pairs(&mut buf);
+    for (dst, &(_, slot)) in slots.iter_mut().zip(buf.iter()) {
+        *dst = slot;
     }
 }

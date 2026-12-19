@@ -1,6 +1,10 @@
 //! Unit and bit-exact parity tests for `shift::plan` under constant 1/64-quantized `rigid_corr`
 //! and high-velocity fallback `WheelEase` snapping.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
 use crate::text::outline::Support;
@@ -104,16 +108,17 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut stack = col().key("stack").w_full().growth(GrowthSpec::default());
-        // Fractional first row height (24.25 pt @ 1.5x = 36.375 px) puts the pinned bottom scroll
-        // offset on a fractional 1/64-px phase so `hold_corr` holds a constant non-zero 1/64-px
-        // `rigid_corr[1]` across every frame of the growth climb.
+        // Odd integer first row height (25.0 pt @ 1.25x -> `st.max = 117.0 pt = 146.25 px`)
+        // avoids Taffy logical-point rounding while putting the pinned bottom scroll offset on a
+        // fractional 1/64-px phase so `hold_corr` holds constant non-zero `rigid_corr[1] = +0.25`
+        // across every frame of the growth climb.
         stack = stack.child(
             el().key("phase-pad")
-                .size(220.0, 24.25)
+                .size(220.0, 25.0)
                 .fill(Color::WHITE.alpha(0.2)),
         );
         for i in 0..10 {
-            let row_el = if i == 8 {
+            let row_el = if i == 9 {
                 el().key("growing")
                     .size(220.0, s.grow_h)
                     .fill(Color::WHITE.alpha(0.35))
@@ -146,7 +151,7 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
         )
     }
 
-    let scale = 1.5_f32;
+    let scale = 1.25_f32;
     let vp = (240.0, 180.0);
     let mut rts = [(); 3].map(|_| Runtime::new(State { grow_h: 24.0 }, view, vp, Env::new(true, scale)));
     for r in &mut rts {
@@ -173,7 +178,7 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
     for step in 1..=60 {
         strict.frame(1.0 / 120.0);
         let moving = copy.frame(1.0 / 120.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
 
         let label = format!("hold_corr step={step}");
@@ -199,13 +204,13 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
             let text_idx = strict.tree.nodes.iter().position(|n| n.named("text-card")).unwrap();
             let text_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[text_idx]);
             if text_cold.rigid_gliding[1] && text_cold.rigid_corr[1] != 0.0 {
-                if let Some(plan) = strict.paint.keep.verify_shift[plain_idx]
+                if let Some(plan) = strict.paint.keep.or_init().verify_shift[plain_idx]
                     && plan.mode == ShiftMode::Visible
                     && (plan.flags & (HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH)) == 0
                 {
                     saw_plain_card_verify_shift = true;
                 }
-                if let Some(plan) = strict.paint.keep.verify_shift[text_idx]
+                if let Some(plan) = strict.paint.keep.or_init().verify_shift[text_idx]
                     && plan.mode == ShiftMode::Visible
                     && (plan.flags & HAS_OUTLINE_GLYPH) != 0
                 {
@@ -286,7 +291,7 @@ fn fallback_wheel_ease_snap_and_tail_transitions_keep_bit_exact_paint_keep_parit
         for step in 1..=90 {
             strict.frame(1.0 / 120.0);
             let moving = copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
 
             let label = format!("wheel parity scale={scale} step={step}");

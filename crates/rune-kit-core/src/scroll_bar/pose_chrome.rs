@@ -13,23 +13,24 @@ use std::rc::Rc;
 use rune::present::{ScrollChromeDriver, VerticalNativeBarSnapshot, VerticalNativeChromeSpec};
 
 use super::bar::{Bar, track_len_with};
-use super::style::{ScrollBarStyle, ShowMode};
-use super::visibility::{BarState, FADE_TAIL, Glide, Phase};
+use super::style::{ScrollBarStyle, ShowMode, is_instant_anim};
+use super::visibility::{BarState, Glide, Phase};
 
 impl ScrollBarStyle {
     /// Returns `true` when this style belongs to the certified declarative vertical subset
     /// eligible for `PoseOnly` GPU scroll-chrome patching once its opacity/width/tint animations
     /// have settled.
     pub(super) fn is_certified_vertical_native(&self) -> bool {
-        let instant_native = self.track.hold.is_zero()
-            && self.track.enter == rune::Anim::INSTANT
-            && self.track.leave == rune::Anim::INSTANT
+        let instant_native = self.track.effective_hold().is_zero()
+            && is_instant_anim(self.track.enter)
+            && is_instant_anim(self.track.leave)
             && self.track.tint == rune::Spring::NONE;
         let scroll_view_pill = matches!(self.track.show, ShowMode::Overlay | ShowMode::Always)
             && self.track.thumb_only
             && (self.width - self.hover_width).abs() <= 1e-4
-            && (self.track.area_reveals || self.track.hold.is_zero());
+            && (self.track.area_reveals || self.track.effective_hold().is_zero());
         !self.track.x
+            && !self.track.start_edge
             && self.arrows.is_none()
             && self.track.arrow == 0.0
             && self.track_fill.is_none()
@@ -54,17 +55,69 @@ pub(super) fn paired(bar: Rc<Bar>, overlay: bool, x: Rc<Bar>, x_overlay: bool) -
     Rc::new(NativeBarChromeDriver { bar, overlay, horizontal: Some((x, x_overlay)) })
 }
 
-impl ScrollChromeDriver for NativeBarChromeDriver {
-    fn on_normal_scroll(&self, at: rune::ScrollPos, _scrolled: bool, _instant: bool, _now: f64) {
-        if let Some((x, overlay)) = &self.horizontal {
-            let mut drawn = at;
-            drawn.viewport = at.drawn;
-            let (cv, ch) = super::resolve_corners(drawn, &self.bar.style(), &x.style());
-            self.bar.follow_with_corner(at, self.overlay, cv);
-            x.follow_with_corner(at, *overlay, ch);
+impl Bar {
+    /// When the pointer catches a moving edge, drag both edges by the
+    /// viewport's travel. Returning to the proportional size waits for release.
+    pub(super) fn held_pill(&self, prev: rune::ScrollPos, at: rune::ScrollPos, len: f32) -> Option<(f32, f32)> {
+        if !self.returning.get() || !self.thumb_pressed() || at.max[1] <= 0.0 { return None; }
+        let [_, y, _, h] = self.slot.get();
+        let travel = len - self.pill_at(at, len, true).1;
+        let moved = (at.offset[1] - prev.offset[1]) * travel / at.max[1];
+        Some(((y - self.style().track.arrow + moved).clamp(0.0, (len - h).max(0.0)), h.min(len)))
+    }
+
+    /// The viewport is already on a spring. Spend the same fraction of the
+    /// remaining track as it spent of the remaining scroll. An anchor correction
+    /// can move the viewport back: keep the last edges until it advances again.
+    pub(super) fn returning_pill(&self, prev: rune::ScrollPos, mut at: rune::ScrollPos, len: f32, [y, h]: [f32; 2]) -> Option<(f32, f32)> {
+        let track = self.style().track;
+        if track.x || h <= 0.0 || prev.max[1] <= 0.0 { return None; }
+        let remaining = at.max[1] - prev.offset[1];
+        let u = if at.offset[1] >= at.max[1] {
+            1.0
+        } else if remaining > 0.0 {
+            ((at.offset[1] - prev.offset[1]) / remaining).clamp(0.0, 1.0)
         } else {
-            self.bar.follow_with_corner(at, self.overlay, 0.0);
-        }
+            0.0
+        };
+        at.offset[1] = at.max[1];
+        let (end, height) = self.pill_at(at, len, true);
+        // A shorter track may leave no room for the old thumb.
+        let size = (h + (height - h) * u).min(len);
+        let start = y - track.arrow;
+        Some(((start + (end - start) * u).clamp(0.0, (len - size).max(0.0)), size))
+    }
+}
+
+impl NativeBarChromeDriver {
+    fn follow(&self, at: rune::ScrollPos, scrolled: bool, returning: Option<[f32; 2]>) {
+        let suppress_glide = scrolled
+            || matches!(at.source, rune::ScrollSource::Direct | rune::ScrollSource::Momentum);
+        super::visibility::with_glide_suppressed(suppress_glide || returning.is_some(), || {
+            if let Some((x, overlay)) = &self.horizontal {
+                let mut drawn = at;
+                drawn.viewport = at.drawn;
+                let (cv, ch) = super::resolve_corners(drawn, &self.bar.style(), &x.style());
+                self.bar.follow_with_corner(at, self.overlay, cv, returning);
+                x.follow_with_corner(at, *overlay, ch, None);
+            } else {
+                self.bar.follow_with_corner(at, self.overlay, 0.0, returning);
+            }
+        });
+    }
+}
+
+impl ScrollChromeDriver for NativeBarChromeDriver {
+    fn on_normal_scroll(&self, at: rune::ScrollPos, scrolled: bool, _instant: bool, _now: f64) {
+        self.follow(at, scrolled, None);
+    }
+
+    fn on_return_scroll(&self, at: rune::ScrollPos, _instant: bool, _now: f64, drawn: &dyn Fn() -> Option<[f32; 2]>) {
+        let [_, y, _, h] = self.bar.slot.get();
+        // The length spring may outlive its wall-clock estimate in slow motion.
+        // After takeover, each return step snaps the slot to the viewport's pace.
+        let start = if self.bar.returning.get() { [y, h] } else { drawn().unwrap_or([y, h]) };
+        self.follow(at, false, Some(start));
     }
 
     fn project_kept_scroll(&self, at: rune::ScrollPos) -> bool {
@@ -84,11 +137,11 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
             return None;
         }
         let state = self.bar.state.get();
-        if state.gliding(now) {
+        if state.gliding(now) || self.bar.returning.get() {
             return None;
         }
         let at = self.bar.pos.get();
-        let (_, shows) = track_len_with(at, &style.track, 0.0);
+        let (track_len, shows) = track_len_with(at, &style.track, 0.0);
         let thumb_width = if self.bar.wide() { style.hover_width } else { style.width };
         let settled_thumb = || {
             (self.bar.thumb.get()[2] - thumb_width).abs() <= 1e-3
@@ -108,16 +161,12 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
             {
                 false
             }
-            BarState::Overlay { phase: Phase::Pulsing { until }, glide: Glide::Idle }
-                if shows && self.overlay && now < until - FADE_TAIL =>
+            BarState::Overlay { phase: Phase::Pulsing { hold_until, .. }, glide: Glide::Idle }
+                if shows && self.overlay && now < hold_until =>
             {
-                let delay = f64::from(style.reveal_hit_delay());
-                if !style.track.gutter && !self.bar.hit_gate.get().is_ready(delay, now) {
-                    return None;
-                }
                 // `Live::pulse(1.0, 0.0, hold)` stores rest `0.0` in `opacity.get()` while the
-                // active hold plateau renders at `1.0`; `chrome.rs` verifies `!is_node_animating`
-                // and exact 128-byte `thumb` quad parity before arming.
+                // reveal ramp and hold plateau animate `prop::OPACITY`; `chrome.rs` verifies only
+                // fade opacity is active and exact 128-byte `thumb` quad parity before arming.
                 if !settled_thumb()
                     || (self.bar.opacity.get() > 1e-4 && (self.bar.opacity.get() - 1.0).abs() > 1e-4)
                 {
@@ -131,11 +180,10 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
                     && (self.bar.revealed()
                         || matches!(state, BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, .. } if now < hold_until)) =>
             {
-                let delay = f64::from(style.reveal_hit_delay());
-                if !style.track.gutter && !self.bar.hit_gate.get().is_ready(delay, now) {
-                    return None;
-                }
-                if !settled_visuals() {
+                // Overlay fade opacity (`200 ms` `CSS_FADE`) and delayed `press-hover` hit gate
+                // are handled on `PoseOnly` without blocking arming; only thumb geometry/fill must
+                // be settled.
+                if !settled_thumb() {
                     return None;
                 }
                 true
@@ -153,7 +201,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
                 top_offset: style.track.top,
                 end_offset: style.track.end,
                 inset: style.track.inset,
-                min_thumb: style.track.min_thumb,
+                min_thumb: style.track.min_thumb_for(track_len),
                 clear_border: style.track.border,
                 device_pixels: style.track.pixels,
                 gutter: style.track.gutter,
@@ -168,7 +216,8 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
 
     fn vertical_thumb_metrics(&self, _now: f64) -> Option<(f32, f32, f32)> {
         let style = self.bar.style.get()?;
-        Some((style.track.min_thumb, style.track.pixels, style.track.border))
+        let (track_len, _) = track_len_with(self.bar.pos.get(), &style.track, self.bar.corner.get());
+        Some((style.track.min_thumb_for(track_len), style.track.pixels, style.track.border))
     }
 
     fn commit_pose_scroll(
@@ -180,6 +229,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
         now: f64,
     ) {
         at.viewport = at.drawn;
+        self.bar.returning.set(false);
         self.bar.pos.set(at);
         self.bar.note_now(now);
         if overlay
@@ -195,7 +245,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
                 self.bar.state.get(),
                 BarState::Overlay { phase: Phase::Pulsing { .. }, .. }
             );
-            let hold_until = now + self.bar.style().track.hold.as_secs_f64();
+            let hold_until = now + self.bar.style().track.effective_hold().as_secs_f64();
             self.bar.state.set(BarState::Overlay {
                 phase: Phase::HeldScrolled { hold_until },
                 glide: Glide::Idle,
@@ -219,7 +269,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
             return None;
         }
         let style = self.bar.style.get()?;
-        if style.track.hold.is_zero() {
+        if style.track.effective_hold().is_zero() {
             return None;
         }
         match self.bar.state.get() {

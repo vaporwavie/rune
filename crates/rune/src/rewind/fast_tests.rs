@@ -1,6 +1,8 @@
 //! Unit tests for `Rewind` fast-path unblocking (`Tape::record_unchanged`, `RecState`,
 //! `idle_paint`, `loop_step` opacity/cycle/slide guards), `REWIND_GAUGE`, and `trim_unused`.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::time::Duration;
 
 use super::tape::{REWIND_GAUGE, RecEvent, RecState, Tape, quantize};
@@ -490,7 +492,7 @@ fn loop_step_opacity_slots_unblocked_with_rewind_and_match_fresh_clip() {
         rt.frame(0.0);
         rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
         rt.state.op.set(0.2);
-        rt.frame(DT);
+        rt.frame(0.0);
         rt
     };
     let (mut fast, mut ref_rt) = (make_spring(), make_spring());

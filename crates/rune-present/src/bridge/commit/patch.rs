@@ -10,15 +10,15 @@ use crate::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bound
 use crate::frame::PresentedFrame;
 use crate::geom::PresentRect;
 use crate::patch::{FallbackRejection, PropertyUpdate, ScenePatch, StructuralOp};
-use crate::types::{RetainedLayerDesc, RetainedLayerId};
+use crate::types::RetainedLayerDesc;
 
 impl PresentBridge {
     /// Diffs `eligible` and `fallbacks` against `self.committed` into one patch: fallbacks and
     /// removals first, then inserts and in-place updates, then a reorder when the order changed.
     pub(super) fn commit_as_patch(
         &mut self,
-        eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
-        fallbacks: Vec<FallbackEntry>,
+        eligible: &mut Vec<(RetainedLayerSpec, RetainedLayerContent)>,
+        fallbacks: &mut Vec<FallbackEntry>,
         viewport: PresentRect,
         dpi_scale: f32,
         viewport_changed: bool,
@@ -42,8 +42,9 @@ impl PresentBridge {
 
         // Non-duplicate fallback for a previously-retained layer routes through Insert with traits
         // so the presenter removes the stale layer and emits LayerFallback (no double-draw).
-        let mut handled_removed: Vec<RetainedLayerId> = Vec::new();
-        for (id, traits, reason, _, duplicate_id) in fallbacks {
+        let mut handled_removed = core::mem::take(&mut self.capture_pool.scratch_handled_removed);
+        handled_removed.clear();
+        for (id, traits, reason, _, duplicate_id) in fallbacks.drain(..) {
             if !duplicate_id && let Some(old) = self.committed.remove(&id) {
                 for r in old.hit_regions.iter() {
                     self.bump_target_generation(r.target);
@@ -72,14 +73,20 @@ impl PresentBridge {
             }
         }
 
-        let live_ids: Vec<RetainedLayerId> = eligible.iter().map(|(s, _)| s.id).collect();
-        let gone: Vec<RetainedLayerId> = self
-            .committed
-            .keys()
-            .copied()
-            .filter(|id| !live_ids.contains(id) && !handled_removed.contains(id))
-            .collect();
-        for id in gone {
+        let mut live_ids = core::mem::take(&mut self.capture_pool.scratch_live_ids);
+        live_ids.clear();
+        live_ids.extend(eligible.iter().map(|(s, _)| s.id));
+        let mut gone = core::mem::take(&mut self.capture_pool.scratch_gone);
+        gone.clear();
+        gone.extend(
+            self.committed
+                .keys()
+                .copied()
+                .filter(|id| !live_ids.contains(id) && !handled_removed.contains(id)),
+        );
+        handled_removed.clear();
+        self.capture_pool.scratch_handled_removed = handled_removed;
+        for id in gone.drain(..) {
             if let Some(old) = self.committed.remove(&id) {
                 for r in old.hit_regions.iter() {
                     self.bump_target_generation(r.target);
@@ -89,8 +96,9 @@ impl PresentBridge {
             patch = patch.with_structural(StructuralOp::Remove { id });
             ops_added = true;
         }
+        self.capture_pool.scratch_gone = gone;
 
-        for (idx, (spec, content)) in eligible.into_iter().enumerate() {
+        for (idx, (mut spec, content)) in eligible.drain(..).enumerate() {
             self.capture_pool.fill_hit_regions_scratch(&content.targets);
             let existing = self.committed.remove(&spec.id);
             // Only re-insert when brand new or scrollability flips; bounds, clip, and
@@ -102,10 +110,22 @@ impl PresentBridge {
             if needs_reinsert {
                 let had_existing = existing.is_some();
                 let prev_impulse_seq = existing.as_ref().and_then(|m| m.last_scroll_impulse_seq);
-                let mut hit_regions = existing.map_or_else(Vec::new, |m| m.hit_regions);
-                hit_regions.clone_from(&self.capture_pool.scratch_hit_regions);
+                let hit_regions = Self::shared_hit_regions(
+                    &self.capture_pool.scratch_hit_regions,
+                    existing.as_ref().map(|m| &m.hit_regions),
+                );
+                let resource_fences = Self::shared_resource_fences(
+                    core::mem::take(&mut spec.resource_fences),
+                    existing.as_ref().map(|m| &m.resource_fences),
+                );
                 let generation = self.layer_generation_for(spec.id, had_existing);
-                let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
+                let desc = Self::make_layer_desc(
+                    &spec,
+                    &content,
+                    generation,
+                    Arc::clone(&hit_regions),
+                    Arc::clone(&resource_fences),
+                );
                 patch = patch.with_structural(StructuralOp::Insert {
                     layer: Box::new(desc),
                     index: Some(idx),
@@ -122,7 +142,7 @@ impl PresentBridge {
                 }
                 self.committed.insert(
                     spec.id,
-                    Self::committed_meta(spec, &content, generation, hit_regions),
+                    Self::committed_meta(spec, &content, generation, hit_regions, resource_fences),
                 );
                 ops_added = true;
             } else if let Some(mut meta) = existing {
@@ -152,23 +172,28 @@ impl PresentBridge {
                     meta.content_key = content.key;
                     ops_added = true;
                 }
-                if meta.resource_fences != spec.resource_fences {
+                if &*meta.resource_fences != spec.resource_fences.as_slice() {
+                    let shared = Self::shared_resource_fences(
+                        core::mem::take(&mut spec.resource_fences),
+                        None,
+                    );
                     patch = patch.with_structural(StructuralOp::UpdateResourceFences {
                         id: spec.id,
-                        fences: spec.resource_fences.clone(),
+                        fences: Arc::clone(&shared),
                     });
-                    meta.resource_fences = spec.resource_fences;
+                    meta.resource_fences = shared;
                     ops_added = true;
                 }
-                if meta.hit_regions != self.capture_pool.scratch_hit_regions {
+                if &*meta.hit_regions != self.capture_pool.scratch_hit_regions.as_slice() {
                     let generation = self.layer_generation_for(spec.id, true);
-                    meta.hit_regions
-                        .clone_from(&self.capture_pool.scratch_hit_regions);
+                    let shared =
+                        Self::shared_hit_regions(&self.capture_pool.scratch_hit_regions, None);
                     patch = patch.with_structural(StructuralOp::ReplaceHitRegions {
                         id: spec.id,
                         generation,
-                        hit_regions: meta.hit_regions.clone(),
+                        hit_regions: Arc::clone(&shared),
                     });
+                    meta.hit_regions = shared;
                     meta.generation = generation;
                     ops_added = true;
                 }
@@ -226,6 +251,7 @@ impl PresentBridge {
                     meta.last_scroll_impulse_seq = Some(seq);
                     ops_added = true;
                 }
+                meta.independent_present = spec.independent_present;
                 self.committed.insert(spec.id, meta);
             }
             self.contents.push(content);
@@ -237,7 +263,10 @@ impl PresentBridge {
             }
             ops_added = true;
         }
+        live_ids.clear();
+        self.capture_pool.scratch_live_ids = live_ids;
 
+        self.last_commit_had_ops = ops_added;
         if !ops_added {
             return self.sample_or_latest(now_s);
         }

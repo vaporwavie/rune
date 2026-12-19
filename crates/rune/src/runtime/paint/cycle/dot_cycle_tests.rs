@@ -1,6 +1,10 @@
 //! Cross-platform unit tests for single-element [`DotCycle`] painting, `PaintKeep` copy &
 //! clock re-sampling, `loop_step` parity, and macOS Core Animation offload eligibility / fallback.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::{BlendMode, Color, Cx, Cycle, Direction, DotCycle, DotCycleDot, El, Env, Runtime, col, el, row, text};
 use crate::render::KIND_RECT;
 
@@ -94,9 +98,9 @@ fn paint_keep_copies_unchanged_rows_with_dot_cycle_spinners_and_resamples_dots()
     rt.update(|s, _| s.labels[4] = "Row 4 updated".into());
     rt.frame(0.25);
     assert!(
-        rt.core().paint.keep.last_kept >= 27,
+        rt.core().paint.keep.or_init().last_kept >= 27,
         "all 9 unchanged rows (27 nodes) must be copied by PaintKeep, got {}",
-        rt.core().paint.keep.last_kept
+        rt.core().paint.keep.or_init().last_kept
     );
     let dots_t25 = gpu_dot_instances(&rt);
     assert_eq!(dots_t25.len(), 250);
@@ -121,9 +125,9 @@ fn paint_keep_copies_unchanged_rows_with_dot_cycle_spinners_and_resamples_dots()
     rt_verify.frame(0.0);
     rt_verify.update(|s, _| s.labels[4] = "Row 4 updated".into());
     rt_verify.frame(0.25);
-    assert!(rt_verify.core().paint.keep.last_kept >= 27);
+    assert!(rt_verify.core().paint.keep.or_init().last_kept >= 27);
     #[cfg(debug_assertions)]
-    assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt_verify.core().paint.keep.or_init().check_mismatches, 0);
 
     // 3. Core Animation offload path (`native_dot_cycles = true`): all 9 unchanged rows copy cleanly,
     //    all 10 spinners remain offloaded with 0 GPU dot instances and 0 loop wakes.
@@ -137,7 +141,7 @@ fn paint_keep_copies_unchanged_rows_with_dot_cycle_spinners_and_resamples_dots()
 
     rt_ca.update(|s, _| s.labels[4] = "Row 4 updated".into());
     rt_ca.frame(0.25);
-    assert!(rt_ca.core().paint.keep.last_kept >= 27);
+    assert!(rt_ca.core().paint.keep.or_init().last_kept >= 27);
     assert_eq!(rt_ca.core().paint.host_dot_cycles().len(), 10);
     assert!(gpu_dot_instances(&rt_ca).is_empty());
     assert_eq!(rt_ca.wake_deadline(), None);
@@ -448,7 +452,7 @@ fn dot_cycle_raised_modal_fallback_keeps_paint_keep_sound() {
     rt.frame(0.0);
 
     assert!(rt.core().tree.has_raise);
-    assert!(rt.core().paint.fast.last_build_tree_order);
+    assert!(rt.core().paint.fast.or_init().last_build_tree_order);
     assert!(rt.core().paint.host_dot_cycles().is_empty(), "raised overlay must force GPU fallback");
     assert_eq!(gpu_dot_instances(&rt).len(), 25, "Frame 0 fallback must splice 25 GPU dots");
 
@@ -459,7 +463,7 @@ fn dot_cycle_raised_modal_fallback_keeps_paint_keep_sound() {
     rt.update(|s, _| s.label = "v2");
     fresh.update(|s, _| s.label = "v2");
     rt.frame(0.25);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(0.25);
 
     assert!(rt.core().paint.host_dot_cycles().is_empty());
@@ -619,7 +623,7 @@ fn dot_cycle_ca_rejects_truncate_fade_text_and_out_of_rect_dots() {
                 .absolute(20.0, 10.0)
                 .size(16.0, 16.0)
                 .pixel_snap(false)
-                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: *dots, essential: false }),
+                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots, essential: false }),
         )
     }
     for dots in [OVERHANG_RIGHT, OVERHANG_LEFT] {
@@ -729,7 +733,7 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().paint.host_dot_cycles().len(), 1, "x=20: interior tab spinner stays on CA");
     assert!(gpu_dot_instances(&rt).is_empty());
-    assert_eq!(rt.wake_deadline(), None);
+    assert_eq!(rt.ambient, None); rt.frame(0.05); assert_eq!(rt.wake_deadline(), None);
 
     // At scroll_x = 70: spinner moves to x = 10..26, overlapping the 16 pt left linear fade ramp;
     // must seamlessly fall back to GPU dots with exact edge fade.
@@ -737,14 +741,15 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
     rt.frame(2.0 / 60.0);
     assert!(rt.core().paint.host_dot_cycles().is_empty(), "x=70: spinner in left fade ramp must use GPU");
     assert_eq!(gpu_dot_instances(&rt).len(), 25);
-    assert!(rt.wake_deadline().is_some());
+    assert!(rt.ambient.is_some_and(|a| (a - 1.0 / 30.0).abs() < 1e-6), "x=70: GPU fallback must arm 30 Hz ambient");
+    rt.frame(0.05); assert!(rt.wake_deadline().is_some(), "x=70: GPU fallback wake must persist past scroll hold");
 
     // Scrolling back to scroll_x = 20 returns the spinner to the interior and resumes CA offload.
     rt.update(|_, tx| tx.scroll_to_instant("strip", 20.0, 0.0));
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.core().paint.host_dot_cycles().len(), 1, "x=20 again: spinner returns to CA");
     assert!(gpu_dot_instances(&rt).is_empty());
-    assert_eq!(rt.wake_deadline(), None);
+    assert_eq!(rt.ambient, None); rt.frame(0.05); assert_eq!(rt.wake_deadline(), None);
 
     // 2. Vertical TabStrip-style feather & explicit-stops `scroll_fade`.
     fn vert_view(use_stops: &bool, _: &mut Cx<bool>) -> El {
@@ -780,7 +785,7 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
             "use_stops={use_stops} y=20: interior vertical spinner offloads to CA"
         );
         assert!(gpu_dot_instances(&vrt).is_empty());
-        assert_eq!(vrt.wake_deadline(), None);
+        assert_eq!(vrt.ambient, None); vrt.frame(0.05); assert_eq!(vrt.wake_deadline(), None);
 
         // Scroll to y = 40: spinner at y = 10..26 enters top 16 pt fade ramp -> GPU fallback.
         vrt.update(|_, tx| tx.scroll_to_instant("vstrip", 0.0, 40.0));
@@ -790,7 +795,8 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
             "use_stops={use_stops} y=40: spinner in top fade ramp must use GPU"
         );
         assert_eq!(gpu_dot_instances(&vrt).len(), 25);
-        assert!(vrt.wake_deadline().is_some());
+        assert!(vrt.ambient.is_some_and(|a| (a - 1.0 / 30.0).abs() < 1e-6), "use_stops={use_stops} y=40: GPU fallback must arm 30 Hz ambient");
+        vrt.frame(0.05); assert!(vrt.wake_deadline().is_some(), "use_stops={use_stops} y=40: GPU fallback wake must persist past scroll hold");
     }
 
     // 3. Overlap fallback inside a partial-ramp `scroll_fade` (`0 < scroll_x < full_at`, so
@@ -839,7 +845,7 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
     let mut gpu_fresh = Runtime::new(true, overlapped_partial_scroll_fade_view, (260.0, 48.0), Env::new(true, 2.0));
     gpu_fresh.frame(0.0);
     gpu_fresh.update(|_, tx| tx.scroll_to_instant("strip", 5.0, 0.0));
-    gpu_fresh.core_mut().paint.keep.off_once = true;
+    gpu_fresh.core_mut().paint.keep.or_insert().off_once = true;
     gpu_fresh.frame(1.0 / 60.0);
 
     assert!(ca_fb.core().paint.host_dot_cycles().is_empty());

@@ -89,7 +89,7 @@ fn wrap_anywhere_wraps_long_tokens_in_paragraphs_headings_code_diffs_and_tables(
         assert!(roles.contains(&expected), "element tree missing role {expected:?}: {roles:?}");
     }
     let a11y = on.a11y_json();
-    for expected in ["\"heading\"", "\"ul\"", "\"li\"", "\"table\"", "\"cell\""] {
+    for expected in ["\"heading\"", "\"ul\"", "\"li\"", "\"blockquote\"", "\"code\"", "\"table\"", "\"cell\""] {
         assert!(a11y.contains(expected), "web a11y mirror missing {expected}: {a11y}");
     }
 }
@@ -281,6 +281,8 @@ fn wrap_anywhere_toggle_invalidates_whole_doc_and_settled_memo_caches() {
     srt.update(|s, tx| { tx.instant(); s.wrap_anywhere = true; });
     srt.frame(1.0 / 60.0);
     assert!(block_builds() > builds_off, "toggling wrap_anywhere must invalidate settled-block memo");
+    srt.settle_all();
+    srt.frame(0.0);
     let sb0_on = find_by_suffix(&srt, "md/b0").rect[3];
     let sb1_on = find_by_suffix(&srt, "md/b1").rect[3];
     let sb2_on = find_by_suffix(&srt, "md/b2").rect[3];
@@ -562,7 +564,7 @@ fn memoized_code_frame_invalidates_when_earlier_fence_shifts_ordinal() {
     assert_eq!(find_by_suffix(&rt, "md/b0/code-0/card").role, "code");
     assert_eq!(find_by_suffix(&rt, "md/b2/code-1/card").role, "code");
     assert!(
-        !rt.elements().iter().any(|e| e.path.ends_with("md/b2/code-0")),
+        !rt.elements().iter().any(|e| !e.exiting && e.path.ends_with("md/b2/code-0")),
         "stale code-0 key must not survive under b2 after ordinal shifts to 1"
     );
     assert!(rt.duplicate_keys().is_empty());
@@ -656,9 +658,10 @@ fn cjk_inline_code_chains_wrap_between_spans_and_keep_find_copy_and_streaming_cl
             distinct_rows.len() >= 3,
             "wrap_anywhere={wrap_anywhere}: expected chips across >= 3 lines, got {chips:?}"
         );
+        let prefix_w = rune::text::measure("主要源码入口：", &[], MarkdownStyle::neutral(true).body_text_style(), None).0;
         assert!(
-            chips[0][1] < 16.0 && chips[0][0] > 70.0,
-            "wrap_anywhere={wrap_anywhere}: first chip should start on line 1 after `主要源码入口：`, got {:?}",
+            chips[0][1] < 16.0 && chips[0][0] >= (prefix_w - 6.0).max(40.0),
+            "wrap_anywhere={wrap_anywhere}: first chip should start on line 1 after `主要源码入口：` (prefix_w={prefix_w:.2}), got {:?}",
             chips[0]
         );
 

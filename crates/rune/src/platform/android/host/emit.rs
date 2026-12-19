@@ -6,16 +6,14 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
+use rune_core::android_ffi::{JNI_FALSE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
-    self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_bool, call_void_int,
-    call_void_long, jni_clear_exception, jni_delete_global_ref, to_jstring_ref,
+    self, LocalRef, call_float_0, call_void_0, call_void_int, call_void_long, jni_clear_exception,
+    jni_delete_global_ref,
 };
 use crate::platform::android::document;
-use crate::platform::android::editor::EditorConfig;
 use crate::platform::android::haptics;
-use crate::platform::android::ime_window::SelectionState;
 use crate::platform::android::machine::{self, Effect, Event, Surface};
 use crate::platform::android::picker::{PickAnswer, PickRequest, PickStep};
 use crate::platform::android::presence::{PresenceRequest, PresenceStep};
@@ -26,6 +24,7 @@ use crate::platform::android::stack::BackOutcome;
 use crate::platform::android::surface::AndroidSurface;
 use crate::platform::android::a11y;
 
+use super::ime::PendingImeCalls;
 use super::jni::{deliver_file_pick_from_jni, deliver_user_presence_from_jni};
 use super::selection::step_selection;
 use super::{HOST, Host, ViewBridge, apply_exclude_from_capture};
@@ -83,10 +82,10 @@ pub(super) fn apply_view_schedule(env: *mut JNIEnv, bridge: &Mutex<Option<ViewBr
     }
 }
 
-struct PendingWindowGuard(*mut ndk_sys::ANativeWindow);
+struct PendingWindowGuard(*mut rune_core::android_ffi::ANativeWindow);
 
 impl PendingWindowGuard {
-    fn take(&mut self) -> *mut ndk_sys::ANativeWindow {
+    fn take(&mut self) -> *mut rune_core::android_ffi::ANativeWindow {
         std::mem::replace(&mut self.0, ptr::null_mut())
     }
 }
@@ -95,7 +94,7 @@ impl Drop for PendingWindowGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: `self.0` was acquired via `ANativeWindow_fromSurface` and was not adopted by `Host`.
-            unsafe { ndk_sys::ANativeWindow_release(self.0) };
+            unsafe { rune_core::android_ffi::ANativeWindow_release(self.0) };
         }
     }
 }
@@ -156,7 +155,7 @@ pub(super) fn dispatch(
     env: *mut JNIEnv,
     view_obj: jobject,
     event: Event,
-    pending_window: *mut ndk_sys::ANativeWindow,
+    pending_window: *mut rune_core::android_ffi::ANativeWindow,
 ) -> bool {
     dispatch_with_target(env, view_obj, event, pending_window, None)
 }
@@ -165,25 +164,26 @@ pub(super) fn dispatch_with_target(
     env: *mut JNIEnv,
     view_obj: jobject,
     event: Event,
-    pending_window: *mut ndk_sys::ANativeWindow,
+    pending_window: *mut rune_core::android_ffi::ANativeWindow,
     frame_target: Option<crate::time::Instant>,
 ) -> bool {
     let mut consumed_back = false;
     let mut pending_window = PendingWindowGuard(pending_window);
     // Local refs promoted under the bridge lock: Java code run before these calls (selection UI)
     // can re-enter and tear the view down, deleting its global ref.
-    let mut pending_ime: Option<(LocalRef, jmethodID, Option<EditorConfig>, Option<[i32; 4]>, bool)> = None;
-    let mut pending_selection: Option<(LocalRef, jmethodID, SelectionState)> = None;
+    let mut pending_ime = PendingImeCalls::new();
     let mut pending_exclude_from_capture: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
+    let mut pending_color_scheme: Option<(LocalRef, jmethodID, i32)> = None;
+    let mut pending_first_frame: Option<(LocalRef, jmethodID)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
-    let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
+    let mut queued_a11y_events: Option<rune_a11y::android::QueuedEvents> = None;
     #[cfg(feature = "accessibility")]
     let mut queued_a11y_pane_events: Vec<crate::a11y::android::semantics::PaneEvent> = Vec::new();
     #[cfg(feature = "media")]
@@ -259,31 +259,18 @@ pub(super) fn dispatch_with_target(
                         guard.host.native_window = incoming;
                     }
                     if !guard.host.native_window.is_null() {
-                        let srgb_blend = guard.host.stack.top_srgb_blend();
-                        let transparent = guard.host.stack.top_transparent();
+                        let (srgb_blend, transparent, present_mode) = (guard.host.stack.top_srgb_blend(), guard.host.stack.top_transparent(), guard.host.stack.top_present_mode());
                         let (res, gpu_replaced) = if let Some(surface) = &mut guard.host.surface {
                             let prev_gpu_gen = surface.gpu_generation();
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             let res = unsafe {
-                                surface.attach_native_window(
-                                    guard.host.native_window.cast::<c_void>(),
-                                    viewport,
-                                    scale,
-                                    srgb_blend,
-                                    transparent,
-                                )
+                                surface.attach_native_window(guard.host.native_window.cast::<c_void>(), viewport, scale, srgb_blend, transparent, present_mode)
                             };
                             (res, surface.gpu_generation() != prev_gpu_gen)
                         } else {
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             let res = unsafe {
-                                AndroidSurface::from_native_window(
-                                    guard.host.native_window.cast::<c_void>(),
-                                    viewport,
-                                    scale,
-                                    srgb_blend,
-                                    transparent,
-                                )
+                                AndroidSurface::from_native_window(guard.host.native_window.cast::<c_void>(), viewport, scale, srgb_blend, transparent, present_mode)
                             }
                             .map(|(surface, size, applied_scale)| {
                                 guard.host.surface = Some(surface);
@@ -355,6 +342,15 @@ pub(super) fn dispatch_with_target(
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetLanguages(langs) => host.stack.set_languages(langs),
                 Effect::SetNetworkStatus(status) => host.stack.set_network_status(status),
+                Effect::NetworkPathChanged => {
+                    host.stack.notify_network_path_change();
+                    if host.state.can_draw() {
+                        let follow = machine::step(&mut host.state, Event::Wake);
+                        for next in follow {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
+                    }
+                }
                 Effect::SetHourCycle(cycle) => host.stack.set_hour_cycle(cycle),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
@@ -412,17 +408,8 @@ pub(super) fn dispatch_with_target(
                 }
                 Effect::SetIme { editor, restart } => {
                     if editor.is_none() { host.stack.clear_ime_window(); }
-                    let next_ime = {
-                        let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.as_ref().map(|v| {
-                            // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
-                            unsafe { LocalRef::promote(env, v.obj) }
-                                .map(|obj| (obj, v.set_ime_state, editor, None, restart))
-                        })
-                    };
-                    if let Some(ime) = next_ime {
-                        pending_ime = ime;
-                    }
+                    // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+                    unsafe { pending_ime.record_set_ime(env, &host.bridge, editor, None, restart) };
                 }
                 Effect::CancelFrame => {
                     #[cfg(feature = "accessibility")]
@@ -497,6 +484,9 @@ pub(super) fn dispatch_with_target(
                         None
                     };
                     if let Some((outcome, pending_haptics, pick_step, presence_step, (editor, window_sync))) = frame_result {
+                        if pending_first_frame.is_none() {
+                            pending_first_frame = host.take_first_frame_notify(env, outcome.drew);
+                        }
                         if !pending_haptics.is_empty() {
                             let play_haptics = outcome.drew
                                 || host.surface.as_ref().is_some_and(AndroidSurface::last_frame_skipped_unchanged);
@@ -538,36 +528,28 @@ pub(super) fn dispatch_with_target(
                         );
                         for next in follow {
                             if let Effect::SetIme { editor, restart } = next {
-                                let next_ime = {
-                                    let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.as_ref().map(|v| {
-                                        // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
-                                        unsafe { LocalRef::promote(env, v.obj) }
-                                            .map(|obj| (obj, v.set_ime_state, editor, field_bounds_px, restart))
-                                    })
-                                };
-                                if let Some(ime) = next_ime {
-                                    pending_ime = ime;
+                                // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+                                unsafe {
+                                    pending_ime.record_set_ime(
+                                        env,
+                                        &host.bridge,
+                                        editor,
+                                        field_bounds_px,
+                                        restart,
+                                    );
                                 }
                             } else {
                                 apply_view_schedule(env, &host.bridge, next);
                             }
                         }
-                        if pending_ime.is_none()
-                            && host.state.ime_editor.is_some()
-                            && let Some(sel) = window_sync.update_selection
-                        {
-                            let next_selection = {
-                                let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.as_ref().map(|v| {
-                                    // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
-                                    unsafe { LocalRef::promote(env, v.obj) }
-                                        .map(|obj| (obj, v.update_ime_selection, sel))
-                                })
-                            };
-                            if let Some(selection) = next_selection {
-                                pending_selection = selection;
-                            }
+                        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+                        unsafe {
+                            pending_ime.record_selection(
+                                env,
+                                &host.bridge,
+                                host.state.ime_editor.is_some(),
+                                window_sync.update_selection,
+                            );
                         }
                         #[cfg(feature = "accessibility")]
                         if let Some(sync) = host.stack.a11y_sync(&mut host.a11y, crate::time::now()) {
@@ -657,6 +639,7 @@ pub(super) fn dispatch_with_target(
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
+            pending_color_scheme = host.take_color_scheme_sync(env);
         }
         if shutdown {
             shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);
@@ -671,20 +654,15 @@ pub(super) fn dispatch_with_target(
         unsafe { apply_exclude_from_capture(env, sync) };
     }
 
-    if let Some((obj, method, translucent)) = pending_translucent {
-        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
-        // not borrowed (needed because `SurfaceHolder.setFormat` can synchronously re-enter).
-        unsafe { call_void_bool(env, obj.obj(), method, translucent) };
-    }
-    if let Some((obj, method, icon_type)) = pending_pointer_icon {
-        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
-        // not borrowed.
-        unsafe { call_void_int(env, obj.obj(), method, icon_type) };
-    }
-    if let Some((obj, method, enabled)) = pending_back_intercept {
-        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
-        // not borrowed (toggling `OnBackInvokedDispatcher` interacts with the Activity window).
-        unsafe { call_void_bool(env, obj.obj(), method, enabled) };
+    // SAFETY: `env` is the UI thread's `JNIEnv*`, each local ref is owned, and `HOST` is not borrowed.
+    unsafe {
+        super::first_frame::invoke_first_frame_presented(env, pending_first_frame);
+        super::apply_bool_sync(env, pending_translucent);
+        if let Some((obj, method, icon_type)) = pending_pointer_icon {
+            call_void_int(env, obj.obj(), method, icon_type);
+        }
+        super::apply_bool_sync(env, pending_back_intercept);
+        super::apply_int_sync(env, pending_color_scheme);
     }
 
     #[cfg(feature = "accessibility")]
@@ -707,58 +685,8 @@ pub(super) fn dispatch_with_target(
 
     // Run `setImeState`, `updateImeSelection`, and SAF pickers after releasing the `HOST`
     // RefCell borrow so synchronous Java callbacks cannot re-enter a borrowed `HOST`.
-    if let Some((obj, method, editor, bounds_px, restart)) = pending_ime {
-        let (enabled, input_type, ime_options, autofill_hint, autofill_off, accepts_content) = match editor {
-            Some(cfg) => (
-                true,
-                cfg.input_type,
-                cfg.ime_options,
-                cfg.autofill_hint(),
-                cfg.autofill_off(),
-                cfg.accepts_content,
-            ),
-            None => (false, 0, 0, None, false, false),
-        };
-        let [left, top, right, bottom] = if enabled {
-            bounds_px.unwrap_or([0, 0, 0, 0])
-        } else {
-            [0, 0, 0, 0]
-        };
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` is a local ref we own.
-        unsafe {
-            let hint_ref = autofill_hint.and_then(|h| to_jstring_ref(env, h));
-            let args = [
-                jvalue { z: if enabled { JNI_TRUE } else { JNI_FALSE } },
-                jvalue { z: if restart { JNI_TRUE } else { JNI_FALSE } },
-                jvalue { i: input_type },
-                jvalue { i: ime_options },
-                jvalue { l: hint_ref.as_ref().map_or(ptr::null_mut(), LocalRef::obj) },
-                jvalue { z: if autofill_off { JNI_TRUE } else { JNI_FALSE } },
-                jvalue { i: left },
-                jvalue { i: top },
-                jvalue { i: right },
-                jvalue { i: bottom },
-                jvalue { z: if accepts_content { JNI_TRUE } else { JNI_FALSE } },
-            ];
-            if let Some(call) = (**env).CallVoidMethodA {
-                call(env, obj.obj(), method, args.as_ptr());
-                jni_clear_exception(env);
-            }
-        }
-    } else if let Some((obj, method, sel)) = pending_selection {
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` is a local ref we own.
-        unsafe {
-            call_void_4_ints(
-                env,
-                obj.obj(),
-                method,
-                sel.sel_start,
-                sel.sel_end,
-                sel.composing_start,
-                sel.composing_end,
-            );
-        }
-    }
+    // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `HOST` is not borrowed.
+    unsafe { pending_ime.flush(env) };
     drop(shutdown_bridge);
     drop(pending_window);
     for (bridge, req) in pending_picks {
@@ -793,5 +721,14 @@ pub(super) unsafe extern "system" fn native_network_status(
             kind_code,
         );
         _ = dispatch(env, this, Event::NetworkStatusChanged(status), ptr::null_mut());
+    })
+}
+
+pub(super) unsafe extern "system" fn native_network_path_changed(
+    env: *mut JNIEnv,
+    this: jobject,
+) {
+    bridge::jni_guard((), || {
+        _ = dispatch(env, this, Event::NetworkPathChanged, ptr::null_mut());
     })
 }

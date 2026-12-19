@@ -10,38 +10,24 @@ use std::fmt;
 
 use crate::{ColorGamut, ImageError, ImageLimits};
 
-#[cfg(all(feature = "heif", any(unix, windows)))]
-mod abi;
+#[cfg(any(
+    all(feature = "heif", any(unix, windows)),
+    all(
+        feature = "avif",
+        any(unix, windows),
+        not(any(target_vendor = "apple", target_arch = "arm"))
+    )
+))]
+pub(crate) mod abi;
 #[cfg(all(feature = "heif", any(unix, windows)))]
 mod codec;
-#[cfg_attr(not(any(test, all(feature = "heif", any(unix, windows)))), allow(dead_code))]
-mod guard;
+pub(crate) mod guard;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
 
-/// Maximum number of compatible brands allowed inside an ISO-BMFF `ftyp` box.
-///
-/// Every compatible brand in a valid box up to this ceiling is scanned so an `avif`/`avis` brand
-/// past entry 32 cannot collide with HEIF, while oversized `ftyp` boxes stay O(1) bounded.
-const MAX_COMPATIBLE_BRANDS: usize = 256;
-
-/// ISO-BMFF `ftyp` brands identifying HEIF/HEIC containers.
-///
-/// `mif1` and `msf1` are generic HEIF structural brands shared with AVIF containers, so
-/// [`is_heif`] explicitly excludes any `ftyp` that also advertises `avif` or `avis`.
-const HEIF_BRANDS: &[[u8; 4]] = &[
-    *b"heic",
-    *b"heix",
-    *b"hevc",
-    *b"hevx",
-    *b"heim",
-    *b"heis",
-    *b"hevm",
-    *b"hevs",
-    *b"mif1",
-    *b"msf1",
-];
+#[cfg(test)]
+pub(crate) use crate::header::bmff::{MAX_COMPATIBLE_BRANDS, is_heif};
 
 /// Structured error returned by the HEIF/HEIC still decoder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,74 +75,41 @@ impl From<HeifError> for ImageError {
     }
 }
 
-/// Parses the major brand and compatible-brand slice of a complete ISO-BMFF `ftyp` box.
+/// Reports whether native HEIF/HEIC decoding (including an HEVC decoder in system `libheif`)
+/// is available in this build and runtime environment.
 ///
-/// Rejects truncated boxes, invalid box sizes (`< 16` for 32-bit boxes, `< 24` for 64-bit wide
-/// boxes), compatible-brand payloads whose length is not a multiple of 4 bytes, and oversized
-/// boxes declaring more than [`MAX_COMPATIBLE_BRANDS`] compatible brands.
-fn parse_ftyp_brands(bytes: &[u8]) -> Option<([u8; 4], &[u8])> {
-    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
-        return None;
+/// Always returns `false` when `rune-image` is built without the opt-in `heif` feature or on
+/// targets without runtime `libheif` loading (such as `wasm32`). When `heif` is enabled on
+/// Unix or Windows, the first call probes `heif_have_decoder_for_format(HEIF_COMPRESSION_HEVC)`
+/// and caches the result in an atomic flag so subsequent calls perform a single atomic load
+/// without re-opening `libheif`, even after [`heif_release`].
+pub fn heif_available() -> bool {
+    #[cfg(all(feature = "heif", any(unix, windows)))]
+    {
+        abi::hevc_decoder_available()
     }
-    let size32 = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let (header, end) = match size32 {
-        0 => (8usize, bytes.len()),
-        1 => {
-            if bytes.len() < 24 {
-                return None;
-            }
-            let size64 = u64::from_be_bytes([
-                bytes[8], bytes[9], bytes[10], bytes[11],
-                bytes[12], bytes[13], bytes[14], bytes[15],
-            ]);
-            if size64 < 24 {
-                return None;
-            }
-            let end = usize::try_from(size64).ok()?;
-            if end > bytes.len() {
-                return None;
-            }
-            (16usize, end)
-        }
-        size if size < 16 => return None,
-        size => {
-            let end = size as usize;
-            if end > bytes.len() {
-                return None;
-            }
-            (8usize, end)
-        }
-    };
-    let body = bytes.get(header..end)?;
-    let major: [u8; 4] = body.get(..4)?.try_into().ok()?;
-    let compatible = body.get(8..)?;
-    if compatible.len() % 4 != 0 || compatible.len() / 4 > MAX_COMPATIBLE_BRANDS {
-        return None;
+    #[cfg(not(all(feature = "heif", any(unix, windows))))]
+    {
+        false
     }
-    Some((major, compatible))
 }
 
-/// Whether `bytes` begin with a well-formed ISO-BMFF `ftyp` box advertising a HEIF/HEIC brand
-/// (`heic`, `heix`, `hevc`, `hevx`, `heim`, `heis`, `hevm`, `hevs`, `mif1`, or `msf1`) without
-/// advertising an AVIF brand (`avif` or `avis`).
-pub(crate) fn is_heif(bytes: &[u8]) -> bool {
-    let Some((major, compatible)) = parse_ftyp_brands(bytes) else {
-        return false;
-    };
-    let is_avif_brand = |b: &[u8; 4]| b == b"avif" || b == b"avis";
-    if is_avif_brand(&major) {
-        return false;
+/// Attempts to unload runtime-loaded system `libheif` when no HEIF decode is currently in flight.
+///
+/// Non-blocking: returns `true` if `libheif` was loaded and has been finalized (`heif_deinit`
+/// when exported) and unloaded (`dlclose` / `FreeLibrary`), or `false` if `heif` is disabled,
+/// `libheif` is not loaded, or a decode currently holds the library lock. A subsequent HEIF decode
+/// reloads `libheif` transparently, while [`heif_available`] keeps its cached probe result without
+/// reloading the library.
+pub fn heif_release() -> bool {
+    #[cfg(all(feature = "heif", any(unix, windows)))]
+    {
+        abi::release()
     }
-    let mut matched = HEIF_BRANDS.contains(&major);
-    for brand in compatible.as_chunks::<4>().0 {
-        if is_avif_brand(brand) {
-            return false;
-        }
-        if HEIF_BRANDS.contains(brand) {
-            matched = true;
-        }
+    #[cfg(not(all(feature = "heif", any(unix, windows))))]
+    {
+        false
     }
-    matched
 }
 
 /// Decodes a HEIF/HEIC still image to straight-alpha RGBA8 under `limits`, preserving Display P3

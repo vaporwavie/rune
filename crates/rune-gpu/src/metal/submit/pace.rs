@@ -1,16 +1,17 @@
 //! Per-surface and queue-wide in-flight frame pacing and the off-thread completion waiter.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use objc2_metal::MTLSharedEvent;
-use parking_lot::{Condvar, Mutex};
+use rune_objc::metal::MTLSharedEvent;
+use rune_core::sync::{Condvar, Mutex};
 
 use crate::pace_state::{self, PaceThreadEvent};
 
 use super::super::{Obj, Shared};
-use super::value_retired;
+use super::{completed, value_retired};
 
 /// Frames the CPU may run ahead of the GPU by default (3-drawable triple buffering).
 pub(in super::super) const IN_FLIGHT: usize = 2;
@@ -23,11 +24,61 @@ const PACE_WAIT_SLICE_MS: u64 = 50;
 /// transitions `PaceThreadState` back to `Stopped` for lazy respawn on the next contended frame.
 const PACE_IDLE_EXIT: Duration = Duration::from_secs(15);
 
+/// Outcome of draining a surface's in-flight submissions before `CAMetalLayer` reconfiguration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum DrainOutcome {
+    /// No tracked in-flight work remains for the surface on a live device.
+    Drained,
+    /// A pending submission waits on an external `MTLEvent`; refused to block.
+    ExternalWait,
+    /// The device is lost; pending work cannot be safely drained on this device.
+    DeviceLost,
+}
+
 /// A presented frame tracked for per-surface in-flight pacing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) struct FrameEntry {
     pub(in super::super) surface_id: u64,
     pub(in super::super) value: u64,
+    pub(in super::super) transaction: bool,
+}
+
+/// Computes `(wait_target, newest_async)` for a synchronous `presentsWithTransaction = YES`
+/// acquisition on `surface_id`:
+/// - `newest_async`: newest unretired non-transactional frame value on `surface_id`, which must
+///   drain before acquiring a transactional drawable so an older async present cannot overtake
+///   the Core Animation transaction.
+/// - `pace_target`: when `count >= limit` (`limit = max_in_flight.max(1)`), the
+///   `(count - limit)`-th matching frame value so fewer than `limit` frames remain in flight.
+/// - `wait_target`: maximum of `newest_async` and `pace_target`, if either is present.
+pub(super) fn transactional_pace_target(
+    frames: &VecDeque<FrameEntry>,
+    surface_id: u64,
+    max_in_flight: usize,
+) -> (Option<u64>, Option<u64>) {
+    let limit = max_in_flight.max(1);
+    let mut count = 0usize;
+    let mut newest_async: Option<u64> = None;
+    for f in frames.iter().filter(|f| f.surface_id == surface_id) {
+        count += 1;
+        if !f.transaction {
+            newest_async = Some(newest_async.map_or(f.value, |cur| cur.max(f.value)));
+        }
+    }
+    let pace_target = if count >= limit {
+        frames
+            .iter()
+            .filter(|f| f.surface_id == surface_id)
+            .nth(count - limit)
+            .map(|f| f.value)
+    } else {
+        None
+    };
+    let wait_target = match (newest_async, pace_target) {
+        (Some(a), Some(p)) => Some(a.max(p)),
+        (a, p) => a.or(p),
+    };
+    (wait_target, newest_async)
 }
 
 /// Optional wake callback registered on a `MetalSurface` and snapshotted at arm time into an
@@ -214,19 +265,24 @@ impl PaceWaiter {
     }
 }
 
-fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: Arc<PaceWaiter>) {
+struct SendEvent(Obj<MTLSharedEvent>);
+super::super::send_sync!(SendEvent);
+
+fn pace_waiter_loop(weak: Weak<Shared>, event: SendEvent, waiter: Arc<PaceWaiter>) {
+    let event = event.0;
     let mut ready: Vec<ArmedPaceWake> = Vec::new();
     loop {
         let target = loop {
             let timed_out = {
-                let mut inner = waiter.inner.lock();
+                let inner = waiter.inner.lock();
                 if inner.closed {
                     return;
                 }
                 if let Some(min_val) = inner.waiters.iter().map(|w| w.value).min() {
                     break min_val;
                 }
-                waiter.ready.wait_for(&mut inner, PACE_IDLE_EXIT).timed_out()
+                let (_inner, result) = waiter.ready.wait_timeout(inner, PACE_IDLE_EXIT);
+                result.timed_out()
             };
             if !timed_out {
                 continue;
@@ -259,8 +315,8 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
                 return;
             }
         };
-        let signaled = event.signaledValue() >= target
-            || event.waitUntilSignaledValue_timeoutMS(target, PACE_WAIT_SLICE_MS);
+        let signaled = event.signaled_value() >= target
+            || event.wait_until_signaled_value(target, PACE_WAIT_SLICE_MS);
         let Some(shared) = weak.upgrade() else {
             return;
         };
@@ -270,7 +326,7 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
         } else if shared.lost.lock().message.is_none() {
             shared.reap_if_any_completed_through(target);
         }
-        let now_signaled = event.signaledValue();
+        let now_signaled = event.signaled_value();
         let (retired, oldest_pending, lost_now) = {
             let mut st = shared.lock();
             st.prune_retired_frames(now_signaled);
@@ -299,7 +355,7 @@ impl Shared {
     /// across all surfaces when `None`), returning `None` after clearing tracked frames if the
     /// device is lost.
     fn active_in_flight(&self, surface_id: Option<u64>) -> Option<(usize, Option<u64>)> {
-        let signaled = self.event.signaledValue();
+        let signaled = self.event.signaled_value();
         let mut st = self.lock();
         if self.lost.lock().message.is_some() {
             st.frames.clear();
@@ -309,9 +365,8 @@ impl Shared {
         Some(st.in_flight_frames(surface_id))
     }
 
-    /// Blocking in-flight pacing for synchronous `presentsWithTransaction = YES` frames and
-    /// offscreen benchmarks: waits until fewer than `max_in_flight` frames remain unretired, then
-    /// retires completed command buffers so their `CAMetalDrawable`s return before `nextDrawable`.
+    /// Blocking in-flight pacing for offscreen benchmarks: waits until fewer than `max_in_flight`
+    /// frames remain unretired, then retires completed command buffers.
     fn pace_wait_surface(&self, surface_id: Option<u64>, max_in_flight: usize) {
         let limit = max_in_flight.max(1);
         let Some((count, Some(at))) = self.active_in_flight(surface_id) else {
@@ -320,17 +375,17 @@ impl Shared {
         if count < limit {
             return;
         }
-        if self.event.signaledValue() < at && !self.event.waitUntilSignaledValue_timeoutMS(at, 1000)
+        if self.event.signaled_value() < at && !self.event.wait_until_signaled_value(at, 1000)
         {
             if self.reap_if_any_completed_through(at) {
-                let signaled = self.event.signaledValue();
+                let signaled = self.event.signaled_value();
                 self.lock().prune_retired_frames(signaled);
             }
             return;
         }
         self.wait_cbs_through(at);
         self.retire_inner(true, false);
-        let signaled = self.event.signaledValue();
+        let signaled = self.event.signaled_value();
         self.lock().prune_retired_frames(signaled);
     }
 
@@ -340,8 +395,112 @@ impl Shared {
     }
 
     /// Blocking per-surface pacing for synchronous `presentsWithTransaction = YES` frames.
-    pub(in super::super) fn pace_surface(&self, surface_id: u64, max_in_flight: usize) {
-        self.pace_wait_surface(Some(surface_id), max_in_flight);
+    ///
+    /// Drains every unretired non-transactional frame on `surface_id` (so an older async present
+    /// cannot overtake the Core Animation transaction) while preserving steady-state transactional
+    /// pipelining up to `max_in_flight`. Uses a bounded `MTLSharedEvent` wait so off-thread
+    /// event-gated async frames drain cleanly without deadlocking.
+    ///
+    /// Returns `None` once no unretired non-transactional frame remains on `surface_id`, or
+    /// `Some(target)` with the newest unretired non-transactional submission value if waiting
+    /// timed out or another non-transactional frame arrived concurrently during the wait.
+    pub(in super::super) fn pace_transactional_surface(
+        &self,
+        surface_id: u64,
+        max_in_flight: usize,
+    ) -> Option<u64> {
+        let wait_target = {
+            let signaled = self.event.signaled_value();
+            let mut st = self.lock();
+            if self.lost.lock().message.is_some() {
+                st.frames.clear();
+                return None;
+            }
+            st.prune_retired_frames(signaled);
+            let (wait_target, _) =
+                transactional_pace_target(&st.frames, surface_id, max_in_flight);
+            wait_target
+        };
+        if let Some(at) = wait_target {
+            let signaled = self.event.signaled_value() >= at
+                || self.event.wait_until_signaled_value(at, 1000);
+            if signaled {
+                self.wait_cbs_through(at);
+                self.retire_inner(true, false);
+            } else {
+                self.reap_if_any_completed_through(at);
+            }
+            let now_signaled = self.event.signaled_value();
+            let mut st = self.lock();
+            if self.lost.lock().message.is_some() {
+                st.frames.clear();
+                return None;
+            }
+            st.prune_retired_frames(now_signaled);
+            return st
+                .frames
+                .iter()
+                .filter(|f| f.surface_id == surface_id && !f.transaction)
+                .map(|f| f.value)
+                .max();
+        }
+        None
+    }
+
+    /// Whether this device has already been marked lost or destroyed.
+    #[inline]
+    pub(in super::super) fn is_lost(&self) -> bool {
+        self.lost.lock().message.is_some()
+    }
+
+    /// Drains every unretired submission on `surface_id` before reconfiguring its `CAMetalLayer`.
+    ///
+    /// Returns [`DrainOutcome::Drained`] once no tracked in-flight work remains for `surface_id`
+    /// on a live device, [`DrainOutcome::DeviceLost`] when the device is lost, or
+    /// [`DrainOutcome::ExternalWait`] when a pending submission waits on an external `MTLEvent`.
+    pub(in super::super) fn drain_surface(&self, surface_id: u64) -> DrainOutcome {
+        let target = {
+            let signaled = self.event.signaled_value();
+            let mut st = self.lock();
+            if self.lost.lock().message.is_some() {
+                st.frames.clear();
+                return DrainOutcome::DeviceLost;
+            }
+            st.prune_retired_frames(signaled);
+            let Some(value) = st
+                .frames
+                .iter()
+                .filter(|f| f.surface_id == surface_id)
+                .map(|f| f.value)
+                .max()
+            else {
+                return DrainOutcome::Drained;
+            };
+            // Mirror `wait_texture_idle`: refuse to block when any pending buffer up to `value`
+            // waits on an external `MTLEvent`, whose signaler may live on this thread or another API.
+            if st
+                .retire
+                .iter()
+                .any(|p| p.value <= value && p.has_external_wait && !completed(&p.cb))
+            {
+                return DrainOutcome::ExternalWait;
+            }
+            value
+        };
+        self.wait_cbs_through(target);
+        self.retire_inner(true, false);
+        let signaled = self.event.signaled_value();
+        let mut st = self.lock();
+        st.prune_retired_frames(signaled);
+        if self.lost.lock().message.is_some() {
+            st.frames.clear();
+            return DrainOutcome::DeviceLost;
+        }
+        if st.frames.iter().any(|f| f.surface_id == surface_id) {
+            DrainOutcome::ExternalWait
+        } else {
+            DrainOutcome::Drained
+        }
     }
 
     /// Non-blocking per-surface in-flight gate: returns `Ok(())` when `surface_id` has room for
@@ -401,7 +560,7 @@ impl Shared {
                 }
             };
             let weak = Arc::downgrade(self);
-            let event = self.event.clone();
+            let event = SendEvent(self.event.clone());
             let thread_waiter = Arc::clone(&waiter);
             if std::thread::Builder::new()
                 .name("rune-metal-pace".into())

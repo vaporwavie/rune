@@ -371,8 +371,8 @@ fn webgpu_surface_unconfigures_on_hide_skips_draw_and_reconfigures_on_reveal() {
         should_unconfigure_web_surface, web_surface_covered,
     };
 
-    assert!(should_unconfigure_web_surface(wgpu::Backend::BrowserWebGpu));
-    assert!(!should_unconfigure_web_surface(wgpu::Backend::Gl));
+    assert!(should_unconfigure_web_surface(rune_gpu::Backend::BrowserWebGpu));
+    assert!(!should_unconfigure_web_surface(rune_gpu::Backend::Gl));
     assert!(!web_surface_covered(false, false, false));
     assert!(web_surface_covered(true, false, false));
     assert!(web_surface_covered(false, true, false));
@@ -472,7 +472,7 @@ fn webgpu_surface_unconfigure_preserves_gave_up_and_webgl2_behavior() {
     let ready = SurfaceHealth::default();
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::Gl,
+            rune_gpu::Backend::Gl,
             (1800, 2072),
             (1800, 2072),
             false,
@@ -484,7 +484,7 @@ fn webgpu_surface_unconfigure_preserves_gave_up_and_webgl2_behavior() {
     );
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::Gl,
+            rune_gpu::Backend::Gl,
             (1800, 2072),
             (1200, 900),
             false,
@@ -503,7 +503,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // Covered WebGPU resize updates target size without allocating swap buffers.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1200, 800),
             false,
@@ -515,7 +515,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     );
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1200, 800),
             false,
@@ -529,7 +529,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // Document canvas shrinking vertically while covered still keeps its band height.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1179, 2556),
             (1179, 2400),
             true,
@@ -544,7 +544,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // because SurfaceHealth is Unconfigured.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1800, 2072),
             false,
@@ -558,7 +558,7 @@ fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_re
     // Once configured and Ready at the same size, duplicate resizes are no-ops.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1800, 2072),
             false,
@@ -621,7 +621,7 @@ fn hidden_island_display_none_and_reveal_both_observer_orders_reconfigure_once_a
     suspended = false;
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             config_size,
             (1800, 2072),
             false,
@@ -666,7 +666,7 @@ fn hidden_island_display_none_and_reveal_both_observer_orders_reconfigure_once_a
     suspended = false;
     assert!(!super::web_surface_covered(false, suspended, raf.is_occluded()));
     match plan_web_surface_resize(
-        wgpu::Backend::BrowserWebGpu,
+        rune_gpu::Backend::BrowserWebGpu,
         config_size,
         (1280, 720),
         false,
@@ -728,7 +728,7 @@ fn gave_up_surface_recovers_on_reveal_after_covered_nonzero_resize() {
     // Non-zero resize arrives while occluded -> defers configure, clears GaveUp -> Unconfigured.
     assert_eq!(
         plan_web_surface_resize(
-            wgpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::BrowserWebGpu,
             (1800, 2072),
             (1280, 720),
             false,
@@ -787,14 +787,166 @@ fn intersection_observer_batch_reads_latest_entry_for_rapid_hide_reveal() {
     assert_eq!(latest_intersection_is_intersecting(&[true, false]), Some(false));
     assert_eq!(latest_intersection_is_intersecting(&[true, false, true]), Some(true));
 
-    // Verify vendored winit's IntersectionObserverHandle reads the latest entry, not index 0.
-    let src = include_str!("../../../../../vendor/winit/src/platform_impl/web/web_sys/intersection_handle.rs");
-    assert!(
-        src.contains("entries.length().checked_sub(1)"),
-        "vendor/winit IntersectionObserverHandle must read the latest entry"
+
+}
+
+#[test]
+fn resolve_webgpu_probe_size_tracks_target_css_known_physical_suspended_and_document_band() {
+    use super::{
+        WEBGPU_PROBE_FALLBACK_DIM, WebGpuProbeSizeInput, band_css_for_view,
+        resolve_webgpu_probe_size,
+    };
+
+    let base = WebGpuProbeSizeInput {
+        known_physical: None,
+        hidden_or_detached: false,
+        css: (1600.0, 1000.0),
+        inner: (1600, 1000),
+        spec: (1024.0, 768.0),
+        scale: 1.0,
+        fit_height: false,
+        document_view_css: None,
+        document_skirt: 256.0,
+        max_dim: 8192,
+    };
+
+    // Full-window CSS at 1.0x and 1.5x (including emulated DPR where inner reports CSS pixels).
+    assert_eq!(resolve_webgpu_probe_size(base), (1600, 1000));
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 900.0),
+            inner: (1200, 900),
+            ..base
+        }),
+        (1200, 900),
     );
-    assert!(
-        !src.contains("entries.get(0)"),
-        "vendor/winit IntersectionObserverHandle must not read only entries.get(0)"
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 900.0),
+            inner: (1200, 900),
+            scale: 1.5,
+            ..base
+        }),
+        (1800, 1350),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 900.0),
+            inner: (1800, 1350),
+            scale: 1.5,
+            ..base
+        }),
+        (1800, 1350),
+    );
+
+    // Live CSS wins over stale known_physical (e.g. live resize during async request_device).
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1600, 1000)),
+            css: (1200.0, 900.0),
+            inner: (1200, 900),
+            ..base
+        }),
+        (1200, 900),
+    );
+    // Connected 0x0 or hidden/detached canvases fall back to 128x128 even with stale known_physical.
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1200, 900)),
+            css: (0.0, 0.0),
+            inner: (0, 0),
+            ..base
+        }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1200, 900)),
+            css: (0.0, 0.0),
+            inner: (0, 0),
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1200, 900)),
+            hidden_or_detached: true,
+            ..base
+        }),
+        (128, 128),
+    );
+
+    // Hidden / detached / 0x0 startup canvases fall back to GOB-aligned 128x128 (clamped to limit).
+    assert_eq!(WEBGPU_PROBE_FALLBACK_DIM, 128);
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput { hidden_or_detached: true, ..base }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput { css: (0.0, 0.0), inner: (0, 0), ..base }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            hidden_or_detached: true,
+            max_dim: 64,
+            ..base
+        }),
+        (64, 64),
+    );
+    // fit_height with positive width and initial 0 height probes (width, spec.1) rather than 128x128.
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (800.0, 0.0),
+            inner: (800, 0),
+            spec: (800.0, 480.0),
+            fit_height: true,
+            ..base
+        }),
+        (800, 480),
+    );
+
+    // Document band mode computes the same band height as setup::start_app before DOM mutation.
+    assert_eq!(band_css_for_view(900.0, 1.0, 256.0, 8192), (900.0, 1412.0));
+    assert_eq!(band_css_for_view(900.0, 2.0, 256.0, 2048), (900.0, 1024.0));
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 0.0),
+            inner: (1200, 900),
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (1200, 1412),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (1200.0, 0.0),
+            inner: (2400, 1800),
+            scale: 2.0,
+            document_view_css: Some(900.0),
+            max_dim: 2048,
+            ..base
+        }),
+        (2048, 2048),
+    );
+    // 0x0 or hidden document canvases fall back to 128x128 before document band sizing.
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (0.0, 0.0),
+            inner: (0, 0),
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            hidden_or_detached: true,
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (128, 128),
     );
 }

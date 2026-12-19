@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use super::AccessibilityLink;
 use super::key_index::Relations;
@@ -445,17 +445,17 @@ fn desktop_throttle_state_machine_paces_motion_and_flushes_urgent_and_settle() {
     assert_eq!(state, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
     assert_eq!(state.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
-    // Urgent frame inside Defer flushes immediately and pushes the 1000 ms cap forward.
+    // Urgent frame inside Defer flushes immediately without extending the 1000 ms bounds cap.
     let t3 = t0 + Duration::from_millis(120);
     let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: t3, motion: true, streaming: false, urgent: true }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
-    assert_eq!(state, State::Defer { cap_due: t3 + MOTION_MAX_DEFER });
-    assert_eq!(state.deadline(), Some(t3 + MOTION_MAX_DEFER));
+    assert_eq!(state, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(state.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
     // Perpetual motion stays deferred until MOTION_MAX_DEFER (1000 ms), then flushes once.
-    let t4 = t3 + Duration::from_millis(999);
+    let t4 = t0 + Duration::from_millis(999);
     assert!(throttle::step(&mut state, Event::Turn { now: t4, motion: true, streaming: false, urgent: false }).is_empty());
-    let cap = t3 + MOTION_MAX_DEFER;
+    let cap = t0 + MOTION_MAX_DEFER;
     let fx: Vec<_> = throttle::step(&mut state, Event::Turn { now: cap, motion: true, streaming: false, urgent: false }).into_iter().collect();
     assert_eq!(fx, [Effect::SyncNow]);
     assert_eq!(state, State::Defer { cap_due: cap + MOTION_MAX_DEFER });
@@ -552,7 +552,7 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
     assert!(rt.core().a11y_scroll_active());
     let focus_flush = link.update_paced(rt.core_mut(), &mut throttle, t_base + Duration::from_millis(24));
     assert!(focus_flush.is_some(), "focus change must flush immediately during active scroll");
-    assert_eq!(throttle.deadline(), Some(t_base + Duration::from_millis(24) + MOTION_MAX_DEFER));
+    assert_eq!(throttle.deadline(), Some(t_base + MOTION_MAX_DEFER));
 
     // Live-region announcement during active scroll must flush immediately (without a commit).
     let t_focus = t_base + Duration::from_millis(24);
@@ -571,8 +571,8 @@ fn paced_link_throttles_active_scroll_flushes_focus_announce_commit_and_keeps_he
         link.update_paced(rt.core_mut(), &mut throttle, t_ann + Duration::from_millis(10)).is_none(),
         "non-urgent commit during active scroll must stay deferred",
     );
-    assert_eq!(throttle.deadline(), Some(t_ann + MOTION_MAX_DEFER));
-    let t_commit = t_ann + MOTION_MAX_DEFER;
+    assert_eq!(throttle.deadline(), Some(t_base + MOTION_MAX_DEFER));
+    let t_commit = t_base + MOTION_MAX_DEFER;
     assert!(
         link.update_paced(rt.core_mut(), &mut throttle, t_commit).is_some(),
         "1000 ms safety cap must flush deferred commit during active scroll",
@@ -742,6 +742,7 @@ fn desktop_throttle_streaming_paces_to_80ms_and_flushes_urgent_input_modal_annou
                 text(s.content.clone())
                     .key("stream")
                     .w_full()
+                    .h(56.0)
                     .wrap()
                     .font(TextStyle::new(14.0, 400.0))
                     .reveal(0.25),
@@ -909,4 +910,75 @@ fn modal_signature_never_collides_with_zero_and_distinguishes_scoped_vs_window_m
     for id in 0u64..256 {
         assert_ne!(hash_modal_layers([(id, None)].into_iter()), 0, "NodeId({id}) collided with 0");
     }
+}
+
+#[test]
+fn active_streaming_commits_pace_at_80ms_and_backoff_to_200ms_on_25ms_sync() {
+    use std::cell::Cell;
+
+    struct S {
+        content: String,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("root").size(320.0, 200.0).child(
+            col().key("stack").growth(crate::GrowthSpec::default()).w_full().child(
+                text(s.content.clone())
+                    .key("stream")
+                    .w_full()
+                    .wrap()
+                    .font(TextStyle::new(14.0, 400.0))
+                    .reveal(0.35),
+            ),
+        )
+    }
+
+    let mut rt = Runtime::new(S { content: "start".to_owned() }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    let mut last_dur = Duration::ZERO;
+    let base = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "StreamBackoff");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, base).is_some());
+
+    // 1. Fast (< 8 ms) sync during GROWTH | REVEAL keeps 80 ms pacing even across commit-free frames.
+    rt.update(|s, _| s.content.push_str(" tok1"));
+    rt.frame(1.0 / 120.0);
+    assert!(rt.core().a11y_streaming_active());
+    let c1 = Cell::new(0u8);
+    assert!(link.sync_paced_with(
+        rt.core_mut(), &mut throttle, &mut last_dur,
+        || { let n = c1.get(); c1.set(n + 1); if n == 0 { base } else { base + Duration::from_millis(4) } },
+        |_, _| {},
+    ));
+    assert_eq!(throttle::adaptive_interval(last_dur), SYNC_INTERVAL);
+
+    // Interleaved commit-free 120 Hz frame preserves Cooldown without resetting pacing.
+    rt.frame(1.0 / 120.0);
+    assert!(!link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || base + Duration::from_millis(20), |_, _| {}));
+    rt.update(|s, _| s.content.push_str(" tok2"));
+    rt.frame(1.0 / 120.0);
+    assert!(!link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || base + Duration::from_millis(40), |_, _| {}));
+    assert_eq!(throttle.deadline(), Some(base + Duration::from_millis(4) + SYNC_INTERVAL));
+
+    // 2. At +80 ms, sync takes 25 ms -> adaptive_interval backs off to 200 ms.
+    let t2 = base + Duration::from_millis(84);
+    let c2 = Cell::new(0u8);
+    assert!(link.sync_paced_with(
+        rt.core_mut(), &mut throttle, &mut last_dur,
+        || { let n = c2.get(); c2.set(n + 1); if n == 0 { t2 } else { t2 + Duration::from_millis(25) } },
+        |_, _| {},
+    ));
+    assert_eq!(throttle::adaptive_interval(last_dur), Duration::from_millis(200));
+
+    // Interleaved commit-free frame + follow-up token stay held until +200 ms (t2 + 225 ms).
+    let t2_done = t2 + Duration::from_millis(25);
+    rt.frame(1.0 / 120.0);
+    assert!(!link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || t2_done + Duration::from_millis(16), |_, _| {}));
+    rt.update(|s, _| s.content.push_str(" tok3"));
+    rt.frame(1.0 / 120.0);
+    assert!(!link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || t2_done + Duration::from_millis(120), |_, _| {}));
+    assert_eq!(throttle.deadline(), Some(t2_done + Duration::from_millis(200)));
+    assert!(link.sync_paced_with(rt.core_mut(), &mut throttle, &mut last_dur, || t2_done + Duration::from_millis(200), |_, _| {}));
 }

@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
+use rune_toml::{DocumentMut, Value};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -64,6 +64,98 @@ impl ProjectLayout {
             }
         }
         map.into_iter().collect()
+    }
+
+    /// Returns `(recursive_dirs, non_recursive_dirs)` covering every source file in this layout
+    /// for OS event-driven file watching without registering recursive watches on project roots
+    /// (preventing `target/`, `.git/`, `node_modules/`, and `__pycache__/` from flooding OS watch
+    /// buffers or exhausting `max_user_watches`).
+    pub(crate) fn watch_roots(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut recursive = Vec::new();
+        let mut non_recursive = Vec::with_capacity(self.package_dirs.len() + 1);
+
+        for pkg in &self.package_dirs {
+            let dir = if pkg.is_empty() {
+                self.base.clone()
+            } else {
+                join_posix(&self.base, pkg)
+            };
+            if !non_recursive.contains(&dir) {
+                non_recursive.push(dir.clone());
+            }
+            crate::watch::collect_watchable_child_dirs(&dir, &mut recursive);
+        }
+
+        for top in &self.top_files {
+            let host = join_posix(&self.base, top);
+            if let Some(parent) = host.parent()
+                && parent.is_dir()
+                && !non_recursive.iter().any(|d| d.as_path() == parent)
+                && !recursive.iter().any(|r| parent.starts_with(r))
+            {
+                non_recursive.push(parent.to_path_buf());
+            }
+        }
+
+        (recursive, non_recursive)
+    }
+
+    /// Maps a host filesystem path to its normalized mirror key (`external/...`) if it falls
+    /// within this layout's tracked package directories or top-level workspace files.
+    pub(crate) fn key_for_path(&self, path: &Path) -> Option<String> {
+        let rel = self.relative_posix(path)?;
+        if rel.is_empty() {
+            return None;
+        }
+        if self.top_files.iter().any(|top| top == &rel) {
+            return Some(["external/", rel.as_str()].concat());
+        }
+        for pkg in &self.package_dirs {
+            let inside_rel = if pkg.is_empty() {
+                Some(rel.as_str())
+            } else {
+                rel.strip_prefix(pkg.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            if let Some(sub) = inside_rel {
+                if sub
+                    .split('/')
+                    .any(|seg| crate::watch::is_skip_dir_name(std::ffi::OsStr::new(seg)))
+                {
+                    return None;
+                }
+                return Some(["external/", rel.as_str()].concat());
+            }
+        }
+        if WORKSPACE_TOP_FILES.iter().any(|name| *name == rel) {
+            return Some(["external/", rel.as_str()].concat());
+        }
+        None
+    }
+
+    fn relative_posix(&self, path: &Path) -> Option<String> {
+        let stripped = crate::config::strip_windows_verbatim(path.to_path_buf());
+        if let Ok(rel) = stripped.strip_prefix(&self.base) {
+            return Some(glob::normalize_rel(&rel.to_string_lossy()));
+        }
+        // On symlinked temp roots or workspaces, notify may report a
+        // non-canonical path while `self.base` is canonicalized. Canonicalize the path (or its
+        // parent when the file was just deleted) as a fallback.
+        if let Ok(canon) = fs::canonicalize(&stripped) {
+            let canon = crate::config::strip_windows_verbatim(canon);
+            if let Ok(rel) = canon.strip_prefix(&self.base) {
+                return Some(glob::normalize_rel(&rel.to_string_lossy()));
+            }
+        } else if let (Some(parent), Some(file_name)) = (stripped.parent(), stripped.file_name())
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+        {
+            let canon_parent = crate::config::strip_windows_verbatim(canon_parent);
+            if let Ok(rel_parent) = canon_parent.strip_prefix(&self.base) {
+                let joined = rel_parent.join(file_name);
+                return Some(glob::normalize_rel(&joined.to_string_lossy()));
+            }
+        }
+        None
     }
 }
 
@@ -186,7 +278,7 @@ pub fn cache_root() -> PathBuf {
 
 /// Computes a stable short hash directory name for `manifest_path`.
 pub fn mirror_dir_for(manifest_path: &Path) -> PathBuf {
-    let hash = blake3::hash(manifest_path.to_string_lossy().as_bytes());
+    let hash = rune_core::blake3::hash(manifest_path.to_string_lossy().as_bytes());
     let short = &hash.to_hex()[..12];
     cache_root().join(format!("mirror-{short}"))
 }
@@ -249,13 +341,13 @@ pub fn prune_workspace_manifest(ws_toml: &str, staged_dirs: &[String]) -> Result
         .parse::<DocumentMut>()
         .map_err(|err| error_fmt(format_args!("invalid workspace Cargo.toml: {err}")))?;
 
-    let Some(ws) = doc.get_mut("workspace").and_then(Item::as_table_like_mut) else {
+    let Some(ws) = doc.get_key("workspace").filter(|v| v.is_table()) else {
         return Ok(ws_toml.to_string());
     };
 
     let excluded: BTreeSet<String> = ws
         .get("exclude")
-        .and_then(Item::as_array)
+        .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
@@ -264,8 +356,9 @@ pub fn prune_workspace_manifest(ws_toml: &str, staged_dirs: &[String]) -> Result
         })
         .unwrap_or_default();
 
+    let mut updates: Vec<(&str, Value)> = Vec::new();
     for key in ["default-members", "members"] {
-        let Some(patterns) = ws.get(key).and_then(Item::as_array).map(|arr| {
+        let Some(patterns) = ws.get(key).and_then(Value::as_array).map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(glob::normalize_rel)
@@ -279,14 +372,15 @@ pub fn prune_workspace_manifest(ws_toml: &str, staged_dirs: &[String]) -> Result
             .filter(|d| !excluded.contains(*d) && patterns.iter().any(|pat| glob::matches(d, pat)))
             .cloned()
             .collect();
-        kept.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut kept, |a, b| a < b);
         kept.dedup();
 
-        let mut new_arr = Array::new();
-        for item in kept {
-            new_arr.push(item);
-        }
-        ws.insert(key, Item::Value(Value::Array(new_arr)));
+        updates.push((key, Value::Array(kept.into_iter().map(Value::String).collect())));
+    }
+
+    for (key, value) in updates {
+        doc.set(&["workspace", key], value)
+            .map_err(|err| error_fmt(format_args!("invalid workspace Cargo.toml: {err}")))?;
     }
 
     Ok(doc.to_string())
@@ -308,11 +402,15 @@ pub fn sync_mirror(
 
     let inputs_manifest = mirror_dir.join(".inputs.json");
     if let Ok(old_text) = fs::read_to_string(&inputs_manifest)
-        && let Ok(old_keys) = serde_json::from_str::<Vec<String>>(&old_text)
+        && let Ok(doc) = rune_json::parse(&old_text)
+        && let Some(arr) = doc.root().iter_array()
+        && let Some(old_keys) = arr
+            .map(rune_json::Node::as_str)
+            .collect::<Option<Vec<&str>>>()
     {
         for old_key in old_keys {
-            if !snapshot.contains_key(&old_key) {
-                let stale = join_posix(mirror_dir, &old_key);
+            if !snapshot.contains_key(old_key) {
+                let stale = join_posix(mirror_dir, old_key);
                 fs::remove_file(stale).ok();
             }
         }
@@ -336,9 +434,17 @@ pub fn sync_mirror(
         }
     }
 
-    let keys: Vec<&String> = snapshot.keys().collect();
-    let json = serde_json::to_vec(&keys)
-        .map_err(|err| error_fmt(format_args!("failed to serialize mirror index: {err}")))?;
+    let mut json = Vec::new();
+    let mut writer = rune_json::JsonWriter::compact(&mut json);
+    let ser_err = |err: rune_json::JsonError| {
+        error_fmt(format_args!("failed to serialize mirror index: {err}"))
+    };
+    writer.begin_array().map_err(ser_err)?;
+    for key in snapshot.keys() {
+        writer.str(key).map_err(ser_err)?;
+    }
+    writer.end_array().map_err(ser_err)?;
+    writer.finish().map_err(ser_err)?;
     atomic_write(&inputs_manifest, &json)?;
     Ok(())
 }
@@ -396,7 +502,7 @@ fn compute_workspace_overrides(
             continue;
         };
         if let Ok(text) = std::str::from_utf8(bytes)
-            && let Ok(doc) = text.parse::<DocumentMut>()
+            && let Ok(doc) = rune_toml::parse(text)
             && doc.get("package").is_some()
         {
             staged.push(glob::normalize_rel(pkg_rel));
@@ -417,7 +523,7 @@ fn find_staged_workspace_key(crate_key: &str, snapshot: &Snapshot) -> Option<Str
         let key = [cur, "/Cargo.toml"].concat();
         if let Some(bytes) = snapshot.get(&key)
             && let Ok(text) = std::str::from_utf8(bytes)
-            && let Ok(doc) = text.parse::<DocumentMut>()
+            && let Ok(doc) = rune_toml::parse(text)
             && doc.get("workspace").is_some()
         {
             return Some(key);
@@ -428,29 +534,32 @@ fn find_staged_workspace_key(crate_key: &str, snapshot: &Snapshot) -> Option<Str
 
 fn path_dependencies(doc: &DocumentMut, dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    collect_paths_from_table(doc.as_table(), dir, false, &mut found);
+    collect_paths_from_table(doc.as_value(), dir, false, &mut found);
     found
 }
 
 fn collect_paths_from_table(
-    tbl: &dyn TableLike,
+    tbl: &Value,
     dir: &Path,
     inside: bool,
     out: &mut Vec<PathBuf>,
 ) {
     if inside
-        && let Some(p) = tbl.get("path").and_then(Item::as_str)
+        && let Some(p) = tbl.get("path").and_then(Value::as_str)
         && let Ok(canon) = canonical_or_self(&dir.join(p))
     {
         out.push(canon);
     }
-    for (key, item) in tbl.iter() {
+    let Some(entries) = tbl.as_table() else {
+        return;
+    };
+    for (key, item) in entries {
         let child_inside = inside
             || key.ends_with("dependencies")
             || key == "patch"
             || key == "replace";
-        if let Some(sub) = item.as_table_like() {
-            collect_paths_from_table(sub, dir, child_inside, out);
+        if item.is_table() {
+            collect_paths_from_table(item, dir, child_inside, out);
         }
     }
 }

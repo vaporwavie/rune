@@ -178,8 +178,84 @@ impl SurfaceHealth {
 /// `WebGPUSwapBufferProvider` pool. WebGL2 canvases (`wgpu::Backend::Gl`) must never call
 /// `getContext("webgpu")` or drop their GL context on hide.
 #[inline]
-pub(crate) const fn should_unconfigure_web_surface(backend: wgpu::Backend) -> bool {
-    matches!(backend, wgpu::Backend::BrowserWebGpu)
+pub(crate) const fn should_unconfigure_web_surface(backend: rune_gpu::Backend) -> bool {
+    matches!(backend, rune_gpu::Backend::BrowserWebGpu)
+}
+
+/// GOB-aligned fallback dimension used by the detached WebGPU swapchain probe only when a canvas
+/// starts hidden, detached, or `0x0` (both 128-byte pitch and 128-row Vulkan GOB aligned).
+pub(crate) const WEBGPU_PROBE_FALLBACK_DIM: u32 = 128;
+
+/// Computes a document page's `(view, band)` CSS heights from `view` (CSS points), clamping the
+/// overscan `skirt` so the physical band height stays within `max_dim` unless `view` itself exceeds
+/// it.
+#[inline]
+pub(crate) fn band_css_for_view(view: f32, scale: f32, skirt: f32, max_dim: u32) -> (f32, f32) {
+    let scale = scale.max(1e-3);
+    let max = max_dim as f32 / scale;
+    let band = (view + 2.0 * skirt).min(max.max(view));
+    (view, band)
+}
+
+/// Inputs for resolving the physical `(width, height)` that the detached WebGPU swapchain probe
+/// should test before locking the host `<canvas>` to `"webgpu"`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WebGpuProbeSizeInput {
+    pub(crate) known_physical: Option<(u32, u32)>,
+    pub(crate) hidden_or_detached: bool,
+    pub(crate) css: (f32, f32),
+    pub(crate) inner: (u32, u32),
+    pub(crate) spec: (f32, f32),
+    pub(crate) scale: f32,
+    pub(crate) fit_height: bool,
+    pub(crate) document_view_css: Option<f32>,
+    pub(crate) document_skirt: f32,
+    pub(crate) max_dim: u32,
+}
+
+/// Resolves the physical canvas dimensions to probe on a detached WebGPU `<canvas>` before locking
+/// the host `<canvas>` to `"webgpu"`, mirroring `setup::start_app` without mutating DOM styles.
+///
+/// Checks `initial_web_suspended` first (before both document band sizing and `known_physical`)
+/// so any hidden, detached, or connected `0x0` canvas (or `0`-width document canvas) always probes
+/// GOB-aligned `128x128` instead of stale cached dimensions. Otherwise resolves live physical
+/// dimensions from fresh CSS/DPR/document band geometry, using `known_physical` only as height
+/// fallback for a visible `fit_height` canvas whose reported height is still `0`.
+pub(crate) fn resolve_webgpu_probe_size(input: WebGpuProbeSizeInput) -> (u32, u32) {
+    let limit = input.max_dim.max(1);
+    let fallback = WEBGPU_PROBE_FALLBACK_DIM.min(limit);
+    let suspended = initial_web_suspended(
+        input.hidden_or_detached,
+        input.css,
+        input.fit_height || input.document_view_css.is_some(),
+    );
+    if suspended {
+        return (fallback, fallback);
+    }
+    if let Some(view) = input.document_view_css {
+        let (_, band) = band_css_for_view(view, input.scale, input.document_skirt, limit);
+        let (w, h) = super::fix_canvas_size(
+            (input.css.0, band),
+            (input.inner.0, 0),
+            (input.spec.0, band),
+            input.scale,
+            false,
+        );
+        return (w.clamp(1, limit), h.clamp(1, limit));
+    }
+    let inner = if input.fit_height && input.inner.1 == 0 {
+        (input.inner.0, input.known_physical.map_or(0, |(_, h)| h))
+    } else {
+        input.inner
+    };
+    let (w, h) = super::fix_canvas_size(
+        input.css,
+        inner,
+        input.spec,
+        input.scale,
+        input.fit_height,
+    );
+    (w.clamp(1, limit), h.clamp(1, limit))
 }
 
 /// Whether a web canvas starts suspended (`display: none`, detached, or `0x0` CSS layout box)
@@ -191,6 +267,42 @@ pub(crate) fn initial_web_suspended(
     fit_height: bool,
 ) -> bool {
     hidden_or_detached || css_size.0 <= 0.0 || (!fit_height && css_size.1 <= 0.0)
+}
+
+/// Whether a `SurfaceHealthEffect::ReportGaveUp` (or swapchain acquisition failure) should record
+/// a pending `Loss::SwapchainError` to trigger CPU fallback or fatal reporting.
+///
+/// Skips when the GPU device is already lost (so `device.lost` recovery owns it) or when an
+/// earlier loss is already queued.
+#[inline]
+pub(crate) const fn should_report_surface_loss(gpu_lost: bool, has_pending_loss: bool) -> bool {
+    !gpu_lost && !has_pending_loss
+}
+
+/// Initial wake action at the end of web app or island startup once `start_covered` and
+/// `initial_suspended` are resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebStartupWake {
+    /// Visible and non-zero at startup: request the initial rAF redraw.
+    RequestRedraw,
+    /// Suspended at startup (`0x0`, `display: none`, or detached): clear any cached non-zero
+    /// `old_size` to `0x0` and re-arm `ResizeObserver` so returning to that same size still emits
+    /// `WindowEvent::Resized`.
+    ResetCachedSize,
+    /// Covered with a non-zero box (hidden tab or occluded): wait for reveal.
+    WaitForReveal,
+}
+
+/// Chooses the post-startup wake action from `start_covered` and `initial_suspended`.
+#[inline]
+pub(crate) const fn web_startup_wake(start_covered: bool, initial_suspended: bool) -> WebStartupWake {
+    if !start_covered {
+        WebStartupWake::RequestRedraw
+    } else if initial_suspended {
+        WebStartupWake::ResetCachedSize
+    } else {
+        WebStartupWake::WaitForReveal
+    }
 }
 
 /// Returns the final `is_intersecting` state from a chronologically ordered
@@ -241,7 +353,7 @@ pub(crate) enum WebResizeSurfaceAction {
 
 /// Decides how `resize_surface` updates and configures a web GPU surface for non-zero `next`.
 pub(crate) fn plan_web_surface_resize(
-    backend: wgpu::Backend,
+    backend: rune_gpu::Backend,
     current: (u32, u32),
     next: (u32, u32),
     document: bool,
@@ -271,8 +383,8 @@ pub(crate) const GPU_START_QUIET_LIMIT: std::time::Duration = std::time::Duratio
 /// WebGPU resolves from browser promises and warms pipelines asynchronously off the main thread;
 /// WebGL2 (`wgpu-core`) resolves `request_adapter` and `request_device` synchronously without
 /// yielding, and winit's `EventLoopProxy::send_event` dispatches via `queueMicrotask`.
-pub(crate) fn needs_ready_yield(backend: wgpu::Backend) -> bool {
-    backend == wgpu::Backend::Gl
+pub(crate) fn needs_ready_yield(backend: rune_gpu::Backend) -> bool {
+    backend == rune_gpu::Backend::Gl
 }
 
 /// Which backend a scheduled CPU-first GPU startup timer is waiting to start.

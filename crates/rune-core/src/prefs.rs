@@ -1,10 +1,13 @@
 //! A small store for an app's settings (text size, last-used options): JSON in the platform's
-//! config directory, read and written with serde.
+//! config directory, encoded as RFC 8259 JSON via `rune-json`.
 //!
 //! ```no_run
+//! # #[cfg(feature = "json")]
+//! # {
 //! let mut prefs = rune_core::prefs::Prefs::open("com.example.notes");
 //! let size: f32 = prefs.get("text_size").unwrap_or(14.0);
 //! prefs.set("text_size", &(size + 1.0)).ok();
+//! # }
 //! ```
 //!
 //! The file is `prefs.json` in `~/Library/Application Support/<app id>` on macOS and iOS,
@@ -33,28 +36,38 @@
 //! later saves still surface [`PrefsError::StorageBlocked`] and can recover once storage becomes
 //! available. On the web, [`storage_persist`], [`storage_persisted`], and [`storage_estimate`]
 //! expose `navigator.storage` durability and quota queries (returning `None` natively).
+#[cfg(feature = "json")]
 use std::{
     collections::BTreeMap,
     fmt, io,
     path::{Path, PathBuf},
 };
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::fs::{rename_replace, write_atomic};
 
-use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+#[cfg(feature = "json")]
+use rune_json::Value;
 
 mod storage;
+#[cfg(feature = "json")]
 mod store;
+#[doc(hidden)]
+pub mod web_storage;
+#[cfg(feature = "json")]
+mod value;
 
 pub use storage::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
+#[cfg(feature = "json")]
 pub(crate) use store::StringStore;
+#[cfg(feature = "json")]
+pub use value::{FromPrefsValue, PrefsValue, ToPrefsValue};
 
+#[cfg(feature = "json")]
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 const FILE: &str = "prefs.json";
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "json")]
 /// Why a change couldn't be saved. The value is still set in memory.
 #[derive(Debug)]
 pub enum PrefsError {
@@ -70,6 +83,7 @@ pub enum PrefsError {
     Io(io::Error),
 }
 
+#[cfg(feature = "json")]
 impl fmt::Display for PrefsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -81,6 +95,7 @@ impl fmt::Display for PrefsError {
     }
 }
 
+#[cfg(feature = "json")]
 impl std::error::Error for PrefsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -90,6 +105,7 @@ impl std::error::Error for PrefsError {
     }
 }
 
+#[cfg(feature = "json")]
 /// An app's settings, keyed by name. See the [module docs](self).
 #[derive(Debug)]
 pub struct Prefs {
@@ -99,6 +115,7 @@ pub struct Prefs {
     last_save_ok: bool,
 }
 
+#[cfg(feature = "json")]
 /// Where a store's changes go.
 #[derive(Debug)]
 enum Backend {
@@ -110,6 +127,7 @@ enum Backend {
     Store(store::Keyed),
 }
 
+#[cfg(feature = "json")]
 impl Prefs {
     /// The settings of the app with this id (a reverse-DNS name is conventional), loaded from
     /// its config directory. Slashes and other characters a folder name can't hold become `_`.
@@ -186,19 +204,19 @@ impl Prefs {
 
     /// The value under `key`, or `None` if it is unset or isn't a `T` (a setting written by
     /// another version of the app).
-    pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        T::deserialize(self.values.get(key)?).ok()
+    pub fn get<T: FromPrefsValue>(&self, key: &str) -> Option<T> {
+        T::from_prefs_value(self.values.get(key)?)
     }
 
     /// Sets `key` and saves. Reloads the latest persisted settings before applying `key` so
     /// concurrent tabs or processes keep keys they wrote. On an error the value is still set for
     /// this run.
-    pub fn set<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), PrefsError> {
-        let value = match serde_json::to_value(value) {
+    pub fn set<T: ToPrefsValue + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), PrefsError> {
+        let value = match value.to_prefs_value() {
             Ok(value) => value,
-            Err(e) => {
+            Err(why) => {
                 self.last_save_ok = false;
-                return Err(PrefsError::Serialize(e.to_string()));
+                return Err(PrefsError::Serialize(why));
             }
         };
         self.mutate(Mutation::Set(key, value))
@@ -339,11 +357,13 @@ impl Prefs {
     }
 }
 
+#[cfg(feature = "json")]
 enum Mutation<'a> {
     Set(&'a str, Value),
     Remove(&'a str),
 }
 
+#[cfg(feature = "json")]
 impl<'a> Mutation<'a> {
     fn key(&self) -> &'a str {
         match self {
@@ -363,6 +383,7 @@ impl<'a> Mutation<'a> {
     }
 }
 
+#[cfg(feature = "json")]
 fn insert_key(values: &mut BTreeMap<String, Value>, key: &str, value: Value) {
     // Overwriting an existing key reuses its owned `String` instead of allocating a new one.
     if let Some(slot) = values.get_mut(key) {
@@ -372,6 +393,7 @@ fn insert_key(values: &mut BTreeMap<String, Value>, key: &str, value: Value) {
     }
 }
 
+#[cfg(feature = "json")]
 fn apply_fallback(
     is_set: bool,
     key: &str,
@@ -387,6 +409,7 @@ fn apply_fallback(
     }
 }
 
+#[cfg(feature = "json")]
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn unsupported_file_error() -> PrefsError {
     PrefsError::Io(io::Error::new(
@@ -395,30 +418,37 @@ fn unsupported_file_error() -> PrefsError {
     ))
 }
 
+#[cfg(feature = "json")]
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn load(_path: &Path) -> BTreeMap<String, Value> { BTreeMap::new() }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn load(path: &Path) -> BTreeMap<String, Value> {
     try_load_shared(path).ok().flatten().unwrap_or_default()
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct SharedLock(std::fs::File);
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Drop for SharedLock {
     fn drop(&mut self) { self.0.unlock().ok(); }
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct WriteLock(std::fs::File);
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Drop for WriteLock {
     fn drop(&mut self) { self.0.unlock().ok(); }
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn lock_path_for(path: &Path) -> PathBuf {
     let mut lock = path.as_os_str().to_owned();
@@ -426,6 +456,7 @@ fn lock_path_for(path: &Path) -> PathBuf {
     PathBuf::from(lock)
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn acquire_write_lock(path: &Path) -> io::Result<WriteLock> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -433,6 +464,7 @@ fn acquire_write_lock(path: &Path) -> io::Result<WriteLock> {
     }
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path_for(path))?;
@@ -445,6 +477,7 @@ fn acquire_write_lock(path: &Path) -> io::Result<WriteLock> {
     }
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn acquire_read_lock(path: &Path) -> io::Result<Option<SharedLock>> {
     let file = match std::fs::File::open(lock_path_for(path)) {
@@ -461,6 +494,7 @@ fn acquire_read_lock(path: &Path) -> io::Result<Option<SharedLock>> {
     }
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn quarantine_corrupt_file(path: &Path, bytes: &[u8], _lock: &WriteLock) -> io::Result<()> {
     let mut bad = path.as_os_str().to_owned();
@@ -474,6 +508,7 @@ fn quarantine_corrupt_file(path: &Path, bytes: &[u8], _lock: &WriteLock) -> io::
     Ok(())
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn read_file_map_locked(
     path: &Path,
@@ -484,13 +519,14 @@ fn read_file_map_locked(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    if let Ok(values) = serde_json::from_slice(&bytes) {
+    if let Some(values) = value::parse_map_bytes(&bytes) {
         return Ok(Some(values));
     }
     quarantine_corrupt_file(path, &bytes, lock)?;
     Ok(None)
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn try_load_shared(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
     let lock = acquire_read_lock(path)?;
@@ -499,7 +535,7 @@ fn try_load_shared(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    if let Ok(values) = serde_json::from_slice(&bytes) {
+    if let Some(values) = value::parse_map_bytes(&bytes) {
         return Ok(Some(values));
     }
     drop(lock);
@@ -507,6 +543,7 @@ fn try_load_shared(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
     read_file_map_locked(path, &write_lock)
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn classify_io_error(err: io::Error) -> PrefsError {
     if is_quota_io_error(&err) {
@@ -515,6 +552,7 @@ pub(crate) fn classify_io_error(err: io::Error) -> PrefsError {
     PrefsError::Io(err)
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn is_quota_io_error(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::StorageFull {
@@ -527,6 +565,7 @@ fn is_quota_io_error(err: &io::Error) -> bool {
     false
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn mutate_file(
     path: &Path,
@@ -569,11 +608,11 @@ fn mutate_file(
         *values = merged;
         return Ok(());
     }
-    let json = match serde_json::to_vec_pretty(&merged) {
+    let json = match value::write_map_pretty(&merged) {
         Ok(json) => json,
-        Err(e) => {
+        Err(err) => {
             apply_fallback(is_set, key, &mut merged, values);
-            return Err(PrefsError::Serialize(e.to_string()));
+            return Err(err);
         }
     };
     match write_atomic(path, &json) {
@@ -588,6 +627,7 @@ fn mutate_file(
     }
 }
 
+#[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn clear_file(path: &Path, values: &BTreeMap<String, Value>) -> Result<(), PrefsError> {
     if matches!(path.try_exists(), Ok(false)) {
@@ -598,69 +638,10 @@ fn clear_file(path: &Path, values: &BTreeMap<String, Value>) -> Result<(), Prefs
         return Ok(());
     }
     drop(read_file_map_locked(path, &lock).map_err(classify_io_error)?);
-    let json =
-        serde_json::to_vec_pretty(values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
+    let json = value::write_map_pretty(values)?;
     write_atomic(path, &json).map_err(classify_io_error)
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use io::Write;
-    use std::fmt::Write as _;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    #[cfg(not(target_os = "wasi"))]
-    let pid = std::process::id();
-    #[cfg(target_os = "wasi")]
-    let pid = 0u32;
-    // Formats straight into the `OsString`, with no temporary `String`.
-    write!(tmp, ".{pid}.{seq}.tmp").ok();
-    let tmp = PathBuf::from(tmp);
-    let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        rename_replace(&tmp, path)
-    })();
-    if result.is_err() { std::fs::remove_file(&tmp).ok(); }
-    result
-}
-
-#[cfg(windows)]
-fn rename_replace(tmp: &Path, path: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-    // On Windows, renaming over an existing file fails transiently with ERROR_ACCESS_DENIED while
-    // a concurrent rename's replaced target is delete-pending or another reader holds the file,
-    // and with ERROR_SHARING_VIOLATION when another handle lacks delete sharing. Retry a bounded
-    // number of times (7 attempts, <= 31 ms sleep) on those two errors only.
-    const DELAYS_MS: [u64; 6] = [0, 1, 2, 4, 8, 16];
-    for delay in DELAYS_MS {
-        match std::fs::rename(tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(err)
-                if err.kind() == io::ErrorKind::PermissionDenied
-                    || err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
-            {
-                if delay == 0 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    std::fs::rename(tmp, path)
-}
-
-#[cfg(all(not(windows), not(all(target_arch = "wasm32", target_os = "unknown"))))]
-fn rename_replace(tmp: &Path, path: &Path) -> io::Result<()> {
-    std::fs::rename(tmp, path)
-}
 
 pub(crate) fn sanitize(app_id: &str) -> String {
     let src = app_id.trim();
@@ -679,6 +660,7 @@ pub(crate) fn sanitize(app_id: &str) -> String {
     if id.is_empty() { "app".into() } else { id }
 }
 
+#[cfg(feature = "json")]
 /// The directory app folders live in, from an environment lookup.
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 fn config_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -687,10 +669,12 @@ fn config_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBu
     crate::dirs::config_base(&var)
 }
 
+#[cfg(feature = "json")]
 #[cfg(test)]
 #[path = "prefs_tests.rs"]
 mod tests;
 
+#[cfg(feature = "json")]
 #[cfg(test)]
 #[path = "prefs_storage_tests.rs"]
 mod storage_tests;

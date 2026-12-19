@@ -2,11 +2,11 @@
 
 ## About this fork (`whodunit`)
 
-This fork of [anomalyco/rune](https://github.com/anomalyco/rune) lives on the `whodunit` branch and tracks upstream `dev` (merged through `4789dab7c`). It exists because upstream does not accept outside pull requests.
+This fork of [anomalyco/rune](https://github.com/anomalyco/rune) lives on the `whodunit` branch and tracks upstream `dev` (merged through `de479da5d`). It exists because upstream does not accept outside pull requests.
 
 ### Active changes over upstream
 
-- **`SplitView::sidebar_title`** (`crates/rune-kit-core/src/shell/split.rs`). Places an app mark or title in the sidebar's title bar row, clear of the macOS traffic lights and before an in-header toggle.
+- **`SplitView::sidebar_title`** (`crates/rune-kit-core/src/shell/split.rs`). Places an app mark or title in the sidebar's title bar row, clear of the macOS traffic lights and before an in-header toggle. Upstream’s `titlebar(false)` omits the entire row, including this title.
 - **`Toolbar::height` and `Toolbar::divider`** (`crates/rune-kit-core/src/shell/toolbar.rs`, `split.rs`). `height` sets the toolbar band height and matches the sidebar title bar row and toggle centering to it. `divider` draws a 1 pt bottom hairline inside the band without taking layout space.
 - **`Sidebar` layout and color options** (`crates/rune-kit-core/src/shell/mod.rs`, `sidebar.rs`). Exports `INSET` so titles can align with sidebar rows, adds `SidebarHeader::height` and `SidebarHeader::count_trailing` (forwarded by `SidebarSection::header_height` and `SidebarSection::count_trailing`) for centered custom-height headers and right-aligned tabular counts, and adds `SidebarRow::title_color` for unselected rows.
 - **`Dialog` title clamping and header gap** (`crates/rune-kit-core/src/overlays/dialog.rs`). Upstream wraps dialog titles with `.wrap()`. This fork uses `.wrap_anywhere().max_lines(3)` so unbroken strings like file paths or tokens do not overflow, and adds a 12 pt gap before a lone close button. Headers with actions retain upstream’s 8 pt gap.
@@ -73,20 +73,10 @@ Give your coding agent this repo. Have it start from [`examples/hello`](examples
 ```toml
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>" }
 ```
 
-Rune is pre-release. Pin a rev of `dev`; `dev` is never rewritten. Cargo does not inherit
-`[patch.crates-io]` from a dependency, so put those patches in your workspace root `Cargo.toml` at
-the same `rev`. Rune's other forks (the AccessKit adapters, `tiny-skia-path`) are path dependencies
-inside the Rune checkout, so they need no patch. When pinning or bumping `rev`, check Rune's
-[`Cargo.toml`](Cargo.toml) for the current `[patch.crates-io]` list and see
+Rune is pre-release. Pin a rev of `dev`; `dev` is never rewritten. Rune ships zero vendored crates
+and requires no `[patch.crates-io]` entries in downstream workspaces. See
 [Depending on Rune](crates/rune/README.md#depending-on-rune) for details. To build from an internal
 mirror or without network, see
 [From a mirror or without network](crates/rune/README.md#from-a-mirror-or-without-network); every
@@ -104,24 +94,27 @@ Install [MSYS2](https://www.msys2.org), run `pacman -S mingw-w64-ucrt-x86_64-bin
 ### Development builds on crates.io
 
 Pinning a `dev` git revision above remains the supported way to use Rune. Maintainers stage, verify,
-and publish `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
-seventeen `rune-ui-*` internal crates and four vendored forks) using `scripts/publish-crates.sh --version <ver> --rev <rev>`
-(dry run by default; `--publish --wait` uploads in dependency order without modifying committed
-manifests). Consumers of `rune-ui` still add the same workspace `[patch.crates-io]` block pinned to
-that snapshot's commit.
+and publish 30-crate `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
+eighteen `rune-ui-*` internal crates, five vendored forks, and six public companion crates:
+`rune-ui-register` / `rune_register`, `rune-ui-highlights` / `rune_highlights`,
+`rune-ui-headless` / `rune_headless`, `rune-ui-mermaid` / `rune_mermaid`,
+`rune-ui-kit-core` / `rune_kit_core`, and `rune-ui-kit` / `rune_kit`) using
+`scripts/publish-crates.sh --version <ver> --rev <rev>` (dry run by default; `--publish --wait`
+uploads in dependency order without modifying committed manifests). Consumers of `rune-ui` and its companion crates need no `[patch.crates-io]` entries.
 
 ### CLI (`rune`)
 
-Install the cross-platform CLI (`crates/rune-cli`) to scaffold new projects, verify Rune pins, and run the guarded hot-reload / watch-and-restart dev loop without Bash or Python:
+Install the cross-platform CLI (`crates/rune-cli`) to scaffold new projects, verify Rune pins, run the guarded hot-reload / watch-and-restart dev loop, and build signed desktop packages without Bash or Python:
 
 ```sh
 cargo install --git https://github.com/anomalyco/rune --rev <dev rev> rune-cli
 rune new my-app
 cd my-app
 rune dev
+rune bundle
 ```
 
-See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.dev]` options.
+See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune bundle`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.*]` options.
 
 [Docs](crates/rune/README.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
 
@@ -129,5 +122,7 @@ See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `ru
 
 We don't take pull requests. Have your agent [open an issue](https://github.com/anomalyco/rune/issues)
 describing the bug or idea, and our agents usually turn it around fast.
+
+To report a security vulnerability privately, see [SECURITY.md](SECURITY.md) — please do not open a public issue.
 
 MIT, © Anomaly. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party assets bundled in Rune.

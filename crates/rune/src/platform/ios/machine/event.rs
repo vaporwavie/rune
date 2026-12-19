@@ -5,6 +5,7 @@ use crate::{KeyModifierState, Mods, SystemAccent, TouchPhase};
 use super::super::hover;
 use super::super::keys::{MappedKey, RawUiKey};
 use super::super::touch;
+use super::super::trackpad::{RawTrackpadEvent, TrackpadOutput};
 
 /// Input events delivered by `RuneView`, `CADisplayLink`, `NSNotificationCenter`, timers,
 /// background wakers, and Swift/ObjC host hooks.
@@ -32,6 +33,7 @@ pub(crate) enum Event {
     MemoryWarning,
     /// `NSSystemTimeZoneDidChangeNotification`, `NSSystemClockDidChangeNotification`, or
     /// `UIApplicationSignificantTimeChangeNotification`.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     ClockChanged(crate::ClockChangeKind),
     /// `UIApplicationWillTerminateNotification`.
     WillTerminate,
@@ -54,6 +56,8 @@ pub(crate) enum Event {
     DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
     /// `Network.framework` `nw_path_monitor` reported a path reachability transition.
     NetworkStatusChanged(crate::NetworkStatus),
+    /// `Network.framework` reported a path change with the same canonical `NetworkStatus`.
+    NetworkPathChanged,
     /// `traitCollectionDidChange:` reported a resolved light/dark style.
     TraitDarkChanged(bool),
     /// `tintColorDidChange` or `traitCollectionDidChange:` resolved light/dark UIKit tint color.
@@ -75,18 +79,30 @@ pub(crate) enum Event {
     /// `UIContentSizeCategoryDidChangeNotification` or `traitCollectionDidChange:` Dynamic Type.
     TextScaleChanged(f32),
     /// `NSCurrentLocaleDidChangeNotification`, `NSSystemClockDidChangeNotification`, or foreground sync.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     HourCycleChanged(crate::HourCycle),
     /// `UILargeContentViewerInteractionEnabledStatusDidChangeNotification` (or sync).
     LargeContentViewerEnabledChanged(bool),
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     ScrollToTop,
     /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
-    DisplayLinkTick { target_timestamp: Option<f64> },
+    DisplayLinkTick {
+        target_timestamp: Option<f64>,
+        refresh_period_secs: Option<f64>,
+    },
     /// Outcome of [`Effect::DrawFrame`].
     FrameDone {
         animating: bool,
         wake_after_secs: Option<f64>,
+        wake_from_clock_secs: Option<f64>,
     },
+    /// Outcome of [`Effect::BackgroundTick`] (non-drawing background `poll` turn).
+    BackgroundTickDone {
+        dirty: bool,
+        wake_after_secs: Option<f64>,
+    },
+    /// UIKit's background-task expiration handler fired before returning to foreground or idling.
+    BackgroundTaskExpired,
     /// Background thread or `AppHandle` woke the runtime.
     Wake,
     /// One-shot delayed timer scheduled by [`Effect::ScheduleWakeAfter`] fired.
@@ -109,6 +125,8 @@ pub(crate) enum Event {
     },
     /// `UIHoverGestureRecognizer` ended or was cancelled (hovering pointer left the view).
     HoverLeave,
+    /// Indirect trackpad scroll, pinch, or rotation event (iPhone Mirroring or iPadOS trackpad).
+    Trackpad(RawTrackpadEvent),
     /// Hardware keyboard press began (`pressesBegan:withEvent:`).
     KeyDown(RawUiKey),
     /// Hardware keyboard press changed (`pressesChanged:withEvent:`).
@@ -119,6 +137,24 @@ pub(crate) enum Event {
     KeyRepeatTimer(Attempt),
     /// View is being torn down (`dealloc` or `rune_ios_view_destroy`).
     Destroy,
+}
+
+#[cfg(test)]
+impl Event {
+    pub(crate) const fn display_link_tick(target_timestamp: Option<f64>) -> Self {
+        Self::DisplayLinkTick {
+            target_timestamp,
+            refresh_period_secs: None,
+        }
+    }
+
+    pub(crate) const fn frame_done(animating: bool, wake_after_secs: Option<f64>) -> Self {
+        Self::FrameDone {
+            animating,
+            wake_after_secs,
+            wake_from_clock_secs: wake_after_secs,
+        }
+    }
 }
 
 /// Declarative side effects the UIKit host executes in response to [`step`](super::step).
@@ -154,6 +190,7 @@ pub(crate) enum Effect {
     },
     SetDisplayFeatures(Vec<crate::DisplayFeature>),
     SetNetworkStatus(crate::NetworkStatus),
+    NetworkPathChanged,
     SetVisible(bool),
     SetActive(bool),
     TrimMemory {
@@ -176,12 +213,14 @@ pub(crate) enum Effect {
         telemetry: crate::el::PointerTelemetry,
     },
     PointerLeave,
+    Trackpad(TrackpadOutput),
     StartDisplayLink,
     StopDisplayLink,
     ScheduleWakeAfter {
         attempt: Attempt,
         secs: f64,
     },
+    CancelWakeTimer,
     Key {
         key: MappedKey,
         pressed: bool,
@@ -198,5 +237,7 @@ pub(crate) enum Effect {
     KeysLost,
     ClockChanged(crate::ClockChangeKind),
     DrawFrame { target_timestamp: Option<f64> },
+    BackgroundTick,
+    SetBackgroundTask(bool),
     Shutdown,
 }

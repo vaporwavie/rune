@@ -204,7 +204,7 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
     // 1. Open streaming table: keeps structural incomplete-row exclusion while disabling column springs.
     let run_table = |motion: bool| -> bool {
         let mut rt = Runtime::new(
-            StreamState { src: "| A | B |\n|---|---|\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxx | y".to_owned(), motion },
+            StreamState { src: "| A | B |\n|---|---|\n| a | b |\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxx | y".to_owned(), motion },
             |s: &StreamState, _| {
                 col().size(680.0, 800.0).child(
                     Markdown::new(s.src.as_str())
@@ -249,13 +249,13 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
     assert!(run_table(true), "default streaming(true) keeps open table column spring motion");
 
     // 2. growth_card clamping inside a GrowthSpec stack is enabled for default streaming(true)
-    //    and omitted for streaming_motion(false) on both code and diff fences.
+    //    and omitted for streaming_motion(false), even inside a row that still grows.
     let check_growth_card = |initial: &str, append: &str, motion: bool| -> (f32, f32) {
         let mut rt = Runtime::new(
             StreamState { src: initial.to_owned(), motion },
             |s: &StreamState, _| {
                 col().size(480.0, 800.0).growth(GrowthSpec::default()).child(
-                    col().key("row").w_full().streaming(true).child(
+                    col().key("row").w_full().pt(12.0).streaming(true).child(
                         Markdown::new(s.src.as_str())
                             .streaming(true)
                             .streaming_motion(s.motion)
@@ -273,8 +273,8 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
         let code_el = rt
             .elements()
             .into_iter()
-            .find(|e| !e.exiting && e.role == "code")
-            .expect("code/diff card");
+            .find(|e| !e.exiting && (e.role == "code" || e.role == "figure"))
+            .expect("fenced card");
         let inst = rt
             .instances
             .iter()
@@ -285,7 +285,10 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
                     && (i.rect[2] - code_el.rect[2]).abs() < 1.0
             })
             .expect("card KIND_RECT instance");
-        (inst.rect[3], code_el.rect[3])
+        // The inspector's rect is the painted card, already clamped to the row.
+        // Compare the submitted height with the full layout destination.
+        assert!((inst.rect[3] - code_el.rect[3]).abs() < 1.0, "inspected and painted card heights disagree");
+        (inst.rect[3], code_el.target[3])
     };
 
     let mut code_lines = String::new();
@@ -304,6 +307,12 @@ fn streaming_without_motion_disables_growth_card_reveal_and_table_column_springs
     let (diff_h_off, diff_full_off) = check_growth_card("```diff\n+let diff_0 = 0;\n", &diff_lines, false);
     assert!(diff_h_on < diff_full_on - 20.0, "default streaming(true) clamps diff card via growth_card ({diff_h_on} vs {diff_full_on})");
     assert!((diff_h_off - diff_full_off).abs() < 1.0, "streaming_motion(false) omits growth_card on diff card ({diff_h_off} vs {diff_full_off})");
+
+    #[cfg(feature = "mermaid")]
+    {
+        let (painted, full) = check_growth_card("```mermaid\nflowchart TD\nA-->B\n", "B-->C\nC-->D\nD-->E\n", false);
+        assert!((painted - full).abs() < 1.0, "motion off still clamps the diagram ({painted} vs {full})");
+    }
 }
 
 #[test]
@@ -367,4 +376,46 @@ fn streaming_motion_hashes_into_memo_and_cache_keys() {
     });
     rt.frame(1.0 / 60.0);
     assert!(block_builds() > 0, "toggling streaming_motion while streaming must rebuild settled blocks");
+}
+
+#[test]
+fn non_finite_reveal_durations_are_ignored_and_never_spin_infinite_animation() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let default_md = Markdown::new("Hello world").reveal(bad);
+        assert_eq!(default_md.reveal, -1.0, "non-finite reveal({bad}) must keep default unset duration");
+        assert_eq!(default_md.reveal_unit, rune::RevealUnit::Word);
+
+        let kept_md = Markdown::new("Hello world").reveal(0.25).reveal(bad);
+        assert_eq!(kept_md.reveal, 0.25, "non-finite reveal({bad}) must preserve prior duration");
+
+        let graph_default = Markdown::new("Hello world").reveal_graphemes(bad);
+        assert_eq!(graph_default.reveal, -1.0, "non-finite reveal_graphemes({bad}) must keep default duration");
+        assert_eq!(graph_default.reveal_unit, rune::RevealUnit::Grapheme);
+
+        let graph_kept = Markdown::new("Hello world").reveal(0.25).reveal_graphemes(bad);
+        assert_eq!(graph_kept.reveal, 0.25, "non-finite reveal_graphemes({bad}) must preserve prior duration");
+        assert_eq!(graph_kept.reveal_unit, rune::RevealUnit::Grapheme);
+
+        for grapheme in [false, true] {
+            let mut rt = Runtime::new(
+                ("Hello".to_owned(), bad, grapheme),
+                |st: &(String, f32, bool), _| {
+                    let md = Markdown::new(st.0.as_str());
+                    let md = if st.2 { md.reveal_graphemes(st.1) } else { md.reveal(st.1) };
+                    col().w(360.0).child(md.render(&MarkdownStyle::neutral(true)).key("md"))
+                },
+                (400.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.update(|st, _| st.0.push_str(" world"));
+            let anim = rt.frame(1.0 / 60.0);
+            assert!(!anim, "reveal({bad}, grapheme={grapheme}) must not spin an animation on append");
+            assert_still(&rt, "non-finite reveal");
+        }
+    }
+
+    assert_eq!(Markdown::new("Hello").reveal(-0.5).reveal, 0.0);
+    assert_eq!(Markdown::new("Hello").reveal_graphemes(-0.5).reveal, 0.0);
+    assert_eq!(Markdown::new("Hello").reveal_graphemes(0.125).reveal, 0.125);
 }

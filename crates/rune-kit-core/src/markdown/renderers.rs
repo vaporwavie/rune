@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rune::{Color, El, InlineImage, TextStyle};
+use rune::{Color, El, InlineImage, TextStyle, col};
 
 use super::{Markdown, MarkdownStyle};
 
@@ -32,9 +32,25 @@ pub use global::{
 };
 pub(in crate::markdown) use global::{
     diagram_generation, global_code_placeholder, global_code_renderer, global_diagram_placeholder,
-    global_diagram_renderer, global_inline_math_renderer, has_any_global_renderer,
-    has_diagram_hook, has_global_code_hook, lang_generation,
+    global_inline_math_renderer, has_any_global_renderer, has_diagram_hook, has_global_code_hook,
+    lang_generation,
 };
+
+#[inline]
+fn preserve_diagram_key(el: El) -> El {
+    if el.key_ref().is_some() {
+        col().w_full().child(el)
+    } else {
+        el
+    }
+}
+
+pub(in crate::markdown) fn global_diagram_renderer() -> Option<SharedFenceRenderer> {
+    let f = global::global_diagram_renderer()?;
+    Some(Arc::new(move |src: &str, ctx: &FenceContext<'_>| {
+        f(src, ctx).map(preserve_diagram_key)
+    }))
+}
 
 /// Plain non-generic function pointer for a runtime fenced-block, diagram, or display-math
 /// renderer.
@@ -107,15 +123,29 @@ pub(in crate::markdown) fn may_have_inline_math(src: &str) -> bool {
     src.contains('$') || src.contains("\\(") || src.contains("\\[")
 }
 
-/// Fast ASCII check for whether `src` may contain a `latex` or `math` code fence.
-#[inline]
+/// Fast check for whether `src` may contain a `latex` or `math` code fence, including
+/// entity-encoded (`m&#97;th`) or backslash-escaped (`\math`) fence info strings.
 pub(in crate::markdown) fn may_have_math_fence(src: &str) -> bool {
-    if !src.contains("```") && !src.contains("~~~") {
-        return false;
+    for marker in ["```", "~~~"] {
+        let fence_byte = marker.as_bytes()[0];
+        let mut rem = src;
+        while let Some(pos) = rem.find(marker) {
+            let after = &rem[pos + 3..];
+            let skip = after.bytes().take_while(|&b| b == fence_byte).count();
+            let rest = &after[skip..];
+            let line_end = rest.find('\n').unwrap_or(rest.len());
+            let word = rest[..line_end]
+                .trim()
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .next()
+                .unwrap_or("");
+            if word.contains(['&', '\\']) || is_math_fence(Some(word)) {
+                return true;
+            }
+            rem = &rest[line_end..];
+        }
     }
-    let b = src.as_bytes();
-    b.windows(5).any(|w| w.eq_ignore_ascii_case(b"latex"))
-        || b.windows(4).any(|w| w.eq_ignore_ascii_case(b"math"))
+    false
 }
 
 /// Fast check for whether `src` may contain any inline or fenced math.
@@ -260,7 +290,7 @@ impl MarkdownRenderers {
             .diagram
             .as_ref()
             .or_else(|| self.inner.fences.get("mermaid"))?;
-        Some(f(src, ctx))
+        Some(f(src, ctx).map(preserve_diagram_key))
     }
 
     pub(in crate::markdown) fn render_diagram_placeholder(

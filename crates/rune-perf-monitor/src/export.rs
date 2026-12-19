@@ -8,7 +8,7 @@ use rune::time::Instant;
 use rune_perf::live::{BinRange, BudgetVerdict, CacheCounts, Quantile, RssTrend};
 
 use crate::activity::Activity;
-use crate::export_ring::{ExportFrame, GateSkipCounts};
+use crate::export_ring::{ExportFrame, ExportRing, GateSkipCounts};
 use crate::fast_paths::FastPathsReport;
 use crate::monitor::{Capture, WindowMonitor};
 use crate::process::ProcessHistory;
@@ -61,6 +61,8 @@ pub struct ExportMeta {
     pub pacing_mode: Option<&'static str>,
     /// Optional active pacing frame-rate cap in Hz (omitted from JSON when `None`).
     pub pacing_cap: Option<u32>,
+    /// Optional static active renderer label (omitted from JSON when `None`).
+    pub renderer: Option<&'static str>,
 }
 
 impl Default for ExportMeta {
@@ -88,6 +90,7 @@ impl Default for ExportMeta {
             display_max_hz: None,
             pacing_mode: None,
             pacing_cap: None,
+            renderer: None,
         }
     }
 }
@@ -128,6 +131,12 @@ impl ExportMeta {
         self.pacing_cap = cap;
         self
     }
+
+    #[inline]
+    pub const fn with_renderer(mut self, renderer: &'static str) -> Self {
+        self.renderer = Some(renderer);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,6 +170,18 @@ pub(crate) struct RollingWindowSummary {
     pub(crate) input_to_frame_p95_us: Option<u64>,
     pub(crate) mean_alloc_bytes: Option<f64>,
     pub(crate) dominant_breach_stage: Option<&'static str>,
+}
+
+/// Exclusive UI-thread TLS allocation totals (`gross_bytes`, `net_bytes = alloc - dealloc`) for
+/// one stage, accumulated across all attempted frames since the export ring started or cleared
+/// (`summary.stageMemoryScope == "attempts"`, including omitted quiet attempts and wrapped frames).
+/// Because counters are UI-thread TLS, cross-thread frees from worker threads can leave `net_bytes`
+/// positive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StageMemoryRow {
+    pub(crate) stage_idx: u8,
+    pub(crate) gross_bytes: u64,
+    pub(crate) net_bytes: i64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,6 +227,8 @@ pub struct CaptureExport {
     pub(crate) ring: RingSummary,
     pub(crate) top_host_spans: Box<[TopHostSpan]>,
     pub(crate) top_systems: Box<[TopSystem]>,
+    /// Cumulative across all attempted frames since ring start/clear (`stageMemoryScope: "attempts"`).
+    pub(crate) stage_memory: Box<[StageMemoryRow]>,
     pub(crate) top_system_names: Box<[&'static str]>,
     pub(crate) whole_reason_names: Box<[&'static str]>,
     pub(crate) fast_paths: Option<Box<FastPathsReport>>,
@@ -219,6 +242,8 @@ pub struct CaptureExport {
     pub(crate) residency: Option<rune::render::WindowResidency>,
     /// Boxed: 9 classes of `OwnerResidency` would add 432 B to every export.
     pub(crate) layer_pools: Option<Box<LayerSurfacePools>>,
+    /// Boxed: export-time macOS `phys_footprint` VM + libmalloc breakdown (`None` on non-macOS).
+    pub(crate) macos_footprint: Option<Box<procwatch::MacosFootprint>>,
     pub(crate) memory_rows: Box<[MemoryRow]>,
     pub(crate) frames: Box<[ExportFrame]>,
 }
@@ -324,6 +349,29 @@ impl CaptureExport {
     pub fn with_residency_sample(mut self, sample: ResidencySample) -> Self {
         self.residency = Some(sample.residency());
         self.set_layer_pools(sample.layer_pools());
+        self
+    }
+
+    pub fn macos_footprint(&self) -> Option<procwatch::MacosFootprint> {
+        self.macos_footprint.as_deref().copied()
+    }
+
+    pub fn with_macos_footprint(mut self, footprint: Option<procwatch::MacosFootprint>) -> Self {
+        self.set_macos_footprint(footprint);
+        self
+    }
+
+    pub fn set_macos_footprint(&mut self, footprint: Option<procwatch::MacosFootprint>) {
+        self.macos_footprint = footprint.map(Box::new);
+    }
+
+    /// Attaches the O(1) Metal driver allocation counter (`-[MTLDevice currentAllocatedSize]`)
+    /// to an existing [`procwatch::MacosFootprint`] snapshot (no-op when `macos_footprint` is
+    /// `None`).
+    pub fn with_metal_driver_allocated_bytes(mut self, bytes: u64) -> Self {
+        if let Some(fp) = self.macos_footprint.as_deref_mut() {
+            fp.metal_driver_allocated_bytes = Some(bytes);
+        }
         self
     }
 
@@ -440,6 +488,7 @@ pub(crate) fn build_export(
         .map_or_else(gauge_breakdown, |frozen| frozen.to_vec());
     let procwatch_keys = memory_breakdown.iter().map(|(k, _)| *k).collect();
     let top_systems = aggregate_top_systems(&frames, &top_system_names);
+    let stage_memory = summarize_stage_memory(ring_ref.map(ExportRing::stage_alloc));
     let gpu_summary = summarize_gpu_us(&frames);
 
     CaptureExport {
@@ -459,6 +508,7 @@ pub(crate) fn build_export(
         ring,
         top_host_spans: aggregate_top_host_spans(&frames),
         top_systems,
+        stage_memory,
         top_system_names: top_system_names.into_boxed_slice(),
         whole_reason_names: whole_reason_names.into_boxed_slice(),
         fast_paths: snap.fast_paths().map(Box::new),
@@ -471,6 +521,7 @@ pub(crate) fn build_export(
         procwatch_keys,
         residency: None,
         layer_pools: None,
+        macos_footprint: procwatch::macos_footprint().map(Box::new),
         memory_rows,
         frames: frames.into_boxed_slice(),
     }
@@ -478,6 +529,30 @@ pub(crate) fn build_export(
 
 pub(super) fn dur_us(d: Duration) -> u64 {
     nanos_to_us_round_u64(d.as_nanos())
+}
+
+fn summarize_stage_memory(alloc: Option<crate::stages::StageAlloc>) -> Box<[StageMemoryRow]> {
+    let Some(alloc) = alloc else {
+        return Box::default();
+    };
+    let mut rows: Vec<StageMemoryRow> = Vec::new();
+    for idx in 0..crate::stages::EXPORT_STAGE_COUNT {
+        let (gross_bytes, net_bytes) = alloc.slot(idx);
+        if gross_bytes != 0 || net_bytes != 0 {
+            rows.push(StageMemoryRow {
+                stage_idx: idx as u8,
+                gross_bytes,
+                net_bytes,
+            });
+        }
+    }
+    rows.sort_unstable_by(|a, b| {
+        b.net_bytes
+            .cmp(&a.net_bytes)
+            .then_with(|| b.gross_bytes.cmp(&a.gross_bytes))
+            .then_with(|| a.stage_idx.cmp(&b.stage_idx))
+    });
+    rows.into_boxed_slice()
 }
 
 fn summarize_gpu_us(frames: &[ExportFrame]) -> Option<GpuTimingSummary> {

@@ -106,6 +106,14 @@ pub fn sweep(
                 plain::retire_retrying(&entry.path(), None).ok();
                 continue;
             }
+            if name
+                .strip_prefix("ready-")
+                .and_then(parse_ready_dir_pid)
+                .is_some_and(|pid| pid != 0 && pid != self_pid && bundle::process_gone(pid))
+            {
+                plain::retire_retrying(&entry.path(), None).ok();
+                continue;
+            }
             for (idx, prefix) in prefixes.iter().enumerate() {
                 let Some(rest) = strip_prefix_ci(&name, prefix) else {
                     continue;
@@ -155,8 +163,9 @@ pub fn sweep(
         return;
     };
 
-    let (old_prefix, staging_prefix, ready_prefix, legacy_staged) = (
+    let (old_prefix, failed_prefix, staging_prefix, ready_prefix, legacy_staged) = (
         format!(".{name}.old-"),
+        format!(".{name}.failed-"),
         format!(".{name}.staging-"),
         format!(".{name}.ready-"),
         format!(".{name}.staged"),
@@ -173,17 +182,29 @@ pub fn sweep(
     });
 
     #[cfg(feature = "win-install")]
-    let keep_ready: Option<(String, String)> = active_staged
+    let pinned_ready: Option<(String, String)> = active_staged
         .and_then(|(p, v)| Some((p.file_name()?.to_string_lossy().into_owned(), v.to_owned())))
         .or_else(|| {
             active_receipt_keep(root, exe_name, companion_dll, running_version, store, true)
         });
     #[cfg(feature = "win-install")]
+    let best_unpinned = crate::win_install::pick_highest_ready_candidate(
+        &entries,
+        &ready_prefix,
+        running_version,
+        exe_name,
+        companion_dll,
+        self_pid,
+        pinned_ready.as_ref().map(|(n, v)| (n.as_str(), v.as_str())),
+    );
+    #[cfg(feature = "win-install")]
+    let effective_keep = best_unpinned.as_ref().or(pinned_ready.as_ref());
+    #[cfg(feature = "win-install")]
     let ctx = crate::win_install::ReadySweepContext {
         current_version: running_version,
         exe: exe_name,
         companion_dll,
-        keep_ready: keep_ready.as_ref().map(|(n, v)| (n.as_str(), v.as_str())),
+        keep_ready: effective_keep.map(|(n, v)| (n.as_str(), v.as_str())),
         self_pid,
     };
     #[cfg(not(feature = "win-install"))]
@@ -199,22 +220,37 @@ pub fn sweep(
             && strip_prefix_ci(entry_name, &old_prefix)
                 .and_then(|p| p.parse::<u32>().ok())
                 .is_some_and(bundle::process_gone);
+        let retire_failed = root_intact
+            && strip_prefix_ci(entry_name, &failed_prefix)
+                .and_then(|p| p.parse::<u32>().ok())
+                .is_some_and(|pid| pid != self_pid && bundle::process_gone(pid));
         let retire_staging = strip_prefix_ci(entry_name, &staging_prefix)
             .and_then(parse_pid_prefix)
             .is_some_and(|pid| pid != self_pid && bundle::process_gone(pid));
         #[cfg(feature = "win-install")]
+        let is_kept = pinned_ready
+            .as_ref()
+            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name))
+            || best_unpinned
+                .as_ref()
+                .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name));
+        #[cfg(feature = "win-install")]
         let retire_ready = root_intact
             && !swap_in_progress
             && !helper_running
+            && !is_kept
             && ((entry_name.eq_ignore_ascii_case(&legacy_staged)
                 && crate::win_install::should_retire_legacy_staged(entry_name, path, &ctx))
                 || strip_prefix_ci(entry_name, &ready_prefix).is_some_and(|rest| {
                     crate::win_install::should_retire_ready(entry_name, path, rest, &ctx)
+                        || crate::win_install::is_retirable_dead_pid_ready(
+                            path, rest, exe_name, self_pid,
+                        )
                 }));
         #[cfg(not(feature = "win-install"))]
         let retire_ready = false;
 
-        if retire_old || retire_staging || retire_ready {
+        if retire_old || retire_failed || retire_staging || retire_ready {
             plain::retire_retrying(path, Some(exe_name)).ok();
         }
     }
@@ -249,8 +285,20 @@ pub fn sweep_post_apply(
     let name = dir_name(root);
     let self_pid = std::process::id();
 
+    let (old_prefix, failed_prefix, staging_prefix, ready_prefix, legacy_staged) = (
+        format!(".{name}.old-"),
+        format!(".{name}.failed-"),
+        format!(".{name}.staging-"),
+        format!(".{name}.ready-"),
+        format!(".{name}.staged"),
+    );
+    let entries: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+
     #[cfg(feature = "win-install")]
-    let keep_ready = active_receipt_keep(
+    let pinned_ready = active_receipt_keep(
         root,
         exe_name,
         companion_dll,
@@ -259,31 +307,45 @@ pub fn sweep_post_apply(
         false,
     );
     #[cfg(feature = "win-install")]
+    let best_unpinned = crate::win_install::pick_highest_ready_candidate(
+        &entries,
+        &ready_prefix,
+        installed_version,
+        exe_name,
+        companion_dll,
+        self_pid,
+        pinned_ready.as_ref().map(|(n, v)| (n.as_str(), v.as_str())),
+    );
+    #[cfg(feature = "win-install")]
+    let effective_keep = best_unpinned.as_ref().or(pinned_ready.as_ref());
+    #[cfg(feature = "win-install")]
     let ctx = crate::win_install::ReadySweepContext {
         current_version: installed_version,
         exe: exe_name,
         companion_dll,
-        keep_ready: keep_ready.as_ref().map(|(n, v)| (n.as_str(), v.as_str())),
+        keep_ready: effective_keep.map(|(n, v)| (n.as_str(), v.as_str())),
         self_pid,
     };
     #[cfg(not(feature = "win-install"))]
     let _ = (installed_version, companion_dll, store);
 
-    let (old_prefix, staging_prefix, ready_prefix, legacy_staged) = (
-        format!(".{name}.old-"),
-        format!(".{name}.staging-"),
-        format!(".{name}.ready-"),
-        format!(".{name}.staged"),
-    );
-
     let mut swept = 0usize;
-    for entry in entries.flatten() {
-        let entry_name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let retire_it = if let Some(rest) = strip_prefix_ci(&entry_name, &ready_prefix) {
+    for (entry_name, path) in &entries {
+        #[cfg(feature = "win-install")]
+        let is_kept = pinned_ready
+            .as_ref()
+            .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name))
+            || best_unpinned
+                .as_ref()
+                .is_some_and(|(n, _)| n.eq_ignore_ascii_case(entry_name));
+        let retire_it = if let Some(rest) = strip_prefix_ci(entry_name, &ready_prefix) {
             #[cfg(feature = "win-install")]
             {
-                crate::win_install::should_retire_ready(&entry_name, &path, rest, &ctx)
+                !is_kept
+                    && (crate::win_install::should_retire_ready(entry_name, path, rest, &ctx)
+                        || crate::win_install::is_retirable_dead_pid_ready(
+                            path, rest, exe_name, self_pid,
+                        ))
             }
             #[cfg(not(feature = "win-install"))]
             {
@@ -291,17 +353,21 @@ pub fn sweep_post_apply(
                 false
             }
         } else if let Some(pid) =
-            strip_prefix_ci(&entry_name, &staging_prefix).and_then(parse_pid_prefix)
+            strip_prefix_ci(entry_name, &staging_prefix).and_then(parse_pid_prefix)
         {
             bundle::process_gone(pid)
         } else if let Some(pid) =
-            strip_prefix_ci(&entry_name, &old_prefix).and_then(|p| p.parse::<u32>().ok())
+            strip_prefix_ci(entry_name, &old_prefix).and_then(|p| p.parse::<u32>().ok())
+        {
+            pid != self_pid && bundle::process_gone(pid)
+        } else if let Some(pid) =
+            strip_prefix_ci(entry_name, &failed_prefix).and_then(|p| p.parse::<u32>().ok())
         {
             pid != self_pid && bundle::process_gone(pid)
         } else if entry_name.eq_ignore_ascii_case(&legacy_staged) {
             #[cfg(feature = "win-install")]
             {
-                crate::win_install::should_retire_legacy_staged(&entry_name, &path, &ctx)
+                !is_kept && crate::win_install::should_retire_legacy_staged(entry_name, path, &ctx)
             }
             #[cfg(not(feature = "win-install"))]
             {
@@ -310,9 +376,18 @@ pub fn sweep_post_apply(
         } else {
             false
         };
-        if retire_it && plain::retire_retrying(&path, Some(exe_name)).is_ok() {
+        if retire_it && plain::retire_retrying(path, Some(exe_name)).is_ok() {
             swept += 1;
         }
     }
     swept
+}
+
+fn parse_ready_dir_pid(rest: &str) -> Option<u32> {
+    if let Ok(pid) = rest.parse::<u32>() {
+        return Some(pid);
+    }
+    let (pid_s, seq_s) = rest.split_once('-')?;
+    let _seq: u64 = seq_s.parse().ok()?;
+    pid_s.parse().ok()
 }

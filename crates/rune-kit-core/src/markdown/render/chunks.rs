@@ -29,6 +29,7 @@ const CHUNK_TASK: u8 = 1 << 2;
 const CHUNK_LINK: u8 = 1 << 3;
 const CHUNK_DEEP_TAIL: u8 = 1 << 4;
 const CHUNK_ENDS_HEADING: u8 = 1 << 5;
+const CHUNK_TABLE: u8 = 1 << 6;
 
 const LEAF_MEMO_TAG: u8 = 7;
 const GROUP_MEMO_TAG: u8 = 8;
@@ -68,6 +69,7 @@ pub(in crate::markdown) struct ChunkSummary {
 #[derive(Clone, Default)]
 pub(in crate::markdown) struct ChunkIndex {
     leaves: Vec<ChunkSummary>,
+    leaf_prefix_hashes: Vec<(u64, u64)>,
     groups: Vec<ChunkSummary>,
 }
 
@@ -86,12 +88,16 @@ impl ChunkIndex {
         let settled = blocks.len().min(meta.len()).saturating_sub(1);
         let keep_leaves = valid_blocks.min(settled) / LEAF_SIZE;
         self.leaves.truncate(keep_leaves);
+        self.leaf_prefix_hashes.truncate(keep_leaves);
         let keep_groups = keep_leaves / GROUP_SIZE;
         self.groups.truncate(keep_groups);
 
         let target_leaves = settled / LEAF_SIZE;
         if target_leaves > self.leaves.len() {
-            self.leaves.reserve(target_leaves - self.leaves.len());
+            let add = target_leaves - self.leaves.len();
+            self.leaves.reserve(add);
+            self.leaf_prefix_hashes.reserve(add);
+            let mut acc = self.leaf_prefix_hashes.last().copied().unwrap_or((0, 0));
             for k in self.leaves.len()..target_leaves {
                 let start = k * LEAF_SIZE;
                 let end = start + LEAF_SIZE;
@@ -108,6 +114,10 @@ impl ChunkIndex {
                     src_at,
                     task_at,
                 );
+                let mut h = PairHasher::new();
+                (acc, summary.leaf_digest()).hash(&mut h);
+                acc = h.finish128();
+                self.leaf_prefix_hashes.push(acc);
                 self.leaves.push(summary);
             }
         }
@@ -138,6 +148,7 @@ impl ChunkIndex {
     /// Heap bytes owned by the summary vectors (including spare capacity).
     pub(in crate::markdown) fn heap_bytes(&self) -> usize {
         (self.leaves.capacity() + self.groups.capacity()) * std::mem::size_of::<ChunkSummary>()
+            + self.leaf_prefix_hashes.capacity() * std::mem::size_of::<(u64, u64)>()
     }
 
     /// Releases excess capacity (> 25% slack) from summary vectors while idle.
@@ -145,9 +156,46 @@ impl ChunkIndex {
         if self.leaves.capacity() > self.leaves.len() + self.leaves.len() / 4 {
             self.leaves.shrink_to_fit();
         }
+        if self.leaf_prefix_hashes.capacity() > self.leaf_prefix_hashes.len() + self.leaf_prefix_hashes.len() / 4 {
+            self.leaf_prefix_hashes.shrink_to_fit();
+        }
         if self.groups.capacity() > self.groups.len() + self.groups.len() / 4 {
             self.groups.shrink_to_fit();
         }
+    }
+
+    /// Settled 32-block leaf summaries maintained incrementally across streaming appends.
+    #[inline]
+    pub(super) fn leaves(&self) -> &[ChunkSummary] {
+        &self.leaves
+    }
+
+    /// Rolling 128-bit digest of `leaves[0..count]` in `O(1)` (`Some((0, 0))` for `count == 0`).
+    #[inline]
+    pub(super) fn leaf_prefix_hash(&self, count: usize) -> Option<(u64, u64)> {
+        if count == 0 {
+            Some((0, 0))
+        } else {
+            self.leaf_prefix_hashes.get(count - 1).copied()
+        }
+    }
+}
+
+impl ChunkSummary {
+    /// Combined 128-bit digest of this 32-block leaf's content, sources, tasks, and counts.
+    #[inline]
+    pub(super) fn leaf_digest(&self) -> (u64, u64) {
+        let mut h = PairHasher::new();
+        (
+            self.content_digest,
+            self.sources_digest,
+            self.tasks_digest,
+            self.src_n,
+            self.diff_n,
+            self.task_n,
+        )
+            .hash(&mut h);
+        h.finish128()
     }
 }
 
@@ -167,6 +215,9 @@ fn summarize_leaf(
     for (k, pb) in meta.iter().enumerate() {
         pb.digest.hash(&mut ch);
         flags |= pb.flags;
+        if pb.has_table() {
+            meta_flags |= CHUNK_TABLE;
+        }
         if !pb.links().is_empty() {
             meta_flags |= CHUNK_LINK;
         }
@@ -365,6 +416,9 @@ impl Renderer<'_> {
             summary.content_digest,
         )
             .hash(&mut h);
+        if self.block_reads_text_width(summary.flags, summary.meta_flags & CHUNK_TABLE != 0) {
+            self.s.text_width.map(f32_bits).hash(&mut h);
+        }
         if has_link {
             self.hash_link_keys(&mut h);
         }

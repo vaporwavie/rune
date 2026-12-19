@@ -18,6 +18,8 @@
 
 #[cfg(all(target_os = "ios", feature = "accessibility"))]
 mod accessibility;
+#[cfg(test)]
+mod background_poll_tests;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod chrome;
 #[cfg(test)]
@@ -99,6 +101,9 @@ mod tint_tests;
 pub(crate) mod touch;
 #[cfg(test)]
 mod touch_tests;
+pub(crate) mod trackpad;
+#[cfg(test)]
+mod trackpad_tests;
 #[cfg(target_os = "ios")]
 mod view;
 #[cfg(all(test, not(target_os = "ios")))]
@@ -106,6 +111,9 @@ mod view {
     mod scale;
     mod scale_tests;
 }
+pub(crate) mod wake_timer;
+#[cfg(test)]
+mod wake_timer_tests;
 
 #[cfg(target_os = "ios")]
 pub use host::app_delegate_class;
@@ -119,3 +127,13 @@ pub use remote_notification::{
 };
 #[cfg(target_os = "ios")]
 pub use view::{set_display_features, view, view_app};
+
+/// Publishes the iOS callbacks in `platform::target_hooks`.
+#[cfg(target_os = "ios")]
+#[allow(dead_code)]
+pub(crate) fn ensure_target_host_hooks() {
+    crate::platform::target_hooks::register(crate::platform::target_hooks::TargetHostHooks {
+        ios_register_remote_notifications: remote_notification::register_remote_notifications,
+        ios_open_url: links::open_url,
+    });
+}

@@ -6,6 +6,7 @@ use rune::{Align, Color, TextStyle};
 use super::connector::{self, label_box, title_box};
 use super::layered::{GCluster, GEdge, Graph, Spacing, layout};
 use super::route::Ctx;
+use crate::canvas::model::sanitize_font;
 use crate::canvas::parts::{Kind, Part};
 use crate::canvas::shape;
 pub(crate) use crate::canvas::shape::{NodeShape, RECT_RADIUS, boundary, node_size, outline, outline_with_radius};
@@ -224,13 +225,13 @@ pub(crate) fn layered_canvas_with_rect_radius(
     let labels: Vec<Option<Measured>> = edges.iter().map(|e| e.label.as_ref().map(|l| measure_balanced(l, edge_font))).collect();
     let titles: Vec<Measured> = clusters.iter().map(|c| measure_wrap(&c.title, title_font, TITLE_WRAP)).collect();
     let parts = Parts { nodes, ids, edges, clusters, labels: &labels, titles: &titles, edge_font, title_font, spacing, paint, hover, rect_radius };
-    let mut canvas = draw_in(dir, &parts)?;
+    let mut canvas = draw_in(dir, &parts, false)?;
     // The turn: a horizontal diagram that would shrink below `TURN_BELOW` of its size to fit
     // the card is drawn top-down instead, when that comes out narrower.
     // A diagram streaming in that has turned stays turned.
     let stay = super::steady::turned();
     if (stay || canvas.width() > room(paint) / TURN_BELOW) && matches!(dir, Dir::Right | Dir::Left) {
-        let down = draw_in(if dir == Dir::Right { Dir::Down } else { Dir::Up }, &parts)?;
+        let down = draw_in(if dir == Dir::Right { Dir::Down } else { Dir::Up }, &parts, true)?;
         if stay || down.width() < canvas.width() {
             canvas = down;
             canvas.turned = true;
@@ -255,7 +256,7 @@ struct Parts<'a> {
     rect_radius: f32,
 }
 
-fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
+fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     let Parts { nodes, ids, edges, clusters, labels, titles, edge_font, title_font, spacing, paint, hover, rect_radius } = *p;
     let across = matches!(dir, Dir::Right | Dir::Left);
     let ax = |s: [f32; 2]| if across { [s[1], s[0]] } else { s };
@@ -287,6 +288,7 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
             .collect(),
         ids: ids.to_vec(),
         across,
+        turned,
     };
     let placed = layout(&graph, spacing)?;
     let pt = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };
@@ -319,7 +321,12 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
     };
     let mut title_boxes = Vec::with_capacity(clusters.len());
     let mut order: Vec<usize> = (0..clusters.len()).collect();
-    order.sort_by_key(|&i| depth_of(Some(i)));
+    crate::sort::small_sort_unstable_by(&mut order, |&a, &b| {
+        depth_of(Some(a))
+            .cmp(&depth_of(Some(b)))
+            .then_with(|| a.cmp(&b))
+            .is_lt()
+    });
     for i in order {
         let b = placed.clusters[i];
         if b == [0.0; 4] {
@@ -376,7 +383,7 @@ fn crossings(paths: &[Vec<[f32; 2]>], y: f32, x0: f32, x1: f32) -> Vec<f32> {
         .map(|w| w[0][0] + (w[1][0] - w[0][0]) * (y - w[0][1]) / (w[1][1] - w[0][1]))
         .filter(|x| (x0..=x1).contains(x))
         .collect();
-    xs.sort_unstable_by(f32::total_cmp);
+    crate::sort::small_sort_unstable_by(&mut xs, |a, b| a.total_cmp(b).is_lt());
     xs
 }
 
@@ -490,8 +497,18 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
 pub(crate) const PERSON: f32 = 30.0;
 
 fn class_fonts(paint: &DiagramStyle) -> (TextStyle, TextStyle, TextStyle) {
-    let stereo = TextStyle { size: paint.font.size - 2.0, line_height: paint.font.line_height - 4.0, italic: true, ..paint.font };
-    (bold(paint.font), small(paint), stereo)
+    let base = sanitize_font(paint.font);
+    let stereo = TextStyle {
+        size: (base.size - 2.0).max(0.5),
+        line_height: if base.line_height > 0.0 {
+            (base.line_height - 4.0).max(0.5)
+        } else {
+            0.0
+        },
+        italic: true,
+        ..base
+    };
+    (bold(base), small(paint), stereo)
 }
 
 /// A box of a stereotype, a name and two sections of rows (class members, requirement fields).

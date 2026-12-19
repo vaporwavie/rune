@@ -51,7 +51,7 @@ struct State {
 }
 
 fn display_name(path: &Path) -> Cow<'_, str> {
-    path.file_name().unwrap_or_else(|| path.as_os_str()).to_string_lossy()
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
 }
 
 fn names(files: &[PathBuf]) -> String {
@@ -332,7 +332,7 @@ mod tests {
 
         let tree = rt.accessibility_tree();
         let has_button = |name: &str| tree.nodes.iter().any(|(_, node)| {
-            node.role() == rune::accesskit::Role::Button && node.label() == Some(name)
+            node.role() == rune::a11y::Role::Button && node.label() == Some(name)
         });
         assert!(has_button("Open report.pdf"), "Open button must appear in accessibility tree");
         assert!(has_button("Reveal report.pdf"), "Reveal button must appear in accessibility tree");
@@ -363,7 +363,7 @@ mod tests {
         let mut rt = run();
         let tree = rt.accessibility_tree();
         let (_, btn) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("open-files")).expect("open-files in a11y tree");
-        assert_eq!(btn.role(), rune::accesskit::Role::Button);
+        assert_eq!(btn.role(), rune::a11y::Role::Button);
         assert_eq!(btn.label(), Some("Open multiple files"));
 
         // Keyboard activation (Tab past read-only switch, then Space) opens the multi-file dialog.
@@ -406,7 +406,7 @@ mod tests {
         });
         assert!(has_status, "status must report files opened with the app");
         let has_open_btn = tree.nodes.iter().any(|(_, n)| {
-            n.role() == rune::accesskit::Role::Button && n.label() == Some("Open archive.torrent")
+            n.role() == rune::a11y::Role::Button && n.label() == Some("Open archive.torrent")
         });
         assert!(has_open_btn, "Open button for app-opened file must appear in accessibility tree");
     }

@@ -656,3 +656,323 @@ fn windows_expiration_universal_time_computes_and_saturates() {
         Some(i64::MAX)
     );
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_unregistered_permission_and_delivered_invoke_callback_synchronously() {
+    use std::sync::{Arc, Mutex};
+
+    let caller_tid = std::thread::current().id();
+    let perm_result = Arc::new(Mutex::new(None));
+    let perm_slot = Arc::clone(&perm_result);
+    crate::windows::permission(move |perm| {
+        *perm_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((perm, std::thread::current().id()));
+    });
+    assert_eq!(
+        *perm_result.lock().unwrap_or_else(|e| e.into_inner()),
+        Some((Permission::Unavailable, caller_tid)),
+        "unregistered permission(cb) must invoke cb(Unavailable) synchronously on caller thread"
+    );
+
+    let delivered_result = Arc::new(Mutex::new(None));
+    let delivered_slot = Arc::clone(&delivered_result);
+    crate::windows::delivered(move |list| {
+        *delivered_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((list.len(), std::thread::current().id()));
+    });
+    assert_eq!(
+        *delivered_result.lock().unwrap_or_else(|e| e.into_inner()),
+        Some((0, caller_tid)),
+        "unregistered delivered(cb) must invoke cb(empty) synchronously on caller thread"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_permission_and_delivered_do_not_block_caller_when_mta_is_occupied() {
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::Duration;
+
+    const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    // Release guard so a panicking assertion never leaves the shared `WINRT_MTA` worker parked.
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_guard = ReleaseOnDrop(Arc::clone(&gate));
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+    let (blocker_done_tx, blocker_done_rx) = mpsc::sync_channel::<()>(1);
+    let worker_gate = Arc::clone(&gate);
+
+    let blocker = std::thread::spawn(move || {
+        crate::windows::run_in_winrt_mta(move || {
+            entered_tx.send(()).ok();
+            let (lock, cvar) = &*worker_gate;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                let (guard, wait) = cvar
+                    .wait_timeout(released, TIMEOUT)
+                    .unwrap_or_else(|e| e.into_inner());
+                released = guard;
+                if wait.timed_out() {
+                    break;
+                }
+            }
+        });
+        blocker_done_tx.send(()).ok();
+    });
+
+    entered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("WINRT_MTA worker must enter barrier within timeout");
+
+    let test_tid = std::thread::current().id();
+    let (caller_done_tx, caller_done_rx) = mpsc::sync_channel::<std::thread::ThreadId>(1);
+    let (perm_tx, perm_rx) = mpsc::sync_channel(1);
+    let (delivered_tx, delivered_rx) = mpsc::sync_channel(1);
+
+    let caller = std::thread::spawn(move || {
+        let caller_tid = std::thread::current().id();
+        crate::windows::permission_for_app("rune.test.async.queries".into(), move |perm| {
+            let current = std::thread::current();
+            perm_tx
+                .send((perm, current.id(), current.name().map(str::to_owned)))
+                .ok();
+        });
+        crate::windows::delivered_for_app("rune.test.async.queries".into(), move |list| {
+            let current = std::thread::current();
+            delivered_tx
+                .send((list.len(), current.id(), current.name().map(str::to_owned)))
+                .ok();
+        });
+        caller_done_tx.send(caller_tid).ok();
+    });
+
+    // Both calls must return promptly BEFORE the MTA barrier is released.
+    let caller_tid = caller_done_rx
+        .recv_timeout(CALL_TIMEOUT)
+        .expect("permission and delivered must return immediately while WINRT_MTA is occupied");
+    caller.join().expect("caller helper thread panicked");
+
+    assert!(
+        matches!(perm_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "permission callback must stay queued while WINRT_MTA is occupied"
+    );
+    assert!(
+        matches!(delivered_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "delivered callback must stay queued while WINRT_MTA is occupied"
+    );
+
+    drop(release_guard);
+    blocker_done_rx
+        .recv_timeout(TIMEOUT)
+        .expect("MTA barrier helper thread must exit within timeout after barrier release");
+    blocker.join().expect("MTA barrier helper thread panicked");
+
+    let (_perm, perm_tid, perm_thread_name) = perm_rx
+        .recv_timeout(TIMEOUT)
+        .expect("permission callback must fire once WINRT_MTA unblocks");
+    assert_ne!(perm_tid, caller_tid);
+    assert_ne!(perm_tid, test_tid);
+    assert_eq!(
+        perm_thread_name.as_deref(),
+        Some(crate::windows::WINRT_MTA_THREAD_NAME)
+    );
+
+    let (_count, delivered_tid, delivered_thread_name) = delivered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("delivered callback must fire once WINRT_MTA unblocks");
+    assert_ne!(delivered_tid, caller_tid);
+    assert_ne!(delivered_tid, test_tid);
+    assert_eq!(
+        delivered_thread_name.as_deref(),
+        Some(crate::windows::WINRT_MTA_THREAD_NAME)
+    );
+    assert_eq!(perm_tid, delivered_tid);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_callback_guard_invokes_once_on_deliver_or_drop_fallback() {
+    use std::sync::{Arc, Mutex};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let guard = crate::windows::CallbackGuard::new(
+        move |perm: Permission| sink.lock().unwrap_or_else(|e| e.into_inner()).push(perm),
+        Permission::Unavailable,
+    );
+    assert!(seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    drop(guard);
+    assert_eq!(
+        *seen.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![Permission::Unavailable]
+    );
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let guard = crate::windows::CallbackGuard::new(
+        move |perm: Permission| sink.lock().unwrap_or_else(|e| e.into_inner()).push(perm),
+        Permission::Unavailable,
+    );
+    guard.deliver(Permission::Allowed);
+    assert_eq!(
+        *seen.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![Permission::Allowed]
+    );
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = crate::windows::CallbackGuard::new(
+            move |list: Vec<crate::DeliveredNotification>| {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(list.len());
+            },
+            Vec::new(),
+        );
+        panic!("simulated WinRT query panic before deliver");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(*seen.lock().unwrap_or_else(|e| e.into_inner()), vec![0]);
+
+    // A panicking fallback callback during an outer unwind must be caught rather than aborting.
+    let fallback_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fallback_flag = Arc::clone(&fallback_ran);
+    let double_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = crate::windows::CallbackGuard::new(
+            move |_perm: Permission| {
+                fallback_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                panic!("simulated panicking fallback callback during unwind");
+            },
+            Permission::Unavailable,
+        );
+        panic!("simulated outer WinRT query panic");
+    }));
+    assert!(double_unwind.is_err());
+    assert!(fallback_ran.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn toast_key_and_group_enforce_64_utf16_code_unit_winrt_hstring_limit() {
+    let emoji = "🔔"; // U+1F514: 4 UTF-8 bytes, 2 UTF-16 code units (surrogate pair).
+    let group_max = TOAST_KEY_MAX - USER_GROUP_PREFIX.len();
+
+    let exact_tag = emoji.repeat(TOAST_KEY_MAX / 2);
+    assert_eq!(exact_tag.encode_utf16().count(), TOAST_KEY_MAX);
+    assert_eq!(toast_key(&exact_tag), exact_tag);
+
+    let boundary_tag = format!("{}{emoji}", "a".repeat(TOAST_KEY_MAX - 1));
+    assert_eq!(boundary_tag.chars().count(), TOAST_KEY_MAX);
+    assert_eq!(boundary_tag.encode_utf16().count(), TOAST_KEY_MAX + 1);
+    let hashed_boundary_tag = toast_key(&boundary_tag);
+    assert_eq!(hashed_boundary_tag.len(), 16);
+    assert_eq!(hashed_boundary_tag, hash_toast_key(&boundary_tag));
+
+    let over_tag = emoji.repeat(TOAST_KEY_MAX);
+    assert_eq!(over_tag.chars().count(), TOAST_KEY_MAX);
+    assert_eq!(over_tag.encode_utf16().count(), TOAST_KEY_MAX * 2);
+    let hashed_over_tag = toast_key(&over_tag);
+    assert_eq!(hashed_over_tag.len(), 16);
+    assert_eq!(hashed_over_tag, hash_toast_key(&over_tag));
+
+    let exact_group = emoji.repeat(group_max / 2);
+    assert_eq!(exact_group.encode_utf16().count(), group_max);
+    let encoded_exact_group = toast_group(Some(&exact_group));
+    assert_eq!(encoded_exact_group, format!("{USER_GROUP_PREFIX}{exact_group}"));
+    assert_eq!(encoded_exact_group.encode_utf16().count(), TOAST_KEY_MAX);
+    assert_eq!(group_from_toast(&encoded_exact_group), Some(exact_group));
+
+    let boundary_group = format!("{}{emoji}", "a".repeat(group_max - 1));
+    assert_eq!(boundary_group.chars().count(), group_max);
+    assert_eq!(boundary_group.encode_utf16().count(), group_max + 1);
+    let encoded_boundary_group = toast_group(Some(&boundary_group));
+    let expected_group_hash = hash_toast_key(&boundary_group);
+    assert_eq!(encoded_boundary_group, format!("{USER_GROUP_PREFIX}{expected_group_hash}"));
+    assert_eq!(encoded_boundary_group.encode_utf16().count(), USER_GROUP_PREFIX.len() + 16);
+    assert_eq!(group_from_toast(&encoded_boundary_group), Some(expected_group_hash));
+}
+
+#[test]
+fn parse_activation_args_handles_protocol_urls_and_button_queries() {
+    let url = "OpenCode://Notification/run-ses_1?session=ses_1&server=sidecar&window=w1";
+    let click = parse_activation_args(
+        url,
+        Some("opencode"),
+        vec![("input.reply".into(), "ok".into())],
+    )
+    .expect("matching adopted scheme parses protocol link");
+    assert_eq!(click.id, "run-ses_1");
+    assert_eq!(click.get("session"), Some("ses_1"));
+    assert_eq!(click.get("server"), Some("sidecar"));
+    assert_eq!(click.get("input.reply"), Some("ok"));
+    assert!(parse_protocol_click(url, "opencode").is_some());
+    assert!(parse_protocol_click(url, "other").is_none());
+    let btn = parse_activation_args(
+        "rune.action=once&rune.id=req-9&session=ses_9",
+        None,
+        Vec::new(),
+    )
+    .expect("query-encoded button args parse without scheme");
+    assert_eq!(btn.id, "req-9");
+    assert_eq!(btn.action(), Some("once"));
+    assert_eq!(btn.get("session"), Some("ses_9"));
+}
+
+struct FakeFg {
+    us: u32,
+    owner: u32,
+    them: u32,
+    attach_ok: bool,
+    fg_results: Vec<bool>,
+    calls: Vec<String>,
+}
+
+impl ForegroundOps for FakeFg {
+    fn restore_or_show(&mut self) { self.calls.push("show".into()); }
+    fn set_foreground(&mut self) -> bool {
+        self.calls.push("fg".into());
+        self.fg_results.remove(0)
+    }
+    fn bring_to_top(&mut self) { self.calls.push("top".into()); }
+    fn pulse_topmost(&mut self) { self.calls.push("pulse".into()); }
+    fn current_thread(&self) -> u32 { self.us }
+    fn owner_thread(&self) -> u32 { self.owner }
+    fn foreground_thread(&self) -> u32 { self.them }
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool {
+        self.calls.push(format!("{}:{from}->{to}", if attach { "att" } else { "det" }));
+        !attach || self.attach_ok
+    }
+}
+
+#[test]
+fn raise_window_fast_path_stops_after_first_set_foreground() {
+    let mut fg = FakeFg { us: 1, owner: 1, them: 2, attach_ok: true, fg_results: vec![true], calls: vec![] };
+    assert!(raise_window(&mut fg));
+    assert_eq!(fg.calls, ["show", "fg"]);
+}
+
+#[test]
+fn raise_window_attaches_caller_and_owner_then_detaches_in_reverse() {
+    let mut fg = FakeFg { us: 1, owner: 2, them: 3, attach_ok: true, fg_results: vec![false, true], calls: vec![] };
+    assert!(raise_window(&mut fg));
+    assert_eq!(fg.calls, ["show", "fg", "att:1->3", "att:2->3", "top", "fg", "det:2->3", "det:1->3"]);
+}
+
+#[test]
+fn raise_window_pulses_topmost_when_foreground_missing_or_attach_denied() {
+    let mut null_fg = FakeFg { us: 1, owner: 1, them: 0, attach_ok: true, fg_results: vec![false, true], calls: vec![] };
+    assert!(raise_window(&mut null_fg));
+    assert_eq!(null_fg.calls, ["show", "fg", "pulse", "top", "fg"]);
+    let mut denied = FakeFg { us: 1, owner: 1, them: 2, attach_ok: false, fg_results: vec![false, false], calls: vec![] };
+    assert!(!raise_window(&mut denied));
+    assert_eq!(denied.calls, ["show", "fg", "att:1->2", "pulse", "top", "fg"]);
+}

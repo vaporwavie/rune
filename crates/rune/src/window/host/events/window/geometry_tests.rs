@@ -116,7 +116,7 @@ fn sync_resize_guard_enables_and_restores_transactions_without_leaking_on_idle_o
     // Normal zoom frame step: enables transaction before draw, blocks re-entry, restores async
     // presentation immediately on drop.
     {
-        let mut guard = SyncResizeGuard::enter(&mut host).expect("first entry succeeds");
+        let guard = SyncResizeGuard::enter(&mut host).expect("first entry succeeds");
         assert!(guard.host.layer_tx, "presentsWithTransaction enabled during synchronous resize draw");
         assert!(guard.host.flag.written());
         assert!(guard.host.in_sync_resize_draw);
@@ -180,7 +180,7 @@ fn sync_resize_guard_preserves_transactions_needed_by_other_owners() {
     // on for the material rather than turning them off underneath it.
     let mut host = FakeSyncHost::new();
     {
-        let mut guard = SyncResizeGuard::enter(&mut host).expect("guard enters");
+        let guard = SyncResizeGuard::enter(&mut host).expect("guard enters");
         assert!(guard.host.layer_tx);
         let change = guard.host.flag.materials(true);
         assert_eq!(change, None, "already transactional during sync resize draw");
@@ -193,27 +193,14 @@ fn sync_resize_guard_preserves_transactions_needed_by_other_owners() {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 #[test]
 fn macos_metal_layer_presents_with_transaction_toggles_and_restores_across_sync_resize() {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::msg_send;
+    use rune_objc::quartz_core::CAMetalLayer;
 
-    // SAFETY: `CAMetalLayer` is a standard QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe {
-        msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new]
-    };
-    let read_tx = |layer: &AnyObject| -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `presentsWithTransaction` returns `BOOL`.
-        unsafe {
-            let b: Bool = msg_send![layer, presentsWithTransaction];
-            b.as_bool()
-        }
-    };
+    let layer = CAMetalLayer::new();
 
     struct MetalLayerHost<'a> {
-        layer: &'a AnyObject,
+        layer: &'a CAMetalLayer,
         busy: bool,
         flag: PresentFlag,
     }
@@ -222,19 +209,24 @@ fn macos_metal_layer_presents_with_transaction_toggles_and_restores_across_sync_
         fn set_sync_resize_busy(&mut self, busy: bool) { self.busy = busy; }
         fn set_sync_resize_transaction(&mut self, on: bool) {
             if let Some(write) = self.flag.sync_resize(on) {
-                // SAFETY: `self.layer` is a live `CAMetalLayer` owned by this test.
-                unsafe { let _: () = msg_send![self.layer, setPresentsWithTransaction: Bool::new(write)]; }
+                self.layer.set_presents_with_transaction(write);
             }
         }
     }
 
     let mut host = MetalLayerHost { layer: &layer, busy: false, flag: PresentFlag::default() };
-    assert!(!read_tx(&layer));
+    assert!(!layer.presents_with_transaction());
     {
         let guard = SyncResizeGuard::enter(&mut host).expect("enter");
-        assert!(read_tx(guard.host.layer), "CAMetalLayer.presentsWithTransaction must be YES during zoom draw");
+        assert!(
+            guard.host.layer.presents_with_transaction(),
+            "CAMetalLayer.presentsWithTransaction must be YES during zoom draw",
+        );
     }
-    assert!(!read_tx(&layer), "CAMetalLayer.presentsWithTransaction must return to NO after zoom draw");
+    assert!(
+        !layer.presents_with_transaction(),
+        "CAMetalLayer.presentsWithTransaction must return to NO after zoom draw",
+    );
 }
 
 #[test]
@@ -287,7 +279,7 @@ fn sync_resize_guard_clears_flag_even_when_surface_is_lost_mid_draw() {
         layer_writes: Vec::new(),
     };
     {
-        let mut guard = SyncResizeGuard::enter(&mut loss_host).expect("enter with surface");
+        let guard = SyncResizeGuard::enter(&mut loss_host).expect("enter with surface");
         assert!(guard.host.flag.written());
         assert_eq!(guard.host.layer_writes, vec![true]);
         // Simulate mid-draw surface teardown / failed recovery.
@@ -311,7 +303,7 @@ fn sync_resize_guard_clears_flag_even_when_surface_is_lost_mid_draw() {
     };
     assert_eq!(shared_host.flag.materials(true), Some(true));
     {
-        let mut guard = SyncResizeGuard::enter(&mut shared_host).expect("enter with materials");
+        let guard = SyncResizeGuard::enter(&mut shared_host).expect("enter with materials");
         assert!(guard.host.flag.written());
         guard.host.has_surface = false;
     }
@@ -349,7 +341,7 @@ fn ordinary_redraw_preserves_live_resize_transaction_while_appkit_in_live_resize
 fn scale_change_and_resize_paths_share_guard_predicate_and_macos_zoom_defers_off_event_handler() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let geometry_src = std::fs::read_to_string(
-        manifest.join("src/window/host/events/window/geometry.rs"),
+        manifest.join("../rune-host/src/window/host/events/window/geometry.rs"),
     )
     .expect("read geometry.rs");
 
@@ -370,12 +362,211 @@ fn scale_change_and_resize_paths_share_guard_predicate_and_macos_zoom_defers_off
     // `chrome/mac.rs` must defer `zoom:` / `performZoom:` via `run_later` so winit's active
     // event handler returns before AppKit runs its `setFrame:display:animate:YES` loop.
     let chrome_mac_src = std::fs::read_to_string(
-        manifest.join("src/window/chrome/mac.rs"),
+        manifest.join("../rune-host/src/window/chrome/mac.rs"),
     )
     .expect("read chrome/mac.rs");
     assert!(
         chrome_mac_src.contains("fn defer_ns_window_zoom(")
             && chrome_mac_src.contains("crate::platform::macos::run_later(\"window zoom\""),
         "chrome/mac.rs must defer AppKit zoom calls via platform::macos::run_later"
+    );
+}
+
+#[test]
+fn noop_occluded_false_preserves_presented_and_damage_while_genuine_uncover_clears() {
+    use super::cover_transition_uncovered;
+    use crate::window::state::{Cover, Life, Sight};
+    use crate::window::surface::Presented;
+    use crate::window::surface::damage::{Damage, GlyphAtlas};
+    use crate::{Env, Runtime, el};
+
+    let mut rt = Runtime::new((), |_, _| el().size(800.0, 500.0), (800.0, 500.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        width: 1600,
+        height: 1000,
+        present_mode: rune_gpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: rune_gpu::CompositeAlphaMode::PreMultiplied,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let mut presented = None;
+    assert!(Presented::settle_core(&mut presented, rt.core(), &cfg, false, None, true, false));
+    assert!(Presented::is_valid(&presented));
+
+    let size = (1600, 1000);
+    let clear = [0.0; 4];
+    let mut damage = Damage::default();
+    damage.note_whole(size, clear, 1, GlyphAtlas::default(), [0.0; 2]);
+    assert!(damage.current(size, clear, 1));
+
+    // 1. Launch under PresumeShown: window is already Shown/Seen (`was == false`).
+    //    Initial `Occluded(false)` confirms visibility with no cover transition and must preserve
+    //    both `presented` and `damage`.
+    let mut life = Life::Shown { sight: Sight::Seen };
+    let was_covered = life.covered();
+    let was = life.cover(Cover::System, false);
+    assert!(!was && !life.covered());
+    if was != life.covered() {
+        presented = None;
+    }
+    if cover_transition_uncovered(was_covered, life.covered()) {
+        damage.reset();
+    }
+    assert!(Presented::is_valid(&presented), "no-op Occluded(false) must preserve Frame 1 Presented");
+    assert!(damage.current(size, clear, 1), "no-op Occluded(false) must preserve Frame 1 Damage");
+
+    // 2. Genuine occlusion (`was == false -> covered == true`): clears `presented`, keeps `damage`
+    //    until uncover.
+    let was_covered = life.covered();
+    let was = life.cover(Cover::System, true);
+    assert!(!was && life.covered());
+    if was != life.covered() {
+        presented = None;
+    }
+    if cover_transition_uncovered(was_covered, life.covered()) {
+        damage.reset();
+    }
+    assert!(!Presented::is_valid(&presented), "genuine Occluded(true) must clear Presented");
+    assert!(damage.current(size, clear, 1));
+
+    // Re-seed `presented` to prove genuine un-occlusion (`was == true -> covered == false`) clears
+    // BOTH `presented` and `damage` and triggers reveal redraw (`was == true`).
+    assert!(Presented::settle_core(&mut presented, rt.core(), &cfg, false, None, true, false));
+    let was_covered = life.covered();
+    let was = life.cover(Cover::System, false);
+    assert!(was && !life.covered());
+    if was != life.covered() {
+        presented = None;
+    }
+    if cover_transition_uncovered(was_covered, life.covered()) {
+        damage.reset();
+    }
+    assert!(!Presented::is_valid(&presented), "genuine un-occlusion must clear Presented");
+    assert!(!damage.current(size, clear, 1), "genuine un-occlusion must reset Damage");
+
+    // Verify `Host::set_cover` in `lifecycle.rs` guards `l.presented = None` on `was != self.life.covered()`.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lifecycle_src = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/lifecycle.rs"))
+        .expect("read lifecycle.rs");
+    let set_cover_start = lifecycle_src.find("fn set_cover(").expect("set_cover in lifecycle.rs");
+    let set_cover_end = lifecycle_src[set_cover_start..]
+        .find("fn rest_step(")
+        .map_or(lifecycle_src.len(), |off| set_cover_start + off);
+    let set_cover_body = &lifecycle_src[set_cover_start..set_cover_end];
+    assert!(
+        set_cover_body.contains("if was != self.life.covered()"),
+        "Host::set_cover must only invalidate l.presented on an actual cover transition"
+    );
+}
+
+#[test]
+fn noop_scale_factor_changed_preserves_damage_and_real_change_resets() {
+    use super::geometry::reset_damage_if_scale_changed;
+    use crate::window::surface::damage::{Damage, GlyphAtlas};
+
+    let size = (1600, 1000);
+    let clear = [0.0; 4];
+    let mut damage = Damage::default();
+    damage.note_whole(size, clear, 1, GlyphAtlas::default(), [0.0; 2]);
+    assert!(damage.current(size, clear, 1));
+
+    // Initial launch `ScaleFactorChanged { scale_factor: 2.0 }` when Frame 1 already rendered at
+    // 2.0x with the same viewport and unresized surface must be a clean no-op preserving `damage`.
+    assert!(
+        !reset_damage_if_scale_changed(&mut damage, false, (800.0, 500.0), (800.0, 500.0), 2.0, 2.0),
+        "no-op ScaleFactorChanged must report unchanged"
+    );
+    assert!(damage.current(size, clear, 1), "no-op ScaleFactorChanged must preserve Damage");
+
+    // Genuine scale change resets `damage`.
+    assert!(reset_damage_if_scale_changed(&mut damage, false, (800.0, 500.0), (800.0, 500.0), 1.0, 2.0));
+    assert!(!damage.current(size, clear, 1), "scale change must reset Damage");
+
+    // Genuine viewport change resets `damage`.
+    damage.note_whole(size, clear, 1, GlyphAtlas::default(), [0.0; 2]);
+    assert!(reset_damage_if_scale_changed(&mut damage, false, (900.0, 500.0), (800.0, 500.0), 2.0, 2.0));
+    assert!(!damage.current(size, clear, 1), "viewport change must reset Damage");
+
+    // Surface resize resets `damage` even if viewport/scale happen to match.
+    damage.note_whole(size, clear, 1, GlyphAtlas::default(), [0.0; 2]);
+    assert!(reset_damage_if_scale_changed(&mut damage, true, (800.0, 500.0), (800.0, 500.0), 2.0, 2.0));
+    assert!(!damage.current(size, clear, 1), "surface resize must reset Damage");
+}
+
+#[test]
+fn pending_surface_resize_coalesces_bursts_round_trips_and_zero_size_before_acquire() {
+    use crate::window::host::draw::{AcquirePrep, prepare_window_acquire};
+    use crate::window::surface::configure::{PendingSurfaceResize, should_defer_surface_configure};
+
+    const MAX_DIM: u32 = 16_384;
+    let a = (800, 600);
+    let b = (920, 660);
+    let c = (1080, 740);
+
+    for defer in [false, true] {
+        for has_surface in [false, true] {
+            for has_gpu in [false, true] {
+                assert_eq!(
+                    should_defer_surface_configure(defer, has_surface, has_gpu),
+                    defer && has_surface && has_gpu,
+                );
+            }
+        }
+    }
+
+    let mut configured = a;
+    let mut pending = PendingSurfaceResize::default();
+
+    // A -> B -> C while gated: coalesces to a single Reconfigure(C) when acquire runs.
+    assert_eq!(pending.stage(configured, b), (true, b));
+    assert!(pending.is_pending());
+    assert_eq!(pending.effective(configured), b);
+    assert_eq!(pending.stage(configured, c), (true, c));
+    assert!(pending.is_pending());
+    assert_eq!(pending.effective(configured), c);
+    assert_eq!(
+        prepare_window_acquire(false, c, configured, true, MAX_DIM),
+        AcquirePrep::Reconfigure(c.0, c.1),
+    );
+    configured = c;
+    pending.clear();
+    assert!(!pending.is_pending());
+
+    // Round-trip C -> B -> C before acquire: 0 reconfigures, pending cleared, still reports changed.
+    assert_eq!(pending.stage(configured, b), (true, b));
+    assert!(pending.is_pending());
+    assert_eq!(pending.stage(configured, c), (true, c));
+    assert!(!pending.is_pending());
+    assert_eq!(
+        prepare_window_acquire(false, c, configured, true, MAX_DIM),
+        AcquirePrep::Ready,
+    );
+    assert_eq!(pending.take(), None);
+
+    // Stale staged B when live inner_size already reverted to C: 0 reconfigures, take() reports Some(B)
+    // so prepare_surface_for_acquire reconciles the runtime viewport back to C.
+    assert_eq!(pending.stage(configured, b), (true, b));
+    assert_eq!(
+        prepare_window_acquire(false, c, configured, true, MAX_DIM),
+        AcquirePrep::Ready,
+    );
+    assert_eq!(pending.take(), Some(b));
+    assert!(!pending.is_pending());
+
+    // Zero-size minimize after staging clears pending state and skips acquire with 0 reconfigures.
+    assert_eq!(pending.stage(configured, a), (true, a));
+    pending.clear();
+    assert!(!pending.is_pending());
+    assert_eq!(
+        prepare_window_acquire(false, (0, 0), configured, true, MAX_DIM),
+        AcquirePrep::SkipOccluded,
+    );
+    assert_eq!(
+        prepare_window_acquire(true, a, configured, true, MAX_DIM),
+        AcquirePrep::SkipOccluded,
     );
 }

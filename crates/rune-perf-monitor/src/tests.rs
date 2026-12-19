@@ -358,14 +358,9 @@ fn non_finite_or_negative_upstream_timings_are_rejected_without_corrupting_histo
 fn steady_state_observations_allocate_zero_bytes_and_preserve_recorder_watermark() {
     let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
     mon.set_visible(true);
+    mon.set_export_recording(true);
     let base = rune::time::now();
-
-    let _ = rune_perf::take_allocated_bytes();
-    let known = std::hint::black_box(vec![0u8; 512]);
-    drop(known);
-
-    let before_reqs = procwatch::alloc::thread_allocations();
-    for i in 0..1_200u64 {
+    let observe_frame = |mon: &mut WindowMonitor, i: u64| {
         let start = base + Duration::from_millis(i * 4);
         mon.observe_stage_parts(start, FrameStage::Redraw, StageBoundary::Begin, Some(i));
         mon.observe_stage_parts(start + Duration::from_micros(100), FrameStage::Layout, StageBoundary::Begin, Some(i));
@@ -387,6 +382,19 @@ fn steady_state_observations_allocate_zero_bytes_and_preserve_recorder_watermark
         let _ = std::hint::black_box(snap.cache_summary());
         let _ = std::hint::black_box(snap.mean_stages());
         let _ = std::hint::black_box(snap.activity());
+    };
+    let warmup = DEFAULT_EXPORT_CAPACITY as u64;
+    for i in 0..warmup {
+        observe_frame(&mut mon, i);
+    }
+
+    let _ = rune_perf::take_allocated_bytes();
+    let known = std::hint::black_box(vec![0u8; 512]);
+    drop(known);
+
+    let before_reqs = procwatch::alloc::thread_allocations();
+    for i in warmup..warmup + 1_200 {
+        observe_frame(&mut mon, i);
     }
     assert_eq!(procwatch::alloc::thread_allocations(), before_reqs);
     assert_eq!(rune_perf::take_allocated_bytes(), Some(512));
@@ -674,7 +682,7 @@ fn input_motion_and_a11y_stages_group_under_host_and_nest_text_without_double_co
     for (us, stage, boundary) in events {
         reducer.on_stage_parts(t(base, us), stage, boundary, Some(7));
     }
-    let (stages, _) = reducer.take_for_encoded(7);
+    let (stages, _, _) = reducer.take_for_encoded(7);
     let stages = stages.expect("balanced nested Input/Motion/Text attempt");
     assert_eq!(stages.get(FrameStage::Redraw), Duration::from_micros(200));
     assert_eq!(stages.get(FrameStage::Runtime), Duration::from_micros(1_000));
@@ -691,7 +699,7 @@ fn input_motion_and_a11y_stages_group_under_host_and_nest_text_without_double_co
     a11y_reducer.on_stage_parts(t(base, 100), FrameStage::A11y, StageBoundary::Begin, Some(8));
     a11y_reducer.on_stage_parts(t(base, 850), FrameStage::A11y, StageBoundary::End, Some(8));
     a11y_reducer.on_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(8));
-    let (a11y_stages, _) = a11y_reducer.take_for_encoded(8);
+    let (a11y_stages, _, _) = a11y_reducer.take_for_encoded(8);
     let a11y_stages = a11y_stages.expect("balanced A11y attempt");
     assert_eq!(a11y_stages.get(FrameStage::A11y), Duration::from_micros(750));
     assert_eq!(a11y_stages.get(FrameStage::Redraw), Duration::from_micros(250));

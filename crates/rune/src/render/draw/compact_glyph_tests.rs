@@ -76,19 +76,19 @@ fn compact_glyph_abi_size_alignment_and_vertex_layout() {
 
     let layout = compact_glyph_vertex_layout();
     assert_eq!(layout.array_stride, 24);
-    assert_eq!(layout.step_mode, wgpu::VertexStepMode::Instance);
+    assert_eq!(layout.step_mode, rune_gpu::VertexStepMode::Instance);
     assert_eq!(layout.attributes.len(), COMPACT_GLYPH_VERTEX_ATTRS.len());
     assert_eq!(
         (layout.attributes[0].shader_location, layout.attributes[0].offset, layout.attributes[0].format),
-        (0, 0, wgpu::VertexFormat::Float32x4),
+        (0, 0, rune_gpu::VertexFormat::Float32x4),
     );
     assert_eq!(
         (layout.attributes[1].shader_location, layout.attributes[1].offset, layout.attributes[1].format),
-        (1, 16, wgpu::VertexFormat::Uint16x2),
+        (1, 16, rune_gpu::VertexFormat::Uint16x2),
     );
     assert_eq!(
         (layout.attributes[2].shader_location, layout.attributes[2].offset, layout.attributes[2].format),
-        (2, 20, wgpu::VertexFormat::Uint32),
+        (2, 20, rune_gpu::VertexFormat::Uint32),
     );
 
     let g = Instance {
@@ -374,6 +374,7 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
+    rune_render_fx::layers::register_layer_effects();
     let (w, h) = (256u32, 160u32);
 
     // 1. Multi-format (sRGB-blend + byte-source `prepare_ui`, and linear-blend `prepare`),
@@ -488,12 +489,19 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
         assert_eq!(wide_stats.compact_drawn_runs, 0, "wide reference must not draw compact");
 
         let mut compact_pixels = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &instances, use_ui_prepare);
-        if compact_r.compact_glyphs.is_building() {
+        if !compact_r.compact_glyphs.is_active() {
             let fallback_stats = compact_r.take_glyph_pack_stats();
-            assert_eq!(fallback_stats.compact_drawn_runs, 0, "{format:?}: wide fallback draws 0 compact runs while building");
-            assert_eq!(compact_pixels, wide_pixels, "{format:?}: wide fallback while building must match 0-LSB");
-            compact_r.wait_compact_glyphs();
-            compact_pixels = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &instances, use_ui_prepare);
+            assert_eq!(fallback_stats.compact_drawn_runs, 0, "{format:?}: wide fallback draws 0 compact runs before active");
+            assert_eq!(compact_pixels, wide_pixels, "{format:?}: wide fallback on Frame 1 must match 0-LSB");
+            // Frame 2 (after Frame 1 submitted) triggers background build if not yet building.
+            if !compact_r.compact_glyphs.is_building() {
+                compact_pixels = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &instances, use_ui_prepare);
+                let _ = compact_r.take_glyph_pack_stats();
+            }
+            if compact_r.compact_glyphs.is_building() {
+                compact_r.wait_compact_glyphs();
+                compact_pixels = render_pixels(&gpu, &mut compact_r, &mut text_compact.atlas, &target_compact, &instances, use_ui_prepare);
+            }
         }
         let compact_stats = compact_r.take_glyph_pack_stats();
         assert_eq!(compact_stats.compact_drawn_runs, 2, "{format:?}: expected 2 compact runs (page 0 + page 1)");
@@ -558,9 +566,14 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
 
         let wide_px = render_pixels(&gpu, &mut wide_r, &mut rt_w.text.atlas, &target_w, &rt_w.instances, true);
         let mut compact_px = render_pixels(&gpu, &mut compact_r, &mut rt_c.text.atlas, &target_c, &rt_c.instances, true);
-        if compact_r.compact_glyphs.is_building() {
-            assert_eq!(compact_px, wide_px, "scale={scale}: wide fallback while building must match 0-LSB");
-            compact_r.wait_compact_glyphs();
+        if !compact_r.compact_glyphs.is_active() {
+            assert_eq!(compact_px, wide_px, "scale={scale}: wide fallback on Frame 1 must match 0-LSB");
+            if !compact_r.compact_glyphs.is_building() {
+                let _ = render_pixels(&gpu, &mut compact_r, &mut rt_c.text.atlas, &target_c, &rt_c.instances, true);
+            }
+            if compact_r.compact_glyphs.is_building() {
+                compact_r.wait_compact_glyphs();
+            }
             let _ = compact_r.take_glyph_pack_stats();
             compact_px = render_pixels(&gpu, &mut compact_r, &mut rt_c.text.atlas, &target_c, &rt_c.instances, true);
         }
@@ -583,6 +596,7 @@ fn compact_nonzero_style_block_patched_layer_and_pose_roundtrip_match_0_lsb() {
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
+    rune_render_fx::layers::register_layer_effects();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let (w, h) = (256u32, 128u32);
     let mut text_w = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -611,9 +625,14 @@ fn compact_nonzero_style_block_patched_layer_and_pose_roundtrip_match_0_lsb() {
 
     let wide_mb = render_pixels(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &multi_block, true);
     let mut compact_mb = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &multi_block, true);
-    if compact_r.compact_glyphs.is_building() {
-        assert_eq!(compact_mb, wide_mb, "wide fallback while building multi-block must match 0-LSB");
-        compact_r.wait_compact_glyphs();
+    if !compact_r.compact_glyphs.is_active() {
+        assert_eq!(compact_mb, wide_mb, "wide fallback on multi-block Frame 1 must match 0-LSB");
+        if !compact_r.compact_glyphs.is_building() {
+            let _ = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &multi_block, true);
+        }
+        if compact_r.compact_glyphs.is_building() {
+            compact_r.wait_compact_glyphs();
+        }
         let _ = compact_r.take_glyph_pack_stats();
         compact_mb = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &multi_block, true);
     }
@@ -737,12 +756,16 @@ fn compact_gray_glyph_stream_cuts_upload_bytes_and_tracks_residency_and_trim() {
     let wide_delta = wide_r.uploads.stats().bytes - wide_before;
     assert_eq!(wide_delta, (n * std::mem::size_of::<Instance>()) as u64);
 
+    let target0 = Offscreen::with_format(device, size.0, size.1, OFFSCREEN_FORMAT);
     let mut compact_r = Renderer::new(device, OFFSCREEN_FORMAT);
     compact_r.set_glyph_pack_telemetry(true);
-    compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
-    if compact_r.compact_glyphs.is_building() {
-        compact_r.wait_compact_glyphs();
+    let _ = render_pixels(&gpu, &mut compact_r, &mut text.atlas, &target0, &frame0, true);
+    if !compact_r.compact_glyphs.is_active() {
         compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
+        if compact_r.compact_glyphs.is_building() {
+            compact_r.wait_compact_glyphs();
+            compact_r.prepare_ui(device, queue, &mut text.atlas, &frame0, size);
+        }
     }
     assert!(compact_r.compact_glyphs.is_active());
     let _ = compact_r.take_glyph_pack_stats();
@@ -760,6 +783,8 @@ fn compact_gray_glyph_stream_cuts_upload_bytes_and_tracks_residency_and_trim() {
     assert_eq!(compact_delta, (n as u64) * COMPACT_GLYPH_BYTES);
     assert_eq!(wide_delta - compact_delta, (n as u64) * 104);
     let scroll_stats = compact_r.take_glyph_pack_stats();
+    assert_eq!(scroll_stats.actual_upload_spans, 0);
+    assert_eq!(scroll_stats.actual_upload_bytes, 0);
     assert_eq!(scroll_stats.compact_upload_glyphs, n as u64);
     assert_eq!(scroll_stats.compact_upload_bytes, (n as u64) * 24);
     assert_eq!(scroll_stats.compact_style_upload_bytes, 0);
@@ -818,8 +843,20 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
     let wake = crate::live::Wake::new(Arc::new(move || {
         wakes_cb.fetch_add(1, Ordering::AcqRel);
     }));
+    let target_r1 = Offscreen::with_format(device, size.0, size.1, OFFSCREEN_FORMAT);
     let mut r1 = Renderer::new(device, OFFSCREEN_FORMAT);
     r1.set_frame_wake(&wake);
+    // Frame 1 defers cold background PSO spawn until after submission.
+    r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
+    assert!(
+        !r1.compact_glyphs.is_building(),
+        "cold compact glyph pipeline must defer background spawn until Frame 1 submits",
+    );
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        r1.draw(&mut enc, &target_r1.view, [0.08, 0.10, 0.14, 1.0]);
+        r1.submit(queue, enc);
+    }
     r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
     assert!(r1.compact_glyphs.is_building(), "cold compact glyph pipeline must build off the UI thread");
     r1.wait_compact_glyphs();
@@ -839,7 +876,7 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
     // 3a. `prepare -> set_format(uncached Bgra8Unorm) -> draw(Bgra8Unorm)` with non-empty
     //     `wide_skipped` promotes synchronously (never dropping unwritten wide slots) and draws
     //     0-LSB identical to wide without an intervening `prepare`.
-    let bgra_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let bgra_fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let target_bgra = Offscreen::with_format(device, size.0, size.1, bgra_fmt);
     r1.set_format(device, bgra_fmt);
     assert!(r1.compact_glyphs.is_active(), "set_format with wide_skipped must keep Active(cg) ready for immediate draw");
@@ -861,7 +898,7 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
     // 3b. Empty `wide_skipped` -> `set_format(uncached Rgba16Float)` builds off-thread in
     //     `Building`, then promotes cleanly back to `Active` once background compile finishes.
     r1.prepare_ui(device, queue, &mut text.atlas, &[], size);
-    r1.set_format(device, wgpu::TextureFormat::Rgba16Float);
+    r1.set_format(device, rune_gpu::TextureFormat::Rgba16Float);
     assert!(r1.compact_glyphs.is_building(), "uncached set_format with empty wide_skipped must build off the UI thread");
     r1.wait_compact_glyphs();
     r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
@@ -882,15 +919,15 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
         let mut enc = device.create_command_encoder(&Default::default());
         r3.encode_layers(&mut enc);
         {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target_lin.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 }),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,

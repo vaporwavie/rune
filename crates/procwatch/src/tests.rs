@@ -674,8 +674,51 @@ fn thread_traffic_and_live_bytes_do_not_allocate_or_reset() {
         allocator.dealloc(p, Layout::from_size_align(192, 8).unwrap());
     }
     let d = alloc::thread_traffic().unwrap();
-    assert_eq!(d.requests.wrapping_sub(c.requests), 2);
-    assert_eq!(d.bytes.wrapping_sub(c.bytes), 256);
+    let delta = d.delta_since(c);
+    assert_eq!(delta.requests, 2);
+    assert_eq!(delta.alloc_bytes(), 256);
+    assert_eq!(delta.dealloc_bytes, 256);
+    assert_eq!(delta.net_bytes(), 0);
+}
+
+#[test]
+fn gauges_const_is_256_and_thread_traffic_separates_retained_from_temporary_allocs() {
+    assert_eq!(GAUGES, 256);
+    // Ensure Counting has served at least one request.
+    drop(std::hint::black_box(vec![1u8; 32]));
+
+    // Temporary Vec allocated and dropped in the same scope: positive gross & dealloc, 0 net.
+    let t0 = alloc::thread_traffic().unwrap();
+    let d0 = alloc::thread_dealloc_bytes().unwrap();
+    {
+        let tmp: Vec<u8> = Vec::with_capacity(4_096);
+        std::hint::black_box(&tmp);
+    }
+    let t1 = alloc::thread_traffic().unwrap();
+    let d1 = alloc::thread_dealloc_bytes().unwrap();
+    let tmp_delta = t1.delta_since(t0);
+    assert_eq!(tmp_delta.alloc_bytes(), 4_096);
+    assert_eq!(tmp_delta.dealloc_bytes, 4_096);
+    assert_eq!(d1.wrapping_sub(d0), 4_096);
+    assert_eq!(tmp_delta.net_bytes(), 0);
+
+    // Retained Vec kept alive across measurement boundary: +8 KiB net.
+    let kept: Vec<u8> = Vec::with_capacity(8_192);
+    std::hint::black_box(&kept);
+    let t2 = alloc::thread_traffic().unwrap();
+    let kept_delta = t2.delta_since(t1);
+    assert_eq!(kept_delta.alloc_bytes(), 8_192);
+    assert_eq!(kept_delta.dealloc_bytes, 0);
+    assert_eq!(kept_delta.net_bytes(), 8_192);
+
+    // Dropping the retained Vec records -8 KiB net and brings cumulative net back to 0.
+    drop(kept);
+    let t3 = alloc::thread_traffic().unwrap();
+    let free_delta = t3.delta_since(t2);
+    assert_eq!(free_delta.alloc_bytes(), 0);
+    assert_eq!(free_delta.dealloc_bytes, 8_192);
+    assert_eq!(free_delta.net_bytes(), -8_192);
+    assert_eq!(t3.delta_since(t1).net_bytes(), 0);
 }
 
 fn at(footprint: u64, cpu_s: f64) -> Snapshot {
@@ -757,16 +800,33 @@ fn json_parses_and_subtracts_heap_and_gauges() {
         ..Default::default()
     };
     assert_eq!(s.unaccounted(), Some(400));
-    let v: serde_json::Value = serde_json::from_str(&s.to_json()).unwrap();
-    assert_eq!(v["pid"], 7);
-    assert_eq!(v["threads"][0]["name"], "abc");
-    assert_eq!(v["heap"]["tags"]["untagged"], 300);
-    assert_eq!(v["gauges"]["video.frames"], 200);
-    assert_eq!(v["unaccounted"], 400);
+    let v = rune_json::parse_owned(&s.to_json()).unwrap();
+    assert_eq!(v.get("pid").and_then(rune_json::Value::as_i64), Some(7));
+    assert_eq!(
+        v.get("threads")
+            .and_then(|t| t.index(0))
+            .and_then(|t| t.get("name"))
+            .and_then(rune_json::Value::as_str),
+        Some("abc")
+    );
+    assert_eq!(
+        v.get("heap")
+            .and_then(|h| h.get("tags"))
+            .and_then(|t| t.get("untagged"))
+            .and_then(rune_json::Value::as_i64),
+        Some(300)
+    );
+    assert_eq!(
+        v.get("gauges")
+            .and_then(|g| g.get("video.frames"))
+            .and_then(rune_json::Value::as_i64),
+        Some(200)
+    );
+    assert_eq!(v.get("unaccounted").and_then(rune_json::Value::as_i64), Some(400));
     // Without the counting allocator there's no honest unaccounted figure.
     let bare = Snapshot { heap: None, ..s };
     assert_eq!(bare.unaccounted(), None);
-    let v: serde_json::Value = serde_json::from_str(&bare.to_json()).unwrap();
+    let v = rune_json::parse_owned(&bare.to_json()).unwrap();
     assert!(v.get("unaccounted").is_none() && v.get("heap").is_none());
 }
 

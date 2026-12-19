@@ -209,6 +209,24 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.map(e => e.visual), [[24, 386, 699, 1.02]]);
 
+    // Unzoomed stuck pan after flicking the keyboard down (offsetTop = 337, height = 699) emits
+    // unclamped [337, 1036, 699] so Rust distinguishes it from an open keyboard at [337, 699, 699],
+    // while negative top rubber-band overscroll preserves signed offsetTop [-40, 659, 699].
+    events.length = 0;
+    visualViewport.scale = 1;
+    visualViewport.offsetTop = 337;
+    visualViewport.height = 362;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    visualViewport.height = 699;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    visualViewport.offsetTop = -40;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.deepEqual(events.map(e => e.visual), [
+        [337, 699, 699],
+        [337, 1036, 699],
+        [-40, 659, 699],
+    ]);
+
     // Unzoomed retraction restores full layout height band.
     events.length = 0;
     visualViewport.scale = 1;
@@ -1117,6 +1135,8 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
+        assert.equal(props.get('-webkit-touch-callout'), 'none');
+        assert.equal(props.get('-webkit-tap-highlight-color'), 'transparent');
         assert.equal(canvas.getBoundingClientRect().height, 560);
         assert.equal(attributes.has('width'), false, 'probe must not leave width attribute behind');
         assert.equal(attributes.has('height'), false, 'probe must not leave height attribute behind');
@@ -2339,7 +2359,7 @@ test('installPageLifecycle coordinates beforeunload across multiple mounted isla
     assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
 });
 
-function installHistoryEnv(initialHref, { pushError = null, replaceError = null } = {}) {
+function installHistoryEnv(initialHref, { pushError = null, replaceError = null, backError = null } = {}) {
     const win = new FakeEventTarget();
     const state = {
         href: initialHref,
@@ -2360,6 +2380,10 @@ function installHistoryEnv(initialHref, { pushError = null, replaceError = null 
             if (replaceError) throw replaceError;
             state.href = new URL(url, state.href).href;
         },
+        back() {
+            state.calls.push({ op: 'back' });
+            if (backError) throw backError;
+        },
     };
     win.location = loc;
     win.history = hist;
@@ -2378,8 +2402,8 @@ test('currentUrl reads startup deep link and watchLocation delivers Back/Forward
     const delivered = [];
     const dispose = platform.watchLocation(href => delivered.push(href));
 
-    // Duplicate event for the initial URL does not fire.
-    win.dispatchEvent({ type: 'popstate' });
+    // Duplicate hashchange for the initial URL does not fire.
+    win.dispatchEvent({ type: 'hashchange' });
     assert.deepEqual(delivered, []);
 
     // Back navigation fires popstate and then hashchange for the same URL: delivered once.
@@ -2462,6 +2486,51 @@ test('pushUrl and replaceUrl reject cross-origin or non-HTTP URLs and catch brow
     sec.win.dispatchEvent({ type: 'popstate' });
     assert.deepEqual(seen, ['https://app.example/back']);
     dispose();
+});
+
+test('watchLocation forwards same-URL popstate while deduplicating hashchange, and historyBack invokes history.back cleanly', () => {
+    const { win, state } = installHistoryEnv('https://app.example/items/42');
+    const events = [];
+    const dispose = platform.watchLocation((href, isPopstate) => events.push([href, isPopstate]));
+
+    // Same-URL pushUrl (modal Back-guard) does not fire callback and leaves history.state null.
+    assert.equal(platform.pushUrl('/items/42'), 'https://app.example/items/42');
+    assert.equal(state.calls[0].data, null);
+    assert.deepEqual(events, []);
+
+    // Same-URL popstate fires with isPopstate=true; trailing hashchange for the same URL is skipped.
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    win.dispatchEvent({ type: 'popstate' });
+    assert.deepEqual(events, [
+        ['https://app.example/items/42', true],
+        ['https://app.example/items/42', true],
+    ]);
+
+    // Hashchange to a new fragment delivers with isPopstate=false; duplicate hashchange is skipped.
+    state.href = 'https://app.example/items/42#details';
+    win.dispatchEvent({ type: 'hashchange' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.deepEqual(events[2], ['https://app.example/items/42#details', false]);
+    assert.equal(events.length, 3);
+
+    // Empty href is ignored on popstate.
+    state.href = '';
+    win.dispatchEvent({ type: 'popstate' });
+    assert.equal(events.length, 3);
+    dispose();
+
+    // historyBack calls history.back(), swallows errors, and no-ops when unavailable.
+    platform.historyBack();
+    assert.deepEqual(state.calls.at(-1), { op: 'back' });
+
+    const errEnv = installHistoryEnv('https://app.example/home', { backError: new Error('blocked') });
+    assert.doesNotThrow(() => platform.historyBack());
+    assert.deepEqual(errEnv.state.calls, [{ op: 'back' }]);
+
+    errEnv.win.history = null;
+    Object.defineProperty(globalThis, 'history', { value: null, configurable: true });
+    assert.doesNotThrow(() => platform.historyBack());
 });
 
 test('pngBytes downscales >4 MP images, retries once at 0.5x on oversize PNG, and zeroes canvas backing store in finally', async () => {
@@ -2998,6 +3067,112 @@ test('disposeAllViewports detaches active viewport listeners idempotently', () =
     assert.equal(events.length, 0);
 });
 
+test('viewport focus retries dropped reentrant callbacks once in a microtask with live document.hasFocus()', async () => {
+    const { doc, win } = installDom({ width: 800, height: 600 });
+    let focused = false;
+    doc.hasFocus = () => focused;
+    let busy = false;
+    let returnVal = undefined;
+    const seen = [];
+    const delivered = [];
+    const dispose = platform.viewport(
+        doc.createElement('canvas'),
+        (raw) => {
+            const ev = JSON.parse(raw);
+            if (ev.kind !== 'focus') return true;
+            seen.push(ev.focused);
+            if (busy) return false;
+            delivered.push(ev.focused);
+            return returnVal;
+        },
+        false,
+    );
+    await Promise.resolve();
+    try {
+        // (e) Returning undefined or true stays synchronous with no extra microtask.
+        focused = true;
+        returnVal = undefined;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, [true]);
+        returnVal = true;
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(delivered, [true, false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true, false]);
+        assert.deepEqual(seen, [true, false]);
+
+        // (a) Reentrant focus (callback returns false) replays once in a microtask with live hasFocus().
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(seen, [true]);
+        assert.deepEqual(delivered, []);
+        busy = false;
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true]);
+
+        // Bounded to a single retry even if callback stays busy in the microtask.
+        seen.length = 0;
+        busy = true;
+        win.dispatchEvent({ type: 'focus' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(seen, [true, true]);
+
+        // (b) Multiple reentrant focus/blur events in the same turn coalesce to final hasFocus().
+        seen.length = 0;
+        delivered.length = 0;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+        focused = false;
+        busy = false;
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+
+        // (c) A synchronous delivery before the microtask cancels the redundant replay.
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+        busy = false;
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(delivered, [false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+
+        // (d) dispose() before the microtask drops the queued retry, and later events are ignored.
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(seen, [true]);
+        busy = false;
+        dispose();
+        await Promise.resolve();
+        assert.deepEqual(delivered, []);
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+    } finally {
+        dispose();
+    }
+});
+
 test('disposeAllClipboardWrites cancels deferred writeClipboardImage timers before extract runs', async () => {
     const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const origClipItem = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
@@ -3054,5 +3229,205 @@ test('disposeAllClipboardWrites cancels deferred writeClipboardImage timers befo
         else delete globalThis.navigator;
         if (origClipItem) Object.defineProperty(globalThis, 'ClipboardItem', origClipItem);
         else delete globalThis.ClipboardItem;
+    }
+});
+
+test('visualViewportScale reads live finite positive scale and defaults to 1', () => {
+    const { win } = installDom({ width: 800, height: 600 });
+    win.visualViewport = { scale: 2.25 };
+    assert.equal(platform.visualViewportScale(), 2.25);
+
+    win.visualViewport = { scale: 0 };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = { scale: -1.5 };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = { scale: Number.NaN };
+    assert.equal(platform.visualViewportScale(), 1);
+
+    win.visualViewport = null;
+    assert.equal(platform.visualViewportScale(), 1);
+});
+
+test('scheduleIdleTask pairs requestIdleCallback(timeout: 200) with a 250 ms backstop and cancels its twin', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const idleCallbacks = new Map();
+    const timers = new Map();
+    let nextIdleId = 1;
+    let nextTimerId = 1;
+    let clearedIdle = 0;
+    let clearedTimers = 0;
+    let seenIdleTimeout = null;
+    let seenTimerDelay = null;
+
+    globalThis.requestIdleCallback = (fn, opts) => {
+        seenIdleTimeout = opts?.timeout ?? null;
+        const id = nextIdleId++;
+        idleCallbacks.set(id, fn);
+        return id;
+    };
+    globalThis.cancelIdleCallback = (id) => {
+        if (idleCallbacks.delete(id)) clearedIdle += 1;
+    };
+    globalThis.setTimeout = (fn, delay) => {
+        seenTimerDelay = delay;
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) clearedTimers += 1;
+    };
+
+    try {
+        // Case 1: requestIdleCallback fires first -> cancels backstop timer and runs cb once.
+        let calls = 0;
+        const cancel1 = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(seenIdleTimeout, 200);
+        assert.equal(seenTimerDelay, 250);
+        assert.equal(idleCallbacks.size, 1);
+        assert.equal(timers.size, 1);
+
+        const [[idleId1, idleFn]] = idleCallbacks.entries();
+        const [[, backstopFn]] = timers.entries();
+        idleCallbacks.delete(idleId1);
+        idleFn();
+        assert.equal(calls, 1);
+        assert.equal(clearedTimers, 1, 'requestIdleCallback firing must cancel its setTimeout backstop');
+        assert.equal(clearedIdle, 0, 'requestIdleCallback firing does not call cancelIdleCallback on itself');
+        assert.equal(timers.size, 0);
+        // Even if the twin fired anyway or cancel() is called after, cb never runs twice.
+        backstopFn();
+        cancel1();
+        assert.equal(calls, 1);
+
+        // Case 2: backstop setTimeout fires first -> cancels requestIdleCallback and runs cb once.
+        let calls2 = 0;
+        platform.scheduleIdleTask(() => { calls2 += 1; }, 200, 50);
+        const [[, idleFn2]] = idleCallbacks.entries();
+        const [[timerId2, backstopFn2]] = timers.entries();
+        timers.delete(timerId2);
+        backstopFn2();
+        assert.equal(calls2, 1);
+        assert.equal(clearedIdle, 1, 'setTimeout backstop firing must cancel its requestIdleCallback twin');
+        assert.equal(clearedTimers, 1, 'setTimeout backstop firing does not call clearTimeout on itself');
+        assert.equal(idleCallbacks.size, 0);
+        idleFn2();
+        assert.equal(calls2, 1);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+    }
+});
+
+test('scheduleIdleTask falls back to setTimeout(fallbackMs) when requestIdleCallback is absent (Safari)', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const timers = new Map();
+    let nextTimerId = 1;
+    let seenDelay = null;
+
+    delete globalThis.requestIdleCallback;
+    globalThis.setTimeout = (fn, delay) => {
+        seenDelay = delay;
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        timers.delete(id);
+    };
+
+    try {
+        let calls = 0;
+        const cancel = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(seenDelay, 50);
+        assert.equal(timers.size, 1);
+
+        const [fn] = timers.values();
+        fn();
+        assert.equal(calls, 1);
+        cancel();
+        fn();
+        assert.equal(calls, 1);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+    }
+});
+
+test('scheduleIdleTask cancel and disposeAllIdleTasks are idempotent and prevent invocation', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const idleCallbacks = new Map();
+    const timers = new Map();
+    let nextIdleId = 1;
+    let nextTimerId = 1;
+    let clearedIdle = 0;
+    let clearedTimers = 0;
+
+    globalThis.requestIdleCallback = (fn) => {
+        const id = nextIdleId++;
+        idleCallbacks.set(id, fn);
+        return id;
+    };
+    globalThis.cancelIdleCallback = (id) => {
+        if (idleCallbacks.delete(id)) clearedIdle += 1;
+    };
+    globalThis.setTimeout = (fn) => {
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) clearedTimers += 1;
+    };
+
+    try {
+        let calls = 0;
+        const cancelA = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        const cancelB = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(idleCallbacks.size, 2);
+        assert.equal(timers.size, 2);
+
+        // Explicit cancel on task A is idempotent.
+        cancelA();
+        cancelA();
+        assert.equal(clearedIdle, 1);
+        assert.equal(clearedTimers, 1);
+        assert.equal(idleCallbacks.size, 1);
+        assert.equal(timers.size, 1);
+
+        // disposeAllIdleTasks cancels remaining task B and is idempotent.
+        platform.disposeAllIdleTasks();
+        platform.disposeAllIdleTasks();
+        cancelB();
+        assert.equal(clearedIdle, 2);
+        assert.equal(clearedTimers, 2);
+        assert.equal(idleCallbacks.size, 0);
+        assert.equal(timers.size, 0);
+        assert.equal(calls, 0);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
     }
 });

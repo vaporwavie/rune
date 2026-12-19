@@ -32,11 +32,7 @@ impl Drop for BudgetGuard {
 }
 
 fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .unwrap();
-    out
+    crate::test_fixtures::encode_png_solid(w, h, rgba)
 }
 
 fn astc_void_extent(rgba: [u8; 4]) -> [u8; 16] {
@@ -98,7 +94,7 @@ fn finish_simulated_gpu_uploads(atlas: &mut ImageAtlas) {
                 atlas.finish_block_upload(idx, up);
             }
         } else if matches!(atlas.pages[idx].tail_meta(), Some(TailPageMeta::Block { .. })) {
-            let _wrote = atlas.drain_block_tail_uploads(idx, false, true, |_, _, _, _, _| {});
+            let _wrote = atlas.drain_block_tail_uploads(idx, false, true, |_, _, _, _, _| true, |_, _, _, _, _| true);
         } else {
             atlas.drain_page_uploads(idx, false, |_, _, _, _, _| {});
         }
@@ -537,8 +533,8 @@ fn zero_budget_and_unset_budget_preserve_expected_drop_semantics() {
     );
 }
 
-/// Acceptance check #1 (#6505): per-frame residency work (`place` + `end_frame` + `all_shown_current`
-/// + `dirty_images` + `page_gpu_handle`) is O(visible / changed), not O(library): drawing the same
+/// Acceptance check #1 (#6505): per-frame residency work (`place`, `end_frame`, `all_shown_current`,
+/// `dirty_images`, `page_gpu_handle`) is O(visible / changed), not O(library): drawing the same
 /// 24 tiles with 10,000 tracked images performs the exact same zero slot-table scans as with 100.
 #[test]
 fn per_frame_work_is_o_visible_at_10000_tracked_images() {

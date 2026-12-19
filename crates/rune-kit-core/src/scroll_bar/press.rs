@@ -93,6 +93,12 @@ impl Bar {
 
     /// A press ended (or was lost): the thumb narrows and an overlay bar may fade.
     fn released(&self) {
+        if self.returning.replace(false) {
+            let at = self.pos.get();
+            let (len, shows) = self.track_len(at);
+            let (top, h) = self.pill_at(at, len, shows);
+            self.place_slot(top, h, true, false);
+        }
         self.widen();
         self.let_go();
     }
@@ -122,7 +128,8 @@ impl Bar {
         }
         let strip_len = len + 2.0 * t.arrow;
         let a = t.along();
-        let (top, h) = thumb_along(at, len, t.min_thumb, a, t.pixels);
+        let min_thumb = t.min_thumb_for(len);
+        let (top, h) = thumb_along(at, len, min_thumb, a, t.pixels);
         // Down a vertical bar, or along a horizontal one from its start, its right edge right to
         // left.
         let along = match (t.thumb_only, t.x, self.rtl()) {
@@ -153,12 +160,21 @@ impl Bar {
         };
         match d.phase {
             Phase::Down => {
+                let mut jump_to = None;
                 let press = if !t.thumb_only && t.arrow > 0.0 && along < t.arrow {
                     BarPress::Arrow { toward: -1 }
                 } else if !t.thumb_only && t.arrow > 0.0 && along > strip_len - t.arrow {
                     BarPress::Arrow { toward: 1 }
                 } else {
-                    let on_thumb = t.thumb_only || (top..=top + h).contains(&y);
+                    // Hit-test the visible slot. Keep the proportional origin for
+                    // the drag below so the first point of travel stays one point.
+                    let (hit_top, hit_h) = if self.returning.get() {
+                        let [_, slot_y, _, slot_h] = self.slot.get();
+                        (slot_y - t.arrow, slot_h)
+                    } else {
+                        (top, h)
+                    };
+                    let on_thumb = t.thumb_only || (hit_top..=hit_top + hit_h).contains(&y);
                     // Following Chromium (`Scrollbar::MouseDown`), a track press on either axis
                     // pages toward itself (90% of the visible viewport below `track_offset`'s top),
                     // or jumps there under
@@ -171,10 +187,22 @@ impl Bar {
                         d.press_mods().alt
                     };
                     if !on_thumb && jumps == jump_mod {
-                        BarPress::Pages { toward: if y < top { -1 } else { 1 } }
+                        BarPress::Pages { toward: if y < hit_top { -1 } else { 1 } }
                     } else {
-                        let grab = if on_thumb { y - top } else { h / 2.0 };
-                        let to = offset_along(at, len, y - grab, t.min_thumb, a, t.pixels);
+                        let (grab, to) = if on_thumb {
+                            let travel = len - h;
+                            let exact_top = if at.max[a] > 0.0 && travel > 0.0 {
+                                travel * (at.offset[a] / at.max[a]).clamp(0.0, 1.0)
+                            } else {
+                                top
+                            };
+                            (y - exact_top, at.offset[a])
+                        } else {
+                            let grab = h / 2.0;
+                            let to = offset_along(at, len, y - grab, min_thumb, a, t.pixels);
+                            jump_to = Some(to);
+                            (grab, to)
+                        };
                         BarPress::Thumb { grab, prev_to: to, prev_at: now, cur_to: to, cur_at: now }
                     }
                 };
@@ -190,7 +218,14 @@ impl Bar {
                         scroll_step(target, at, t.x, toward, tx);
                         tx.drag_repeat_after(PAGE_DELAY);
                     }
-                    BarPress::Thumb { cur_to, .. } => scroll_to(cur_to, tx),
+                    BarPress::Thumb { .. } => {
+                        if let Some(to) = jump_to {
+                            scroll_to(to, tx);
+                        } else if self.returning.get() {
+                            // Stop the spring on down, even if the hand pauses.
+                            scroll_to(at.offset[a], tx);
+                        }
+                    }
                 }
             }
             Phase::Up => {
@@ -202,7 +237,7 @@ impl Bar {
                 let mut target_offset = None;
                 let press = self.step(|g| match g.moved(d.window_point()) {
                     Some(BarPress::Thumb { grab, prev_to, prev_at, cur_to, cur_at }) => {
-                        let to = offset_along(at, len, y - *grab, t.min_thumb, a, t.pixels);
+                        let to = offset_along(at, len, y - *grab, min_thumb, a, t.pixels);
                         if t.row_pitch <= 0.0 {
                             *prev_to = to;
                             *prev_at = now;

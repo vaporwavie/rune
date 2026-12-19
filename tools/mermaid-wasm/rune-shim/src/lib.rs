@@ -2,12 +2,11 @@
 //! `LineCap`, `TextStyle`, `Span`, `Shape`, `DiagramPathSpec`, `PathCommand`, `PathBudget`) and
 //! internal `MeasureCache` text measurement (zero host imports) needed to compile
 //! `rune-mermaid`'s diagram parsers, layout engine, and SVG serializer into a standalone
-//! `wasm32-unknown-unknown` module with zero `wgpu`, `winit`, `parley`, or `wasm-bindgen` code.
+//! `wasm32-unknown-unknown` module with zero `wgpu`, `winit`, `rune-text`, or `wasm-bindgen` code.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::hash::{Hash, Hasher};
-use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Align {

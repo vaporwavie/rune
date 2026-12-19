@@ -15,6 +15,11 @@ impl TextEdit {
 
     /// Replace the selection with `label` as one [`Mark::Pill`] carrying `id`, and put the
     /// caret after it: one undo step. Line breaks in `label` become spaces.
+    ///
+    /// Under a [`BudgetScope::AllEdits`] [`InputBudget`], the pill is atomic: if the sanitized
+    /// `label` would exceed the budget, the call is rejected whole without mutating text,
+    /// selections, carets, or undo/redo history. [`BudgetScope::UserInputOnly`] leaves this
+    /// unrestricted.
     pub fn insert_pill(&mut self, id: impl Into<String>, label: &str) {
         let (a, b) = self.range();
         self.replace_with_pill(a..b, id, label);
@@ -24,6 +29,11 @@ impl TextEdit {
     /// the user typed, say), and put the caret after it: one undo step. The range grows to
     /// cover any pill it cuts into. Line breaks in `label` become spaces; an empty label or a
     /// secure field inserts nothing.
+    ///
+    /// Under a [`BudgetScope::AllEdits`] [`InputBudget`], the pill is atomic: if the sanitized
+    /// `label` would exceed the budget after expanding `range` to cover intersected pills, the
+    /// call is rejected whole without mutating text, selections, carets, or undo/redo history.
+    /// [`BudgetScope::UserInputOnly`] leaves this unrestricted.
     #[inline]
     pub fn replace_with_pill(&mut self, range: Range<usize>, id: impl Into<String>, label: &str) {
         if self.secure || label.is_empty() {
@@ -39,6 +49,14 @@ impl TextEdit {
         let flat = |c: char| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c };
         clean.extend(label.chars().map(flat));
         let label = clean;
+        if let Some(budget) = self.active_budget(EditOrigin::Programmatic) {
+            let a = Self::clamp_char_boundary(&self.text, range.start.min(range.end));
+            let b = Self::clamp_char_boundary(&self.text, range.end.max(range.start));
+            let (a, b) = self.cover_pills_read_only(a, b);
+            if !self.fits_all(budget, a, b, &label) {
+                return;
+            }
+        }
         self.sync_invariants();
         // The pill replaces one range: extra carets would be left pointing into it.
         self.clear_extra_carets();
@@ -59,9 +77,73 @@ impl TextEdit {
         );
     }
 
+    /// Read-only equivalent of `cover_pills` after `normalize_marks`: clamps pill mark bounds to
+    /// valid char boundaries in `self.text` and filters pills that normalization would drop
+    /// (disallowed, empty, newline-spanning, on `Block::Code` lines, or overlapping an earlier
+    /// pill) without mutating `self`.
+    fn cover_pills_read_only(&self, a: usize, b: usize) -> (usize, usize) {
+        if !self.marks.iter().any(|m| m.mark.is_pill())
+            || !self.allows_mark(&Mark::Pill(String::new()))
+        {
+            return (a, b);
+        }
+        let strip_code =
+            self.allows_block(Block::Code) && self.blocks.any(|blk| blk == Block::Code);
+        let mut pills: Vec<(usize, usize)> = self
+            .marks
+            .iter()
+            .filter(|m| m.mark.is_pill())
+            .filter_map(|m| {
+                let s = Self::clamp_char_boundary(&self.text, m.start);
+                let e = Self::clamp_char_boundary(&self.text, m.end);
+                (s < e && !self.text.as_bytes()[s..e].contains(&b'\n')).then_some((s, e))
+            })
+            .collect();
+        if pills.is_empty() {
+            return (a, b);
+        }
+        rune_core::sort::small_sort_unstable_by(&mut pills, |x, y| x < y);
+        let bytes = self.text.as_bytes();
+        let mut cur_byte = 0;
+        let mut cur_line = 0;
+        let mut end = 0;
+        pills.retain(|&(s, e)| {
+            if strip_code {
+                cur_line += count_newlines(&bytes[cur_byte..s]);
+                cur_byte = s;
+                if self.blocks.get(cur_line) == Block::Code {
+                    return false;
+                }
+            }
+            if s >= end {
+                end = e;
+                true
+            } else {
+                false
+            }
+        });
+        let out_of = |i: usize, forward: bool| {
+            pills
+                .iter()
+                .find(|&&(s, e)| s < i && i < e)
+                .map_or(i, |&(s, e)| if forward { e } else { s })
+        };
+        if a == b {
+            let i = out_of(a, true);
+            (i, i)
+        } else {
+            (out_of(a, false), out_of(b, true))
+        }
+    }
+
     /// The pill strictly containing byte `i` (`start < i < end`).
     pub(crate) fn pill_around(&self, i: usize) -> Option<(usize, usize)> {
-        self.marks.iter().find(|m| m.mark.is_pill() && m.start < i && i < m.end).map(|m| (m.start, m.end))
+        self.pills().find(|(r, _)| r.start < i && i < r.end).map(|(r, _)| (r.start, r.end))
+    }
+
+    /// Whether the half-open byte range `a..b` overlaps any valid [`Mark::Pill`].
+    pub(crate) fn range_intersects_pill(&self, a: usize, b: usize) -> bool {
+        a < b && self.pills().any(|(r, _)| r.start < b && a < r.end)
     }
 
     /// `i` moved out of any pill it lands inside, to its end when `forward`, else its start.

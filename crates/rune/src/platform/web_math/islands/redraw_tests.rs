@@ -76,20 +76,20 @@ struct IslandFrameHost<S: 'static> {
     step_at: Instant,
     frames_drawn: u32,
     last_presented: Option<Presented>,
-    config: wgpu::SurfaceConfiguration,
+    config: rune_gpu::SurfaceConfiguration,
 }
 
 impl<S: 'static> IslandFrameHost<S> {
     fn new(mut island: SharedIslandRuntime<S>, start: Instant, checking_gpu: bool) -> Self {
         island.rt_mut().wall_start = Some(start);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+        let config = rune_gpu::SurfaceConfiguration {
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            format: rune_gpu::TextureFormat::Bgra8Unorm,
             width: 480,
             height: 320,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: rune_gpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
             view_formats: Vec::new(),
             color_space: Default::default(),
         };
@@ -215,8 +215,10 @@ fn make_two_islands<S: Default + 'static>(
         srgb_blend: false,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
+        web_idle_surface_reconfigure: None, whole_frames: false,
+        prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let primary = SharedIslandRuntime::from_primary(
         rt,
@@ -661,7 +663,7 @@ fn redraw_when_selector_evaluates_inside_turn_scope_with_island_key() {
         el().key("scoped").w(100.0).h(40.0).child(text(format!("b={}", s.b)))
     }
 
-    let mut now = crate::time::now();
+    let now = crate::time::now();
     let app = App::new(AppSpec::new("Scoped", (480.0, 320.0), ScopedState::default, scoped_view))
         .canvas_id("island")
         .turn_scope_with_key(enter, leave);

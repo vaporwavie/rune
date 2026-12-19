@@ -22,8 +22,8 @@ fn t(base: Instant, us: u64) -> Instant {
 }
 
 #[test]
-fn export_frame_packs_gpu_stats_and_backfill_within_176_byte_lock() {
-    assert!(std::mem::size_of::<ExportFrame>() <= 176);
+fn export_frame_packs_gpu_stats_and_backfill_within_184_byte_lock() {
+    assert!(std::mem::size_of::<ExportFrame>() <= 184);
 
     let mut frame = ExportFrame::from_parts(ExportFrameParts {
         seq: 7,
@@ -36,6 +36,7 @@ fn export_frame_packs_gpu_stats_and_backfill_within_176_byte_lock() {
         flags: EXPORT_FLAG_HAS_GPU_STATS,
         ui_alloc_bytes: 0,
         ui_alloc_count: 0,
+        ui_net_alloc_bytes: 0,
         stages_us: [0; EXPORT_STAGE_COUNT],
         host_spans: [HostSpanEntry::default(); EXPORT_TOP_SPANS],
         host_span_len: 0,
@@ -228,13 +229,15 @@ fn fast_paths_damage_summary_serializes_deltas_rates_and_whole_reasons() {
         None,
     );
 
-    // Advance by 6 frames: 2 partial (10%, 30%) + 4 whole ("most of it changed", "many changed", "surface forces whole", "layer").
+    // Advance by 8 frames: 2 partial (10%, 30%) + 6 whole ("most of it changed", "many changed", "surface forces whole", "layer", "unfocused", "drag resize sync").
     dmg.record_frame(10, None);
     dmg.record_frame(30, None);
     dmg.record_frame(100, Some("most of it changed"));
     dmg.record_frame(100, Some("many changed"));
     dmg.record_frame(100, Some("surface forces whole"));
     dmg.record_frame(100, Some("layer"));
+    dmg.record_frame(100, Some("unfocused"));
+    dmg.record_frame(100, Some("drag resize sync"));
 
     let fp2 = FrameFastPaths::new(1, 2, rem, None).with_damage(Some(dmg));
     mon.observe(FrameObservation::FastPaths(&fp2));
@@ -263,11 +266,11 @@ fn fast_paths_damage_summary_serializes_deltas_rates_and_whole_reasons() {
     assert_eq!(dmg_j.get("observedSamples").as_f64(), 2.0);
     assert_eq!(dmg_j.get("intervalResets").as_f64(), 0.0);
     assert_eq!(dmg_j.get("partialFrames").as_f64(), 2.0);
-    assert_eq!(dmg_j.get("wholeFrames").as_f64(), 4.0);
-    assert_eq!(dmg_j.get("totalFrames").as_f64(), 6.0);
-    assert!((dmg_j.get("partialRate").as_f64() - (2.0 / 6.0)).abs() < 1e-9);
-    // (10 + 30 + 100 + 100 + 100 + 100) / 6 = 440 / 6
-    assert!((dmg_j.get("meanDamagePct").as_f64() - (440.0 / 6.0)).abs() < 1e-9);
+    assert_eq!(dmg_j.get("wholeFrames").as_f64(), 6.0);
+    assert_eq!(dmg_j.get("totalFrames").as_f64(), 8.0);
+    assert!((dmg_j.get("partialRate").as_f64() - (2.0 / 8.0)).abs() < 1e-9);
+    // (10 + 30 + 6 * 100) / 8 = 640 / 8 = 80
+    assert!((dmg_j.get("meanDamagePct").as_f64() - 80.0).abs() < 1e-9);
 
     let reasons = dmg_j.get("wholeReasons");
     assert_eq!(reasons.get("mostChanged").as_f64(), 1.0);
@@ -279,6 +282,12 @@ fn fast_paths_damage_summary_serializes_deltas_rates_and_whole_reasons() {
     assert_eq!(reasons.get("glyphAtlas").as_f64(), 0.0);
     assert_eq!(reasons.get("image").as_f64(), 0.0);
     assert_eq!(reasons.get("retainedPose").as_f64(), 0.0);
+    assert_eq!(reasons.get("unfocusedGate").as_f64(), 1.0);
+    assert_eq!(reasons.get("damageGate").as_f64(), 0.0);
+    assert_eq!(reasons.get("tbdrArea").as_f64(), 0.0);
+    assert_eq!(reasons.get("tbdrSize").as_f64(), 0.0);
+    assert_eq!(reasons.get("scrollFallback").as_f64(), 0.0);
+    assert_eq!(reasons.get("dragResize").as_f64(), 1.0);
     assert_eq!(reasons.get("other").as_f64(), 0.0);
 }
 
@@ -521,7 +530,8 @@ fn active_frame_scope_delivers_gpu_meta_same_frame_and_async_gpu_time_through_ob
         .iter()
         .map(Json::as_str)
         .collect();
-    assert_eq!(cols.len(), 27);
+    assert_eq!(cols.len(), 28);
+    assert_eq!(cols[27], "netAllocB");
     let rows = parsed.get("frames").get("rows").as_arr();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].as_arr()[16].as_f64(), 910.0);
@@ -536,4 +546,25 @@ fn active_frame_scope_delivers_gpu_meta_same_frame_and_async_gpu_time_through_ob
     assert_eq!(spikes.len(), 1);
     assert_eq!(spikes[0].get("seq").as_f64(), 1.0);
     assert_eq!(spikes[0].get("gpuMs").as_f64(), 0.64);
+}
+
+#[test]
+fn export_meta_renderer_omitted_when_none_and_serialized_when_set() {
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let now = rune::time::now();
+    assert_eq!(ExportMeta::default().renderer, None);
+
+    let without_raw = mon
+        .capture_export_at(now, ExportMeta::default(), None, "idle")
+        .to_json_string();
+    let without = JsonParser::parse(&without_raw).expect("valid RFC 8259 JSON");
+    assert!(!without.get("meta").as_obj().contains_key("renderer"));
+
+    let meta = ExportMeta::default().with_renderer("cpu-canvas");
+    assert_eq!(meta.renderer, Some("cpu-canvas"));
+    let with_raw = mon
+        .capture_export_at(now, meta, None, "idle")
+        .to_json_string();
+    let with = JsonParser::parse(&with_raw).expect("valid RFC 8259 JSON");
+    assert_eq!(with.get("meta").get("renderer").as_str(), "cpu-canvas");
 }

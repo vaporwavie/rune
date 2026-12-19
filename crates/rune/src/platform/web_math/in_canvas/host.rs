@@ -59,6 +59,9 @@ pub(crate) struct InCanvasManager {
     pub(super) pending_hidden_slots: Vec<usize>,
     pub(super) waker: Waker,
     pub(super) live_waker: Waker,
+    /// Shared wall-clock origin passed to every started in-canvas window and overlay so child
+    /// wake deadlines share one consistent timeline with the hosting canvas.
+    pub(super) wall_start: crate::time::Instant,
 }
 
 
@@ -105,7 +108,22 @@ impl InCanvasManager {
             pending_hidden_slots: Vec::new(),
             waker,
             live_waker,
+            wall_start: crate::time::now(),
         }
+    }
+
+    /// Shared wall-clock origin assigned to every started in-canvas window and overlay.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn wall_start(&self) -> crate::time::Instant {
+        self.wall_start
+    }
+
+    /// Updates the shared wall-clock origin for future and already-started in-canvas slots.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_wall_start(&mut self, start: crate::time::Instant) {
+        self.wall_start = start;
+        self.for_each_rt_mut(|rt| rt.wall_start = Some(start));
     }
 
     #[inline]
@@ -306,6 +324,7 @@ impl InCanvasManager {
             self.env(),
             self.waker.clone(),
             self.live_waker.clone(),
+            self.wall_start,
         );
         self.alloc_slot(Slot::Overlay(ov))
     }
@@ -349,11 +368,11 @@ impl InCanvasManager {
 
     pub(super) fn resort_z_order(&mut self) {
         let slots = &self.slots;
-        self.z_order.sort_by_key(|&idx| {
+        rune_core::sort::sort_by_u64_key_stable(&mut self.z_order, |&idx| {
             slots
                 .get(idx)
                 .and_then(Option::as_ref)
-                .map_or(ZBand::NormalWindow, Slot::z_band)
+                .map_or(ZBand::NormalWindow, Slot::z_band) as u64
         });
         self.dirty_composite = true;
     }
@@ -377,6 +396,7 @@ impl InCanvasManager {
         if let Some(cur) = self.focused
             && self.host_focused
             && let Some(slot) = self.slots.get_mut(cur).and_then(Option::as_mut)
+            && slot.rt().is_some_and(|rt| rt.semantic_view().commits() > 0)
         {
             let _ = slot.set_window_focus(true);
         }
@@ -409,10 +429,11 @@ impl InCanvasManager {
         let canvas = self.canvas_size;
         let wake = self.waker.clone();
         let live_wake = self.live_waker.clone();
+        let wall_start = self.wall_start;
         let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
             return false;
         };
-        win.ensure_started(canvas, env, wake, live_wake);
+        win.ensure_started(canvas, env, wake, live_wake, wall_start);
         let was_visible = win.visible();
         win.set_visible_flag(true);
         win.sync_handle_placement(canvas, env.scale);
@@ -604,9 +625,15 @@ impl InCanvasManager {
             if !slot.visible() {
                 continue;
             }
+            let deliver_initial_focus = self.focused == Some(idx)
+                && self.host_focused
+                && slot.rt().is_some_and(|rt| rt.semantic_view().commits() == 0);
             let mut animating = false;
             slot.with_driver(&mut |rt, app| {
                 animating = rt.frame(app, dt);
+                if deliver_initial_focus {
+                    let _ = rt.window_focus(app, true);
+                }
             });
             if let Some(rt) = slot.rt() {
                 summary.animating |= animating;
@@ -691,24 +718,28 @@ impl InCanvasManager {
                     if let Some(cb) = w.mark_presented(canvas, scale) {
                         ready.push(cb);
                     }
-                    if let Some(rt) = w.rt_mut() {
-                        for id in rt.take_after_presented() {
-                            rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
-                        }
-                    }
                 }
-                Slot::Overlay(o) => {
-                    o.mark_presented();
-                    let rt = o.rt_mut();
-                    for id in rt.take_after_presented() {
-                        rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
-                    }
-                }
+                Slot::Overlay(o) => o.mark_presented(),
             }
         }
         self.had_visible_last_draw = any_visible;
         self.dirty_composite = false;
         ready
+    }
+
+    /// Syncs live GPU adapter identity on each live in-canvas window's [`WindowHandle`], setting
+    /// `info` only when `has_gpu(idx)` is true and clearing unattached/failed handles to `None`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn sync_window_gpu_adapter_info(
+        &self,
+        info: Option<&std::sync::Arc<rune_gpu::AdapterInfo>>,
+        has_gpu: impl Fn(usize) -> bool,
+    ) {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(Slot::Window(w)) = slot {
+                w.handle().set_gpu_adapter_info(info.filter(|_| has_gpu(idx)).cloned());
+            }
+        }
     }
 
     /// Invokes `f` on every live runtime's [`RuntimeCore`] (e.g. reattaching CPU/GPU text masks).

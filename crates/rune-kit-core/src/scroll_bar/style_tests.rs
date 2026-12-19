@@ -71,6 +71,7 @@ fn presets_keep_new_fields_unset_by_default() {
     ] {
         assert_eq!(style.thumb_press, None);
         assert_eq!(style.track_border, None);
+        assert_eq!(style.track.min_thumb_ratio, 0.0);
     }
     let w = ScrollBarStyle::windows(&k);
     let arrows = w.arrows.expect("windows preset has end arrows");
@@ -486,4 +487,220 @@ fn windows11_contrast_themes_maintain_high_contrast_ratios() {
         assert!(wcag(a.hover, a.ink_hover) >= 4.5, "{name}: arrow hover ink on hover fill");
         assert!(wcag(a.press, a.ink_press.unwrap()) >= 4.5, "{name}: arrow press ink on press fill");
     }
+}
+
+#[test]
+fn hold_fade_and_min_thumb_ratio_builders_sanitize_and_resolve_timings() {
+    use std::time::Duration;
+
+    use rune::{Anim, AnimExt, Curve, Decay, Easing, Spring, SpringPair};
+
+    let k = Kit::neutral(true);
+    let base = ScrollBarStyle::from_kit(&k);
+    assert_eq!(base.track.hold, HOLD);
+    assert_eq!(base.track.fade_tail(), FADE_TAIL);
+    assert_eq!(base.reveal_hit_delay(), REVEAL_HIT_DELAY);
+
+    // Custom hold duration, including zero.
+    assert_eq!(base.hold(Duration::from_millis(1200)).track.hold, Duration::from_millis(1200));
+    assert_eq!(base.hold(Duration::ZERO).track.hold, Duration::ZERO);
+
+    // `.fade(...)` accepts Anim, Curve, Spring, and SpringPair (`Into<Anim>`).
+    let pair = SpringPair::new(Spring::new(0.10, 0.0), Spring::new(0.20, 0.0));
+    let from_pair = base.fade(pair, Curve::tween(0.20, Easing::EASE));
+    assert_eq!(from_pair.track.enter, Anim::from(pair));
+    assert_eq!(from_pair.track.leave, Anim::from(Curve::tween(0.20, Easing::EASE)));
+
+    // `Track::fade_tail()` across instant, tween, spring, decay, and delayed animations.
+    for instant in [
+        Anim::INSTANT,
+        Anim::from(Spring::NONE),
+        Anim::new(Curve::Spring(Spring::NONE)),
+        Anim::new(Curve::tween(0.0, Easing::Linear)),
+        Anim::new(Curve::tween(-0.25, Easing::EASE)),
+        Anim::new(Curve::tween(f32::NAN, Easing::Linear)),
+    ] {
+        let s = base.fade(instant, instant);
+        assert_eq!(s.track.fade_tail(), 0.0, "instant leave has zero fade_tail: {instant:?}");
+        assert_eq!(s.reveal_hit_delay(), 0.0, "instant enter has zero reveal_hit_delay: {instant:?}");
+    }
+
+    assert!((base.fade(Anim::INSTANT, Curve::tween(0.20, Easing::EASE)).track.fade_tail() - 0.20).abs() < 1e-6);
+    // Positive leave delay folds into effective_hold() (order-independent with `.hold()`) and
+    // clears leave.delay so Live::pulse and fade_tail() stay 100% aligned.
+    let delayed_leave = base
+        .hold(Duration::from_millis(200))
+        .fade(Anim::INSTANT, Curve::tween(0.20, Easing::EASE).delay(0.10));
+    assert_eq!(delayed_leave.track.leave.delay, 0.0);
+    assert!((delayed_leave.track.effective_hold().as_secs_f64() - 0.30).abs() < 1e-5);
+    assert!((delayed_leave.track.fade_tail() - 0.20).abs() < 1e-6);
+    let reversed_order = base
+        .fade(Anim::INSTANT, Curve::tween(0.20, Easing::EASE).delay(0.10))
+        .hold(Duration::from_millis(200));
+    assert_eq!(reversed_order.track.effective_hold(), delayed_leave.track.effective_hold());
+
+    let delayed_instant = base.hold(Duration::ZERO).fade(Anim::INSTANT, Anim::INSTANT.delay(0.15));
+    assert!((delayed_instant.track.effective_hold().as_secs_f64() - 0.15).abs() < 1e-5);
+    assert_eq!(delayed_instant.track.fade_tail(), 0.0);
+    let delayed_spring_none =
+        base.hold(Duration::ZERO).fade(Anim::INSTANT, Anim::new(Curve::Spring(Spring::NONE)).delay(0.15));
+    assert!((delayed_spring_none.track.effective_hold().as_secs_f64() - 0.15).abs() < 1e-5);
+    assert_eq!(delayed_spring_none.track.fade_tail(), 0.0);
+
+    assert_eq!(base.fade(Anim::INSTANT, Spring::new(0.14, 0.0)).track.fade_tail(), FADE_TAIL);
+    assert_eq!(base.fade(Anim::INSTANT, Spring::new(0.28, 0.0)).track.fade_tail(), FADE_TAIL);
+    assert!((base.fade(Anim::INSTANT, Spring::new(0.50, 0.0)).track.fade_tail() - 0.625).abs() < 1e-6);
+
+    // Non-converging `Curve::Decay` normalizes to `Curve::Instant` for both enter and leave.
+    let decayed = base.fade(Curve::Decay(Decay::IOS_NORMAL), Curve::Decay(Decay { rate: 4.0 }));
+    assert_eq!(decayed.track.enter.curve, Curve::Instant);
+    assert_eq!(decayed.track.leave.curve, Curve::Instant);
+    assert_eq!(decayed.track.fade_tail(), 0.0);
+    assert_eq!(decayed.reveal_hit_delay(), 0.0);
+
+    // `reveal_hit_delay()` caps at REVEAL_HIT_DELAY, tracks shorter enter curves, and strips enter delay.
+    assert!((base.fade(Curve::tween(0.06, Easing::Linear), Anim::INSTANT).reveal_hit_delay() - 0.06).abs() < 1e-6);
+    assert_eq!(base.fade(Curve::tween(0.25, Easing::EASE), Anim::INSTANT).reveal_hit_delay(), REVEAL_HIT_DELAY);
+    let delayed_enter = base.fade(Anim::INSTANT.delay(0.05), Anim::INSTANT);
+    assert_eq!(delayed_enter.track.enter.delay, 0.0);
+    assert_eq!(delayed_enter.reveal_hit_delay(), 0.0);
+    assert!(
+        (base.fade(Curve::tween(0.04, Easing::Linear).delay(0.05), Anim::INSTANT).reveal_hit_delay() - 0.04).abs()
+            < 1e-6
+    );
+    assert!((base.fade(Spring::new(0.08, 0.0), Anim::INSTANT).reveal_hit_delay() - 0.08).abs() < 1e-6);
+
+    // `min_thumb_ratio(...)` sanitizes non-finite values to 0.0, clamps finite values to 0.0..=1.0,
+    // and composes with `min_thumb(...)` via max.
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(base.min_thumb_ratio(invalid).track.min_thumb_ratio, 0.0);
+    }
+    assert_eq!(base.min_thumb_ratio(-0.5).track.min_thumb_ratio, 0.0);
+    assert_eq!(base.min_thumb_ratio(1.5).track.min_thumb_ratio, 1.0);
+    let ratio_style = base.min_thumb(20.0).min_thumb_ratio(0.25);
+    assert_eq!(ratio_style.track.min_thumb_for(40.0), 20.0, "min_thumb wins on short tracks");
+    assert_eq!(ratio_style.track.min_thumb_for(200.0), 50.0, "min_thumb_ratio wins on long tracks");
+    assert_eq!(ratio_style.track.min_thumb_for(-10.0), 20.0, "negative track_len clamps to 0");
+
+    // End-to-end runtime thumb length and drag mapping under min_thumb_ratio.
+    let live_style = ScrollBarStyle::from_kit(&k).always_visible().min_thumb(20.0).min_thumb_ratio(0.5);
+    let mut rt = rune::Runtime::new(live_style, v_ltr_view, (200.0, 100.0), rune::Env::new(true, 1.0));
+    frames(&mut rt, 2);
+    // Viewport 100 pt, inset 2 pt -> track_len = 96 pt -> min_thumb_for(96) = 48 pt.
+    let tr = rect(&rt, "thumb");
+    assert!((tr[3] - 48.0).abs() < 1e-3, "thumb height should equal 50% of 96 pt track: {tr:?}");
+    let (tx, ty) = (tr[0] + tr[2] * 0.5, tr[1] + tr[3] * 0.5);
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.pointer_move(tx, ty + 48.0);
+    frames(&mut rt, 2);
+    rt.pointer_up(tx, ty + 48.0);
+    frames(&mut rt, 2);
+    let es = rt.elements();
+    let vp = es.iter().position(|e| e.key.as_deref() == Some("scroll")).expect("scroll");
+    let scrolled = es.iter().find(|c| c.parent == Some(vp)).expect("scroller child").scrolled[1];
+    assert!((scrolled - 300.0).abs() < 0.5, "full drag along ratio-sized thumb reaches max scroll (300): {scrolled}");
+}
+
+#[test]
+fn non_finite_style_metrics_and_visibility_clocks_are_guarded() {
+    use std::time::Duration;
+
+    use rune::Anim;
+
+    use super::visibility::{BarState, Effect, Event, Follow, Glide, Opacity, Phase, step};
+
+    let k = Kit::neutral(true);
+    let base = ScrollBarStyle::from_kit(&k);
+
+    let max_delay = base.fade(Anim::INSTANT, Anim { delay: f32::MAX, ..Anim::INSTANT });
+    assert_eq!(max_delay.track.leave_delay, Duration::MAX);
+    assert_eq!(max_delay.track.effective_hold(), Duration::MAX);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let off = base.track_offset(bad, bad);
+        assert_eq!((off.track.top, off.track.end), (0.0, 0.0));
+        assert_eq!(base.track_inset(bad).track.inset, base.track.inset);
+        assert_eq!(base.width(bad).width, base.width);
+        assert_eq!(base.hover_width(bad).hover_width, base.hover_width);
+        assert_eq!(base.min_thumb(bad).track.min_thumb, base.track.min_thumb);
+        assert_eq!(base.device_pixels(2.0).device_pixels(bad).track.pixels, 0.0);
+        let wk = base.webkit_parts(bad, bad, bad);
+        assert_eq!(
+            (wk.track.strip, wk.track.border, wk.track.edge, wk.track.inset),
+            (base.track.strip, base.track.border, base.track.border, base.track.inset)
+        );
+        assert!(wk.width.is_finite() && wk.hover_width.is_finite());
+    }
+    let signed = base.track_offset(-4.0, -6.5);
+    assert_eq!((signed.track.top, signed.track.end), (0.0, -6.5));
+    let finite = base.track_offset(12.0, 3.5);
+    assert_eq!((finite.track.top, finite.track.end), (12.0, 3.5));
+
+    for hold_until in [f64::INFINITY, 1.0e30] {
+        let mut st = BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, glide: Glide::Idle };
+        let fx = step(
+            &mut st,
+            Event::LetGo {
+                pressed: false,
+                revealed: false,
+                area_reveals: true,
+                now: 0.0,
+                hold: Duration::from_millis(500),
+                fade_tail: 0.2,
+            },
+        );
+        assert!(fx.into_iter().any(|e| e == Effect::Opacity(Opacity::Pulse { hold: Duration::MAX })));
+    }
+    for bad_now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut st = BarState::Overlay { phase: Phase::Held, glide: Glide::Idle };
+        step(
+            &mut st,
+            Event::LetGo {
+                pressed: false,
+                revealed: false,
+                area_reveals: false,
+                now: bad_now,
+                hold: Duration::from_secs(1),
+                fade_tail: 0.5,
+            },
+        );
+        assert_eq!(st, BarState::Overlay { phase: Phase::Pulsing { hold_until: 1.0, until: 1.5 }, glide: Glide::Idle });
+        let mut fst = BarState::Overlay { phase: Phase::Hidden, glide: Glide::Idle };
+        step(
+            &mut fst,
+            Event::Follow(Follow {
+                shows: true,
+                overlay: true,
+                scrolled: true,
+                instant: false,
+                resized: false,
+                lengthened: false,
+                extent_changed: false,
+                pressed: false,
+                revealed: false,
+                now: bad_now,
+                hold: Duration::from_secs(1),
+                fade_tail: 0.5,
+            }),
+        );
+        assert_eq!(
+            fst,
+            BarState::Overlay { phase: Phase::Pulsing { hold_until: 1.0, until: 1.5 }, glide: Glide::Idle }
+        );
+    }
+    let mut nan_st = BarState::Overlay { phase: Phase::HeldScrolled { hold_until: f64::NAN }, glide: Glide::Idle };
+    let fx = step(
+        &mut nan_st,
+        Event::LetGo {
+            pressed: false,
+            revealed: false,
+            area_reveals: true,
+            now: 0.0,
+            hold: Duration::from_secs(1),
+            fade_tail: 0.2,
+        },
+    );
+    assert_eq!(nan_st, BarState::Overlay { phase: Phase::Hidden, glide: Glide::Idle });
+    assert!(fx.into_iter().any(|e| e == Effect::Opacity(Opacity::Set(0.0))));
 }

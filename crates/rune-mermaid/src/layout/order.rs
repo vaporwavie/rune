@@ -15,6 +15,7 @@ pub(super) fn order_layers(
     ranks: usize,
     node_chains: &[&[usize]],
     parents: &[Option<usize>],
+    turned: bool,
     held: Option<&Memo>,
 ) -> Vec<Vec<usize>> {
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); ranks];
@@ -80,6 +81,15 @@ pub(super) fn order_layers(
         }
     }
     let mut layers = best;
+    // Turning rightward ranks down (or leftward ranks up) is a rotation,
+    // not a transpose. A lane below the chain must end up on its left,
+    // otherwise its label has to travel through the chain. Apply this
+    // before restoring the positions held by a previous streaming build.
+    if turned {
+        for layer in &mut layers {
+            layer.reverse();
+        }
+    }
     if let Some(m) = held {
         hold_order(&mut layers, m, n, node_chains);
         align_clusters(&mut layers, node_chains, parents);
@@ -94,11 +104,12 @@ fn hold_order(layers: &mut [Vec<usize>], m: &Memo, n: usize, chains: &[&[usize]]
     for layer in layers {
         let slots: Vec<usize> = (0..layer.len()).filter(|&i| along(layer[i]).is_some()).collect();
         let mut kept: Vec<(usize, usize)> = slots.iter().enumerate().map(|(ord, &i)| (ord, layer[i])).collect();
-        kept.sort_unstable_by(|a, b| {
+        crate::sort::small_sort_unstable_by(&mut kept, |a, b| {
             along(a.1)
                 .unwrap_or(0.0)
                 .total_cmp(&along(b.1).unwrap_or(0.0))
                 .then_with(|| a.0.cmp(&b.0))
+                .is_lt()
         });
         for (&i, (_, v)) in slots.iter().zip(kept) {
             layer[i] = v;
@@ -158,12 +169,12 @@ fn grouped(layer: &[usize], keys: &[f32], chains: &[&[usize]], rank: Option<&[f3
                 (key, ord, c, members)
             })
             .collect();
-        keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        crate::sort::small_sort_unstable_by(&mut keyed, |a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).is_lt());
         if let Some(rank) = rank {
             let slots: Vec<usize> = (0..keyed.len()).filter(|&i| keyed[i].2.is_some()).collect();
             let mut held: Vec<(usize, usize, Items)> =
                 slots.iter().enumerate().map(|(ord, &i)| (ord, keyed[i].2.unwrap_or(0), std::mem::take(&mut keyed[i].3))).collect();
-            held.sort_unstable_by(|a, b| rank[a.1].total_cmp(&rank[b.1]).then_with(|| a.0.cmp(&b.0)));
+            crate::sort::small_sort_unstable_by(&mut held, |a, b| rank[a.1].total_cmp(&rank[b.1]).then_with(|| a.0.cmp(&b.0)).is_lt());
             for (&i, (_, c, members)) in slots.iter().zip(held) {
                 (keyed[i].2, keyed[i].3) = (Some(c), members);
             }
@@ -270,7 +281,7 @@ fn crossings_with(
         }
         // Barth-Junger-Mutzel inversion count over (u, v) sorted ascending: edges with the same u
         // appear in non-decreasing v order, so they never count as crossing each other.
-        edges.sort_unstable();
+        crate::sort::small_sort_unstable_by(edges, |a, b| a < b);
         let m = edges.iter().map(|e| e.1).max().unwrap_or(0) + 1;
         bit.clear();
         bit.resize(m + 1, 0);

@@ -529,6 +529,19 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
         return;
     }
 
+    // Deferred overscan fill above can already prime `remount_clean_scrollport`; run one regular
+    // commit so the first scroll remount performs a full interior scan before the second skips it.
+    rt_cand.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt_ref.update(|s, tx| {
+        s.tick += 1;
+        tx.instant();
+    });
+    rt_cand.frame(DT);
+    rt_ref.frame(DT);
+
     // Scroll until the first bounded remount runs (full interior scan) and then a consecutive
     // second bounded remount runs (skips clean staying `ReusedSpan` subtrees).
     let mut first_visited = None;
@@ -547,7 +560,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
             &format!("clean skip step {step}"),
         );
         if rt_cand.stats.bounded_remounts > bounded_before {
-            let v = rt_cand.core().commit.memo.remount_last_interior_visited;
+            let v = rt_cand.core().commit.memo_reuse.remount_last_interior_visited;
             if first_visited.is_none() {
                 first_visited = Some(v);
             } else if second_visited.is_none() {
@@ -619,7 +632,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
         rt_cand.frame(DT);
         rt_ref.frame(DT);
         if rt_cand.stats.bounded_remounts > bounded_before {
-            post_full_visited = Some(rt_cand.core().commit.memo.remount_last_interior_visited);
+            post_full_visited = Some(rt_cand.core().commit.memo_reuse.remount_last_interior_visited);
             break;
         }
     }
@@ -676,7 +689,7 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
         rt_ref.wheel(160.0, 120.0, -40.0);
         rt_cand.frame(DT);
         rt_ref.frame(DT);
-        if rt_cand.core().commit.memo.remount_clean_scrollport.is_some() {
+        if rt_cand.core().commit.memo_reuse.remount_clean_scrollport.is_some() {
             break;
         }
     }
@@ -700,11 +713,23 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
         let outcome = m.remount_virtuals(
             text,
             crate::runtime::commit::remount::RemountBoundaryEnv::default(),
+            false,
         );
         if matches!(outcome, crate::runtime::commit::remount::RemountOutcome::Retry) {
+            let (ref_core, ref_app) = rt_ref.split_mut();
+            let (ref_m, ref_text) = ref_core.measurement(&ref_app, true);
+            let ref_outcome = ref_m.remount_virtuals(
+                ref_text,
+                crate::runtime::commit::remount::RemountBoundaryEnv::default(),
+                false,
+            );
+            assert!(matches!(
+                ref_outcome,
+                crate::runtime::commit::remount::RemountOutcome::Retry
+            ));
             saw_retry = true;
             assert!(
-                rt_cand.core().commit.memo.remount_clean_scrollport.is_none(),
+                rt_cand.core().commit.memo_reuse.remount_clean_scrollport.is_none(),
                 "Retry-aborted remount must never publish or retain a clean scrollport record"
             );
             break;
@@ -725,7 +750,7 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
 
 #[test]
 fn contained_pin_inside_unclipped_relative_row_admits_bounded_remount_and_escaping_rejects() {
-    use rune_taffy::prelude::{CompactStyle, Position, Style};
+    use rune_layout::prelude::{CompactStyle, Position, Style};
 
     fn pinned_view(_: &(), _: &mut Cx<()>) -> El {
         let list = col()

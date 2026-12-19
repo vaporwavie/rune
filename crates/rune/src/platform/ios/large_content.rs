@@ -16,7 +16,7 @@ pub(crate) const MIN_ICON_PX: u32 = 24;
 /// Maximum rasterized icon side in device pixels.
 pub(crate) const MAX_ICON_PX: u32 = 256;
 /// UIKit `UIImageRenderingModeAlwaysTemplate` (`2`) so monochrome icons adopt the HUD's tint.
-#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) const UI_IMAGE_RENDERING_MODE_ALWAYS_TEMPLATE: isize = 2;
 
 /// Sanitizes a UIKit display scale factor for Large Content Viewer icon rasterization,
@@ -100,15 +100,11 @@ pub(crate) fn encode_icon_png(icon: &IconSource, scale: f32) -> Option<(Vec<u8>,
     }
     #[cfg(feature = "png")]
     let out = {
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, px, px);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fastest);
-        let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(&rgba).ok()?;
-        writer.finish().ok()?;
-        out
+        let opts = rune_codecs::png::EncodeOptions {
+            compression: 1,
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        rune_codecs::png::encode_rgba8_with_options(px, px, &rgba, &opts).ok()?
     };
     #[cfg(not(feature = "png"))]
     let out = rune_transfer::drag_out::encode_png_stored(px, px, &rgba)?;

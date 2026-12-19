@@ -42,7 +42,7 @@ impl Ctx<'_> {
         }
 
         let mut lanes: Vec<(usize, f32)> = path[1..path.len() - 1].iter().enumerate().map(|(ord, p)| (ord, p[0])).collect();
-        lanes.sort_unstable_by(|x, y| ((x.1 - a[0]).abs() + (x.1 - b[0]).abs()).total_cmp(&((y.1 - a[0]).abs() + (y.1 - b[0]).abs())).then_with(|| x.0.cmp(&y.0)));
+        crate::sort::small_sort_unstable_by(&mut lanes, |x, y| ((x.1 - a[0]).abs() + (x.1 - b[0]).abs()).total_cmp(&((y.1 - a[0]).abs() + (y.1 - b[0]).abs())).then_with(|| x.0.cmp(&y.0)).is_lt());
         lanes.dedup_by(|x, y| (x.1 - y.1).abs() < 1.0);
         for (_, x) in lanes {
             if (x - a[0]).abs() < 0.5 || (x - b[0]).abs() < 0.5 {
@@ -106,7 +106,7 @@ impl Ctx<'_> {
         }
         let cost = |&(_, a, b): &(usize, f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
         let best = |mut pairs: Vec<(usize, f32, f32)>| {
-            pairs.sort_unstable_by(|p, q| cost(p).total_cmp(&cost(q)).then_with(|| p.0.cmp(&q.0)));
+            crate::sort::small_sort_unstable_by(&mut pairs, |p, q| cost(p).total_cmp(&cost(q)).then_with(|| p.0.cmp(&q.0)).is_lt());
             pairs.dedup_by(|p, q| (p.1 - q.1).abs() < 0.5 && (p.2 - q.2).abs() < 0.5);
             pairs.into_iter().take(TRIES).find_map(|(_, x0, x1)| {
                 let (a, b) = (self.port_within(from, x0, s0), self.port_within(to, x1, -s1));
@@ -157,10 +157,17 @@ impl Ctx<'_> {
         if !borders_ok {
             return false;
         }
+        // Routes are chosen independently against the *packed* labels. If
+        // both labels slide onto straighter lines they can spend the same
+        // gap twice. Reserve the other half for the label coming towards us.
+        let packed = self.placed.labels[i].unwrap_or(p);
+        let reach = size[0] / 2.0 + (p[0] - packed[0]).abs().max(LABEL_GAP);
+        let swept = [p[0] - reach, rect[1], p[0] + reach, rect[3]];
         let mut labels_ok = true;
-        self.label_grid.query(rect, |idx| {
+        self.label_grid.query(swept, |idx| {
             let (j, r) = self.label_rects[idx];
-            if labels_ok && j != i && !(p[0] + hw < r[0] || p[0] - hw > r[2] || p[1] + hh < r[1] || p[1] - hh > r[3]) {
+            let reserved = if j == usize::MAX { rect } else { swept };
+            if j != i && super::overlaps(reserved, r) {
                 labels_ok = false;
             }
         });

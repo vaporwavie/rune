@@ -27,6 +27,7 @@ use crate::android::zip::{
 };
 use crate::android::{AndroidBuildArgs, AndroidCommand, HostOs};
 use crate::args::{Command, parse};
+use crate::config::strip_windows_verbatim;
 
 static COMPACT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -41,7 +42,7 @@ impl TempDir {
         ));
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(strip_windows_verbatim(fs::canonicalize(&dir).unwrap_or(dir)))
     }
 
     fn path(&self) -> &Path {
@@ -417,7 +418,7 @@ fn r8_args_aapt2_proguard_metadata_and_d8_fallback() {
     assert!(r8.contains(&OsString::from("--release")));
     let pg_confs: Vec<&OsString> = r8
         .windows(2)
-        .filter(|w| w[0] == OsString::from("--pg-conf"))
+        .filter(|w| w[0] == "--pg-conf")
         .map(|w| &w[1])
         .collect();
     assert_eq!(

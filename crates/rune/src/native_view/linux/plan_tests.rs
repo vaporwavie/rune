@@ -25,23 +25,25 @@ fn make_draw(
     inert: bool,
     occluders: Vec<Occluder>,
 ) -> NativeViewDraw {
-    NativeViewDraw {
-        id: NodeId(1),
-        view_id: slot.id(),
+    NativeViewDraw::from_parts(
+        NodeId(1),
+        slot.id(),
         rect,
         clip,
         radius,
-        continuous: false,
-        opacity: 1.0,
+        false,
+        1.0,
+        crate::NativeViewPlacement::Above,
         inert,
-        ignores_invert_colors: true,
+        true,
         occluders,
-        weak: slot.downgrade(),
-    }
+        slot.downgrade(),
+        None,
+    )
 }
 
 fn occ(rect: [f32; 4]) -> Occluder {
-    Occluder { rect, radii: [0.0; 4], alpha: 1.0, color: None }
+    Occluder::from_parts(rect, [0.0; 4], 1.0, None)
 }
 
 fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
@@ -457,9 +459,10 @@ fn wayland_hides_on_partial_clip_or_occluder_and_positions_logical_coords() {
         );
     }
 
-    // Non-modal occluder intersecting the view -> Hidden(Occluded).
+    // Non-modal occluder intersecting a second distinct slot -> Hidden(Occluded).
+    let occluded_slot = NativeView::new();
     let occluded = make_draw(
-        &slot,
+        &occluded_slot,
         [24.0, 48.0, 320.0, 160.0],
         None,
         0.0,

@@ -5,14 +5,16 @@ mod key;
 use std::rc::Rc;
 
 use rune::{
-    Direction, El, GridTrack, Icon, Key, KeyEvent, KeyHandler, StateAccess, TextStyle, Tx, col, el,
+    Direction, El, GridTrack, Icon, Key, KeyEvent, KeyHandler, StateAccess, TextStyle, Tx,
+    TxHandler, col, el,
 };
 
 use crate::{ButtonVariant, ControlSize, Kit, State};
 
-use super::entry::{PadKey, key_event_to_pad_key};
-use super::state::{NumberPadHoldConfig, NumberPadState};
-use super::{PadActionPlacement, PadAppearance};
+use super::{
+    NumberPadHoldConfig, NumberPadState, PadActionPlacement, PadAppearance, PadKey,
+    key_event_to_pad_key,
+};
 use key::build_key;
 
 /// Default press scale factor (`0.97`, matching a subtle tactile sink without shifting layout).
@@ -56,6 +58,7 @@ pub(super) struct RenderSpec {
     pub show_backspace: bool,
     pub action: Option<ActionSpec>,
     pub labels: KeyLabels,
+    pub focus_routed: bool,
     pub focusable_keys: bool,
     pub press_scale: f32,
     pub hold_config: NumberPadHoldConfig,
@@ -138,6 +141,7 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
         .role("group")
         .role_description_static("keypad")
         .label(spec.pad_label.clone())
+        .preserve_focus_on_press(spec.focus_routed)
         .child(main_grid);
 
     if !rows.extra_row.is_empty() {
@@ -168,6 +172,9 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
 
     if spec.pad_state == State::Disabled {
         return root.disabled(true);
+    }
+    if spec.focus_routed {
+        root = root.on_background_press(TxHandler::any(|tx| tx.live_only()));
     }
 
     let enabled_keys = collect_enabled_keys(&enabled_grid);

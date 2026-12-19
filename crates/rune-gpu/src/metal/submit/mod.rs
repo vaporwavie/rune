@@ -13,17 +13,22 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
-use objc2_quartz_core::CAMetalDrawable;
-use parking_lot::MutexGuard;
-use wgpu::custom::*;
+use rune_objc::metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
+use rune_objc::quartz_core::CAMetalDrawable;
+use rune_core::sync::MutexGuard;
+pub(in crate::metal) type BufferMapCallback = Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + 'static>;
+pub(in crate::metal) type BoxSubmittedWorkDoneCallback = Box<dyn FnOnce() + Send + 'static>;
+pub(in crate::metal) type BoxDeviceLostCallback = Box<dyn FnOnce(crate::types::DeviceLostReason, String) + Send + 'static>;
 
 use self::pace::PaceWaiter;
+use super::pool::{SubmitPool, SubmitSlots};
+use super::resource::ViewRaw;
 use super::{Obj, Shared};
 
+#[cfg(test)]
+pub(super) use self::encoders::MAX_IN_FLIGHT_CHUNK_CBS;
 pub(super) use self::encoders::blit_encoders_created;
-pub(super) use self::pace::{FrameEntry, IN_FLIGHT, PaceWake};
+pub(super) use self::pace::{DrainOutcome, FrameEntry, IN_FLIGHT, PaceWake};
 pub(super) use self::retire::shared_texture_waits;
 
 /// Emptied keep lists kept for the next encoders, so a steady frame allocates none.
@@ -53,8 +58,24 @@ fn trim_reused_vec<T>(vec: &mut Vec<T>, used: usize, small_streak: &mut u8) {
     }
 }
 
-const SLOT_PENDING: u64 = 0;
+pub(super) const SLOT_PENDING: u64 = 0;
 const SLOT_CANCELLED: u64 = u64::MAX;
+
+fn reclaim_submit_slot(
+    spare: &mut Option<crate::SubmitSlot>,
+    pool: Option<&SubmitPool>,
+    mut slot: crate::SubmitSlot,
+) {
+    let Some(atomic) = Arc::get_mut(&mut slot) else {
+        return;
+    };
+    *atomic.get_mut() = SLOT_PENDING;
+    if spare.is_none() {
+        *spare = Some(slot);
+    } else if let Some(pool) = pool {
+        pool.recycle_submit_slot(slot);
+    }
+}
 
 /// Per-shared-texture usage and per-encoder submission tracker stored on `TextureRaw::uses`.
 ///
@@ -69,7 +90,7 @@ pub(crate) struct TextureUses {
     /// Highest queue submission serial stamped on any `Keep` referencing this texture.
     last_submit: AtomicU64,
     /// Open (unsubmitted) encoder submission cells currently referencing this texture.
-    open_slots: parking_lot::Mutex<Vec<crate::SubmitSlot>>,
+    open_slots: rune_core::sync::Mutex<Vec<crate::SubmitSlot>>,
 }
 
 impl TextureUses {
@@ -77,7 +98,7 @@ impl TextureUses {
         Self {
             active: AtomicUsize::new(0),
             last_submit: AtomicU64::new(0),
-            open_slots: parking_lot::Mutex::new(Vec::new()),
+            open_slots: rune_core::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -204,7 +225,8 @@ const KEEP_RECENT: usize = 8;
 pub(super) struct Keep {
     objects: Vec<Arc<dyn Any + Send + Sync>>,
     texture_uses: Vec<Arc<TextureUses>>,
-    submit_slots: Vec<crate::SubmitSlot>,
+    submit_slots: SubmitSlots,
+    spare_slot: Option<crate::SubmitSlot>,
     recent_obj: [usize; KEEP_RECENT],
     recent_tex: [usize; KEEP_RECENT],
     recent_obj_next: u8,
@@ -219,7 +241,8 @@ impl Keep {
         Keep {
             objects: Vec::with_capacity(capacity),
             texture_uses: Vec::new(),
-            submit_slots: Vec::new(),
+            submit_slots: SubmitSlots::default(),
+            spare_slot: None,
             recent_obj: [0; KEEP_RECENT],
             recent_tex: [0; KEEP_RECENT],
             recent_obj_next: 0,
@@ -288,13 +311,22 @@ impl Keep {
         }
         self.record_tex(addr);
         if self.submit_slots.is_empty() {
-            self.submit_slots.push(Arc::new(AtomicU64::new(SLOT_PENDING)));
+            let slot = self
+                .spare_slot
+                .take()
+                .unwrap_or_else(|| Arc::new(AtomicU64::new(SLOT_PENDING)));
+            self.submit_slots.push(slot);
         }
-        uses.begin_use(&self.submit_slots[0]);
+        uses.begin_use(self.submit_slots.first().expect("submit_slots non-empty"));
         self.texture_uses.push(Arc::clone(uses));
     }
 
+    #[cfg(test)]
     pub(super) fn stamp_submit(&mut self, value: u64) {
+        self.stamp_submit_with_pool(value, None);
+    }
+
+    pub(super) fn stamp_submit_with_pool(&mut self, value: u64, pool: Option<&SubmitPool>) {
         if self.submitted {
             return;
         }
@@ -304,12 +336,13 @@ impl Keep {
         for uses in &self.texture_uses {
             uses.record_submit(value);
         }
-        for slot in self.submit_slots.drain(..) {
-            slot.store(value, Ordering::Release);
-        }
+        self.submit_slots.store_all(value);
         for uses in &self.texture_uses {
             uses.prune_closed_slots();
         }
+        let spare = &mut self.spare_slot;
+        self.submit_slots
+            .drain_each(|slot| reclaim_submit_slot(spare, pool, slot));
     }
 
     pub(super) fn texture_use_count(&self, uses: &Arc<TextureUses>) -> usize {
@@ -332,15 +365,15 @@ impl Keep {
     }
 
     pub(super) fn clear(&mut self) {
+        self.clear_with_pool(None);
+    }
+
+    pub(super) fn clear_with_pool(&mut self, pool: Option<&SubmitPool>) {
         self.clear_recent();
         let was_submitted = self.submitted;
         self.submitted = false;
         if !was_submitted {
-            for slot in self.submit_slots.drain(..) {
-                slot.store(SLOT_CANCELLED, Ordering::Release);
-            }
-        } else {
-            self.submit_slots.clear();
+            self.submit_slots.store_all(SLOT_CANCELLED);
         }
         for uses in self.texture_uses.drain(..) {
             if was_submitted {
@@ -349,18 +382,53 @@ impl Keep {
                 uses.cancel_unsubmitted_use();
             }
         }
-        self.objects.clear();
+        let spare = &mut self.spare_slot;
+        self.submit_slots.drain_each(|slot| {
+            if !was_submitted {
+                reclaim_submit_slot(spare, pool, slot);
+            }
+        });
+        if let Some(pool) = pool {
+            for item in self.objects.drain(..) {
+                if let Ok(view) = item.downcast::<ViewRaw>() {
+                    pool.recycle_view_raw(view);
+                }
+            }
+        } else {
+            self.objects.clear();
+        }
     }
 
     /// Empties the keep list and trims spike-bloated backing storage before returning it to
     /// `State::spare` (immediately above 2048 when `used <= cap / 4`, or after 4 consecutive
     /// small-use recycles above 512 so sustained medium frames do not thrash).
+    #[cfg(test)]
     pub(super) fn clear_for_reuse(&mut self) {
+        self.clear_for_reuse_with_pool(None);
+    }
+
+    pub(super) fn clear_for_reuse_with_pool(&mut self, pool: Option<&SubmitPool>) {
         let objects_used = self.objects.len();
         let textures_used = self.texture_uses.len();
-        self.clear();
+        self.clear_with_pool(pool);
         trim_reused_vec(&mut self.objects, objects_used, &mut self.objects_small_streak);
         trim_reused_vec(&mut self.texture_uses, textures_used, &mut self.texture_uses_small_streak);
+        self.submit_slots.trim_overflow();
+    }
+
+    pub(super) fn seed_slot(&mut self, slot: crate::SubmitSlot) {
+        if self.spare_slot.is_none() {
+            self.spare_slot = Some(slot);
+        }
+    }
+
+    pub(super) fn clear_spare_slot(&mut self) {
+        self.spare_slot = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn spare_slot_ptr(&self) -> Option<usize> {
+        self.spare_slot.as_ref().map(|s| Arc::as_ptr(s).addr())
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -392,23 +460,22 @@ impl Drop for Keep {
 pub(super) enum Callback {
     Map(BufferMapCallback),
     Done(BoxSubmittedWorkDoneCallback),
-    BlasCompact(Arc<super::ray_query::BlasRaw>, u64, BlasCompactCallback),
     /// The device's loss, heard before the callbacks of what failed.
-    Lost(BoxDeviceLostCallback, wgpu::DeviceLostReason, String),
+    Lost(BoxDeviceLostCallback, crate::types::DeviceLostReason, String),
 }
 
 /// A committed command buffer and the resources it references without retaining.
 pub(super) struct Pending {
     pub(super) value: u64,
-    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) cb: Obj<MTLCommandBuffer>,
     pub(super) keep: Keep,
-    pub(super) drawable: Option<Obj<dyn CAMetalDrawable>>,
+    pub(super) drawable: Option<Obj<CAMetalDrawable>>,
     pub(super) has_external_wait: bool,
 }
 
 /// A frame's command buffer waiting for `present` so `presentDrawable` lands on the same buffer.
 pub(super) struct Held {
-    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) cb: Obj<MTLCommandBuffer>,
     pub(super) value: u64,
     pub(super) keep: Keep,
     pub(super) has_external_wait: bool,
@@ -417,14 +484,15 @@ pub(super) struct Held {
 /// Lazy render-pass clears queued since the last submit, committed before `uploads` and any
 /// submitted command buffers, with no blit encoder.
 struct Clears {
-    cb: Obj<dyn MTLCommandBuffer>,
+    cb: Obj<MTLCommandBuffer>,
     keep: Keep,
+    pub(super) passes: u32,
 }
 
 /// Writes staged since the last submit, committed ahead of it.
 struct Uploads {
-    blit: Obj<dyn MTLBlitCommandEncoder>,
-    cb: Obj<dyn MTLCommandBuffer>,
+    blit: Obj<MTLBlitCommandEncoder>,
+    cb: Obj<MTLCommandBuffer>,
     keep: Keep,
 }
 
@@ -443,6 +511,9 @@ pub(crate) struct State {
     pub(super) callbacks: VecDeque<(u64, Callback)>,
     /// Callbacks popped from `callbacks` and currently executing outside the state lock.
     running: usize,
+    /// Thread currently owning the single-threaded callback dispatch loop and the serial of the
+    /// callback it is running, guarded by `Shared::state` alongside `callbacks`.
+    dispatch: Option<(std::thread::ThreadId, u64)>,
     pub(super) frames: VecDeque<FrameEntry>,
     pub(super) spare: Vec<Keep>,
     pace_thread: crate::pace_state::PaceThreadState<Arc<PaceWaiter>>,
@@ -455,6 +526,7 @@ impl State {
             && self.held.is_none()
             && self.callbacks.is_empty()
             && self.running == 0
+            && self.dispatch.is_none()
     }
 
     /// Reuses a pooled keep list or allocates one with `default_capacity`.
@@ -493,6 +565,18 @@ impl State {
         }
         (count, oldest)
     }
+
+    #[cfg(test)]
+    pub(super) fn clears_state(&self) -> Option<(usize, u32)> {
+        self.clears
+            .as_ref()
+            .map(|c| (std::ptr::from_ref::<MTLCommandBuffer>(&c.cb).addr(), c.passes))
+    }
+
+    #[cfg(test)]
+    pub(super) fn retire_values(&self) -> Vec<u64> {
+        self.retire.iter().map(|p| p.value).collect()
+    }
 }
 
 impl std::fmt::Debug for State {
@@ -514,17 +598,17 @@ fn value_retired(value: u64, retired: u64, signaled: u64, oldest_pending: Option
 /// `cb`'s error, when it ended with one: the device is lost, whatever the error, as in Dawn and
 /// WebGPU ("lose the device"). Work that failed, a buffer the GPU discarded while recovering from a
 /// hang included, didn't run, and a GPU that timed out on a queue ignores what it commits after.
-fn failed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<String> {
+fn failed(cb: &MTLCommandBuffer) -> Option<String> {
     if cb.status() != MTLCommandBufferStatus::Error {
         return None;
     }
     Some(cb.error().map_or_else(
         || "a Metal command buffer failed".to_owned(),
-        |e| e.localizedDescription().to_string(),
+        |e| super::error_string(Some(e)),
     ))
 }
 
-fn completed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
+fn completed(cb: &MTLCommandBuffer) -> bool {
     matches!(
         cb.status(),
         MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
@@ -536,28 +620,50 @@ impl Shared {
         self.state.lock()
     }
 
-    /// An empty keep list, reusing one a retired command buffer emptied.
+    /// An empty keep list, reusing one a retired command buffer emptied and seeding a pooled
+    /// `SubmitSlot` when available so shared-texture passes allocate zero slot cells.
     pub(super) fn keep_list(&self) -> Keep {
-        self.lock().take_keep(32)
+        let mut keep = self.lock().take_keep(32);
+        if keep.spare_slot.is_none()
+            && let Some(slot) = self.pool.take_submit_slot()
+        {
+            keep.seed_slot(slot);
+        }
+        keep
     }
 
     /// Empties `keep`, releasing what it held, trims spike-bloated capacities, and saves it for
     /// a later encoder.
     pub(super) fn recycle(&self, mut keep: Keep) {
-        keep.clear_for_reuse();
+        keep.clear_for_reuse_with_pool(Some(&self.pool));
         if keep.capacity() == 0 {
+            if let Some(slot) = keep.spare_slot.take() {
+                self.pool.recycle_submit_slot(slot);
+            }
             return;
         }
         let mut st = self.lock();
         if st.spare.len() < SPARE_KEEPS {
             st.spare.push(keep);
+        } else if let Some(slot) = keep.spare_slot.take() {
+            drop(st);
+            self.pool.recycle_submit_slot(slot);
+        }
+    }
+
+    /// Releases pooled steady-frame scratch and cached submit-slot cells on idle flush or drop.
+    pub(super) fn trim_submit_pool(&self) {
+        self.pool.trim();
+        let mut st = self.lock();
+        for keep in &mut st.spare {
+            keep.clear_spare_slot();
         }
     }
 
     /// Records an unknown device loss while holding `st`, releases the lock, and dispatches
     /// loss/pending callbacks when this call transitioned the device into lost state.
     fn fail_locked(&self, mut st: MutexGuard<'_, State>, message: &str) {
-        let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, message.to_owned());
+        let lost = self.record_lost(&mut st, crate::types::DeviceLostReason::Unknown, message.to_owned());
         drop(st);
         if lost {
             self.dispatch();
@@ -580,5 +686,6 @@ impl Drop for Shared {
         }
         self.wait_cbs_through(u64::MAX);
         self.retire_inner(true, true);
+        self.trim_submit_pool();
     }
 }

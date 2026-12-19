@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::num::NonZeroU8;
 use std::rc::Rc;
 
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::tok::{Family, TextStyle};
 
 use crate::{
@@ -199,8 +199,22 @@ impl TextMeasurer for GridMeasurer {
 
 #[test]
 fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
+    // Serialize snapshot reads with a poison-safe test lock and bracket `font_epoch()` with
+    // monotonic `full_faces::count()` checks so a concurrent process-wide `add_font` between the
+    // two reads can never skew the scoped epoch.
+    static FONT_EPOCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _epoch_lock = FONT_EPOCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _fonts_guard = crate::with_fonts(&[INTER], ("Inter", "ui-monospace"));
+    let scoped_epoch = || loop {
+        let before = crate::fonts::full_faces::count() as u64;
+        let ep = font_epoch();
+        let after = crate::fonts::full_faces::count() as u64;
+        if before == after {
+            return (ep & 0xFFFF_FFFF_0000_0000) | (ep.wrapping_sub(before) & 0xFFFF_FFFF);
+        }
+    };
     let global_sys_before = system_fonts_enabled();
-    let global_epoch_before = font_epoch();
+    let global_epoch_before = scoped_epoch();
 
     let mut a = TextSystem::with_config(
         FontConfig::new()
@@ -226,7 +240,7 @@ fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
     assert!(!a.system_fonts_allowed());
     assert!(!b.system_fonts_allowed());
     assert_eq!(system_fonts_enabled(), global_sys_before);
-    assert_eq!(font_epoch(), global_epoch_before);
+    assert_eq!(scoped_epoch(), global_epoch_before);
 
     // Distinct per-instance metadata.
     assert_eq!(a.families(), ("Inter", "ui-monospace"));
@@ -255,7 +269,7 @@ fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
     assert_eq!(b.families(), ("IBM Plex Mono", "IBM Plex Mono"));
     assert_eq!(b.emoji_family(), Some("MockEmojiB"));
     assert!(b.script_fallback(*b"Arab").is_empty());
-    assert_eq!(font_epoch(), global_epoch_before);
+    assert_eq!(scoped_epoch(), global_epoch_before);
 
     // `system_fonts(false)` keeps `ui-monospace` and unknown installed families on Inter only.
     let (wa_sans, _) = a.measure("iiii mmmm", style, 1.0);
@@ -271,7 +285,7 @@ fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
     let (wa_mono_i, _) = a.measure("iiii", style.mono(), 1.0);
     let (wa_mono_m, _) = a.measure("mmmm", style.mono(), 1.0);
     assert!((wa_mono_m - wa_mono_i).abs() < 0.05);
-    assert_eq!(font_epoch(), global_epoch_before);
+    assert_eq!(scoped_epoch(), global_epoch_before);
 
     // Isolated instances ignore global `choose_families` / `follow_chosen` / `follow_full_faces`.
     assert!(!a.follow_chosen());
@@ -462,10 +476,10 @@ fn custom_range_boxes_hard_break_newline_selection_has_positive_width() {
         assert_eq!(nl_only.len(), 1, "scale={scale}: expected 1 box for newline-only selection");
         let (bb, _, line_idx) = nl_only[0];
         assert_eq!(line_idx, 0);
-        assert_eq!(bb.x0, f64::from(10.0 * scale));
+        assert_eq!(bb.x0, (10.0 * scale));
         assert!(bb.x1 > bb.x0, "scale={scale}: expected positive width, got {bb:?}");
         assert_eq!(bb.y0, 0.0);
-        assert_eq!(bb.y1, f64::from(20.0 * scale));
+        assert_eq!(bb.y1, (20.0 * scale));
 
         // push_highlight_boxes must not drop the newline-only selection as w <= 0.0.
         let mut decos = Vec::new();
@@ -491,14 +505,14 @@ fn custom_range_boxes_hard_break_newline_selection_has_positive_width() {
         assert_eq!(across.len(), 2);
         assert_eq!(across[0].2, 0);
         assert_eq!(across[0].0.x0, 0.0);
-        assert!(across[0].0.x1 > f64::from(10.0 * scale));
+        assert!(across[0].0.x1 > (10.0 * scale));
         assert_eq!(across[1].2, 1);
-        assert_eq!((across[1].0.x0, across[1].0.x1), (0.0, f64::from(10.0 * scale)));
+        assert_eq!((across[1].0.x0, across[1].0.x1), (0.0, (10.0 * scale)));
 
         // Non-crossing selection (0..1) does not include newline advance.
         let before = layout.range_boxes_with_lines(0, 1);
         assert_eq!(before.len(), 1);
-        assert_eq!((before[0].0.x0, before[0].0.x1), (0.0, f64::from(10.0 * scale)));
+        assert_eq!((before[0].0.x0, before[0].0.x1), (0.0, (10.0 * scale)));
     }
 
     // Blank leading HardBreak line "\nb" selecting 0..1 emits a positive-width box at x = 0.
@@ -545,17 +559,17 @@ fn custom_range_boxes_mixed_bidi_keeps_disjoint_visual_runs_separate() {
             2,
             "scale={scale}: disjoint bidi selection must emit 2 boxes, got {boxes:?}"
         );
-        assert_eq!((boxes[0].0.x0, boxes[0].0.x1, boxes[0].2), (0.0, f64::from(20.0 * scale), 0));
+        assert_eq!((boxes[0].0.x0, boxes[0].0.x1, boxes[0].2), (0.0, (20.0 * scale), 0));
         assert_eq!(
             (boxes[1].0.x0, boxes[1].0.x1, boxes[1].2),
-            (f64::from(40.0 * scale), f64::from(60.0 * scale), 0)
+            ((40.0 * scale), (60.0 * scale), 0)
         );
 
         let mid = layout.range_boxes_with_lines(4, 6);
         assert_eq!(mid.len(), 1);
         assert_eq!(
             (mid[0].0.x0, mid[0].0.x1, mid[0].2),
-            (f64::from(20.0 * scale), f64::from(40.0 * scale), 0)
+            ((20.0 * scale), (40.0 * scale), 0)
         );
     }
 }
@@ -606,7 +620,7 @@ fn custom_range_boxes_rtl_hard_break_places_newline_at_logical_end_left_edge() {
         );
 
         let end_caret = layout.caret(4, Affinity::Downstream, 1.0);
-        assert_eq!(end_caret.x0, f64::from(80.0 * scale));
+        assert_eq!(end_caret.x0, (80.0 * scale));
 
         // Newline-only selection 4..5 extends leftward from the RTL logical end caret at x=80.
         let nl_only = layout.range_boxes_with_lines(4, 5);
@@ -614,14 +628,14 @@ fn custom_range_boxes_rtl_hard_break_places_newline_at_logical_end_left_edge() {
         let (bb, _, line_idx) = nl_only[0];
         assert_eq!(line_idx, 0);
         assert_eq!(bb.x1, end_caret.x0);
-        assert_eq!(bb.x0, f64::from(75.0 * scale));
+        assert_eq!(bb.x0, (75.0 * scale));
 
         // Selecting the full RTL line + HardBreak (0..5) extends left past x=80, not right past x=100.
         let full_line = layout.range_boxes_with_lines(0, 5);
         assert_eq!(full_line.len(), 1);
         assert_eq!(
             (full_line[0].0.x0, full_line[0].0.x1, full_line[0].2),
-            (f64::from(75.0 * scale), f64::from(100.0 * scale), 0)
+            ((75.0 * scale), (100.0 * scale), 0)
         );
 
         // Single-cluster RTL line with caret-directed progression also places HardBreak on the left.
@@ -648,7 +662,7 @@ fn custom_range_boxes_rtl_hard_break_places_newline_at_logical_end_left_edge() {
         assert_eq!(single_nl.len(), 1);
         assert_eq!(
             (single_nl[0].0.x0, single_nl[0].0.x1, single_nl[0].2),
-            (f64::from(85.0 * scale), f64::from(90.0 * scale), 0)
+            ((85.0 * scale), (90.0 * scale), 0)
         );
     }
 }
@@ -668,14 +682,14 @@ fn try_layout_custom_and_measure_with_decline_fixed_rtl_direction() {
     let mut input = crate::TextInput::plain("123", &[], style);
     input.dir = crate::TextDir::Fixed(crate::Flow::Rtl);
     assert!(
-        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0)
+        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, crate::Alignment::Start, true, 1.0)
             .is_none(),
         "fixed Direction::Rtl must fall back to Parley"
     );
 
     input.dir = crate::TextDir::Plaintext(Some(crate::Flow::Rtl));
     assert!(
-        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0)
+        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, crate::Alignment::Start, true, 1.0)
             .is_none(),
         "plaintext with RTL fallback and neutral text must fall back to Parley"
     );
@@ -684,7 +698,7 @@ fn try_layout_custom_and_measure_with_decline_fixed_rtl_direction() {
         input.dir = dir;
         assert!(
             matches!(
-                ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0),
+                ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, crate::Alignment::Start, true, 1.0),
                 Some(TextLayout::Custom(_))
             ),
             "{dir:?} must remain eligible for TextMeasurer"
@@ -752,7 +766,7 @@ fn try_layout_custom_rejects_unmasked_redacted_plaintext_and_allows_bullet_masks
             &input,
             TextWidth::MaxContent,
             PlainWrap::NoWrap,
-            parley::Alignment::Start,
+            crate::Alignment::Start,
             true,
             1.0,
         );
@@ -773,7 +787,7 @@ fn try_layout_custom_rejects_unmasked_redacted_plaintext_and_allows_bullet_masks
             &input,
             TextWidth::MaxContent,
             PlainWrap::NoWrap,
-            parley::Alignment::Start,
+            crate::Alignment::Start,
             true,
             1.0,
         );
@@ -783,4 +797,159 @@ fn try_layout_custom_rejects_unmasked_redacted_plaintext_and_allows_bullet_masks
         );
     }
     assert_eq!(seen.borrow().len(), 4);
+}
+
+#[test]
+#[allow(clippy::reversed_empty_ranges)]
+fn styled_decorations_custom_preserves_metrics_clamps_max_lines_and_clips_rows() {
+    use rune_core::color::Color;
+    let ts = TextSystem::default();
+    let (gm, _) = GridMeasurer::new(10.0, 20.0);
+    let req = TextMeasureRequest {
+        display: "abcd\nefgh\nijkl",
+        style: TextStyle::new(14.0, 400.0),
+        width: TextWidth::MaxContent,
+        wrap: PlainWrap::NoWrap,
+        align: PlainAlign::Start,
+        line_height_mode: LineHeightMode::Relative,
+        exact_lines: true,
+        tab_columns: NonZeroU8::new(4).unwrap(),
+        scale: 1.0,
+    };
+    let custom = CustomTextLayout::new(gm.layout(&req).unwrap(), 1.0);
+    let red = Color { r: 0.9, g: 0.1, b: 0.2, a: 1.0 };
+    let blue = Color { r: 0.1, g: 0.3, b: 0.9, a: 1.0 };
+
+    // Custom color, thickness, offset, and max_lines clamping across 3 lines.
+    let mut out = Vec::new();
+    let ul = crate::TextDecoration::underline(0..14).color(red).thickness(2.0).offset(3.0);
+    ts.styled_decorations_custom(&custom, 2, &[ul], Color::WHITE, 1.0, [5.0, 10.0], f32::NEG_INFINITY..f32::INFINITY, &mut out);
+    assert_eq!(out.len(), 2, "max_lines=2 must clamp line 2");
+    assert!(out.iter().all(|d| d.is_line() && d.color == red && (d.rect[3] - 2.0).abs() < 1e-3));
+    assert_eq!(out[0].line_index, 0);
+    assert_eq!(out[1].line_index, 1);
+    assert!((out[0].rect[0] - 5.0).abs() < 1e-3 && (out[0].rect[1] - 31.0).abs() < 1e-3);
+    assert!((out[1].rect[1] - 51.0).abs() < 1e-3);
+
+    // Line-1 overline lands at origin_y + line.top (not line 0), and rows band clips line 0 out.
+    let mut ov = Vec::new();
+    ts.styled_decorations_custom(
+        &custom,
+        0,
+        &[crate::TextDecoration::overline(0..9).color(blue)],
+        Color::WHITE,
+        1.0,
+        [0.0, 10.0],
+        21.0..39.0,
+        &mut ov,
+    );
+    assert_eq!(ov.len(), 1);
+    assert_eq!(ov[0].line_index, 1);
+    assert!(ov[0].is_line() && ov[0].color == blue);
+    assert!((ov[0].rect[1] - 30.0).abs() < 1e-3, "line-1 overline y must sit at origin_y + 20, got {}", ov[0].rect[1]);
+
+    // Empty, inverted, and zero-alpha decorations produce nothing.
+    let mut skipped = Vec::new();
+    ts.styled_decorations_custom(
+        &custom,
+        0,
+        &[
+            crate::TextDecoration::underline(2..2).color(red),
+            crate::TextDecoration::underline(6..2).color(red),
+            crate::TextDecoration::underline(0..4).color(Color::TRANSPARENT),
+        ],
+        Color::WHITE,
+        1.0,
+        [0.0, 0.0],
+        f32::NEG_INFINITY..f32::INFINITY,
+        &mut skipped,
+    );
+    assert!(skipped.is_empty());
+}
+
+#[test]
+fn custom_text_layout_leases_real_vec_capacity_on_layouts_gauge_and_releases_on_drop() {
+    use std::rc::Rc;
+
+    static TEST_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("test.custom_text_layout");
+
+    let build_measured = || {
+        let mut lines = Vec::with_capacity(8);
+        for row in 0..3usize {
+            let mut clusters = Vec::with_capacity(16);
+            let mut carets = Vec::with_capacity(17);
+            for col in 0..4usize {
+                let start = row * 5 + col;
+                clusters.push(VisualCluster { bytes: start..start + 1, x: (col as f32 * 8.0)..((col + 1) as f32 * 8.0) });
+                carets.push(CaretStop { byte: start, side: CaretSide::Downstream, x: col as f32 * 8.0 });
+            }
+            carets.push(CaretStop { byte: row * 5 + 4, side: CaretSide::Upstream, x: 32.0 });
+            lines.push(MeasuredLine {
+                bytes: (row * 5)..(row * 5 + 4),
+                end: if row < 2 { LineEnd::HardBreak } else { LineEnd::EndOfText },
+                top: row as f32 * 16.0,
+                height: 16.0,
+                baseline: row as f32 * 16.0 + 12.0,
+                advance: 32.0,
+                full_advance: 32.0,
+                clusters,
+                carets,
+            });
+        }
+        let expected = std::mem::size_of::<CustomTextLayout>()
+            + lines.capacity() * std::mem::size_of::<MeasuredLine>()
+            + lines
+                .iter()
+                .map(|l| {
+                    l.clusters.capacity() * std::mem::size_of::<VisualCluster>()
+                        + l.carets.capacity() * std::mem::size_of::<CaretStop>()
+                })
+                .sum::<usize>();
+        (MeasuredText { lines }, expected)
+    };
+
+    // Exact 0 -> expected -> expected (Rc::clone) -> 0 (last Rc drop) lifecycle on an isolated gauge.
+    let (measured_iso, expected) = build_measured();
+    assert!(expected > std::mem::size_of::<CustomTextLayout>());
+    assert_eq!(TEST_GAUGE.get(), 0);
+    let iso = Rc::new(CustomTextLayout::new_with_gauge(measured_iso, 2.0, &TEST_GAUGE));
+    assert!(iso.heap_bytes() > 0);
+    assert_eq!(
+        iso.heap_bytes(),
+        expected,
+        "CustomTextLayout must measure exact Vec capacities of lines, clusters, and carets",
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), expected as i64);
+    }
+    let iso_shared = Rc::clone(&iso);
+    assert_eq!(iso_shared.heap_bytes(), expected);
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), expected as i64, "Rc::clone must not double-count lease");
+    }
+    drop(iso_shared);
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), expected as i64, "lease stays active while one Rc remains");
+    }
+    drop(iso);
+    if procwatch::gauges_enabled() {
+        assert_eq!(TEST_GAUGE.get(), 0, "dropping final Rc must release exact lease bytes to 0");
+    }
+
+    // Verify `CustomTextLayout::new` routes to `rune.text.layouts` (`LAYOUTS_GAUGE`) and deep
+    // `Clone` leases the compacted clone's real capacity cleanly.
+    let (measured_live, live_expected) = build_measured();
+    let custom = Rc::new(CustomTextLayout::new(measured_live, 2.0));
+    assert!(custom.heap_bytes() > 0);
+    assert_eq!(custom.heap_bytes(), live_expected);
+    if procwatch::gauges_enabled() {
+        assert!(
+            crate::layout::cache::LAYOUTS_GAUGE.get() >= live_expected as i64,
+            "CustomTextLayout::new must lease its heap bytes on rune.text.layouts",
+        );
+    }
+    let deep_clone = (*custom).clone();
+    assert!(deep_clone.heap_bytes() > 0 && deep_clone.heap_bytes() <= live_expected);
+    drop(deep_clone);
+    drop(custom);
 }

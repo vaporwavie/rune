@@ -40,66 +40,8 @@ pub struct StreamEdge {
     pub accel: f32,
 }
 
-pub mod edge {
-    use super::StreamEdge;
-    pub const FEATHER: StreamEdge = StreamEdge {
-        name: "feather",
-        mask_max: 24.0,
-        floor: 0.0,
-        shrink: 300.0,
-        catch_up: 1.0,
-        duration: 1.0,
-        clip: true,
-        overflow: false,
-        word_fade: 0.10,
-        line_lag: true,
-        trail: 0.0,
-        accel: 0.0,
-    };
-    pub const FAST_FEATHER: StreamEdge = StreamEdge {
-        name: "fast-feather",
-        mask_max: 12.0,
-        floor: 6.0,
-        shrink: 4.0 * 60.0,
-        catch_up: 2.4,
-        duration: 0.55,
-        clip: true,
-        overflow: false,
-        word_fade: 0.18,
-        line_lag: true,
-        trail: 0.0,
-        accel: 0.0,
-    };
-    pub const NO_MASK: StreamEdge = StreamEdge {
-        name: "no-mask",
-        mask_max: 0.0,
-        floor: 0.0,
-        shrink: 28.0 * 60.0,
-        catch_up: 1.0,
-        duration: 1.0,
-        clip: false,
-        overflow: false,
-        word_fade: 0.0,
-        line_lag: true,
-        trail: 0.0,
-        accel: 0.0,
-    };
-    pub const WORD_FADE: StreamEdge = StreamEdge {
-        name: "word-fade",
-        mask_max: 0.0,
-        floor: 0.0,
-        shrink: 28.0 * 60.0,
-        catch_up: 1.0,
-        duration: 1.0,
-        clip: false,
-        overflow: false,
-        word_fade: 0.36,
-        line_lag: true,
-        trail: 0.0,
-        accel: 0.0,
-    };
-    pub const ALL: [StreamEdge; 4] = [FEATHER, FAST_FEATHER, NO_MASK, WORD_FADE];
-}
+#[path = "growth/edge.rs"]
+pub mod edge;
 
 /// `timeline.growth`: 0.32 s, bounce 0 (`row-growth.ts:6-14 @ 39eb86d`).
 pub const GROWTH: Spring = Spring::new(0.32, 0.0);
@@ -132,6 +74,7 @@ pub mod caps {
     pub const APPROACH_MIN: f32 = 3.0;
 }
 
+mod cadence;
 #[path = "growth/pace.rs"]
 mod pace_mod;
 
@@ -149,7 +92,7 @@ pub const SUBSTEP: f32 = 1.0 / 240.0;
 /// 144 or 165 Hz a frame would otherwise advance one substep or two, unevenly). At most a second.
 #[doc(hidden)]
 pub fn substeps(dt: f32) -> Substeps {
-    let dt = dt.clamp(0.0, 1.0);
+    let dt = if dt.is_finite() { dt.clamp(0.0, 1.0) } else { 0.0 };
     let whole = (dt / SUBSTEP + 1e-4).floor();
     let left = dt - whole * SUBSTEP;
     Substeps { whole: whole as u32, left: if left > 1e-6 { left } else { 0.0 } }
@@ -328,18 +271,23 @@ pub struct GrowTrack {
 const SETTLE: f32 = 1.0 / 16.0;
 const SETTLE_V: f32 = 1.5;
 
+fn with_safe_duration(spring: Spring, dur: f32) -> Spring {
+    Spring::try_new(dur, spring.bounce).unwrap_or(spring)
+}
+
 impl GrowTrack {
     pub fn settled(h: f32) -> GrowTrack {
+        let h = if h.is_finite() { h } else { 0.0 };
         GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, lift: Lift::None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, rest_age: 0.0, rested_at: None, was_moving: false, h_exact: f64::from(h) }
     }
 
-    #[inline]
-    pub(crate) fn exact_h(&self) -> f64 {
+    #[inline] #[doc(hidden)]
+    pub fn exact_h(&self) -> f64 {
         if self.h_exact as f32 == self.h { self.h_exact } else { f64::from(self.h) }
     }
 
-    #[inline]
-    pub(crate) fn set_exact_h(&mut self, h: f64) {
+    #[inline] #[doc(hidden)]
+    pub fn set_exact_h(&mut self, h: f64) {
         self.h_exact = h;
         self.h = h as f32;
     }
@@ -372,7 +320,35 @@ impl GrowTrack {
         remaining.abs() <= distance && self.v.abs() <= speed
     }
 
+    /// Move this fold's height coordinates by a change in its children's
+    /// unrevealed height. They own that motion; our spring keeps its distance
+    /// to the landing point and our contents keep their lift.
+    #[doc(hidden)]
+    pub fn shift_nested_height(&mut self, delta: f64) {
+        if !delta.is_finite() { return; }
+        // A child can shrink by more than the parent has revealed. Only
+        // the presented height (h minus the child's deficit) clamps at zero.
+        let shift = |h: f32| (f64::from(h) + delta) as f32;
+        let old_h = self.h;
+        self.set_exact_h(self.exact_h() + delta);
+        if let Motion::Fold { limit, .. } = &mut self.motion { *limit = shift(*limit); }
+        self.target = shift(self.target);
+        match &mut self.stage {
+            Stage::Free => {}
+            Stage::StopAt(at) | Stage::RideTo(at) => *at = shift(*at),
+        }
+        let dy = self.h - old_h;
+        match &mut self.lift {
+            Lift::None => {}
+            Lift::Riding { pinned } => *pinned += dy,
+            Lift::Easing { a, b } => *a -= *b * dy,
+        }
+    }
+
     pub fn retarget(&mut self, target: f32) {
+        if !target.is_finite() {
+            return;
+        }
         if (target - self.target).abs() > 1e-4 {
             let lift = self.lift();
             // `rest_age` counts only resting substeps (never active climb time): a word after a
@@ -525,21 +501,6 @@ impl GrowTrack {
     #[doc(hidden)]
     pub fn shut(&self) -> bool { matches!(self.motion, Motion::Fold { shut: true, .. }) }
 
-    /// Whether it climbs on a stream's pace.
-    #[doc(hidden)]
-    pub fn paced(&self) -> bool { matches!(self.pace, Pace::Climbing { .. }) }
-
-    /// Whether a finished streaming climb is handing off to a waiting zero-height row below it.
-    #[doc(hidden)]
-    pub fn superseded(&self) -> bool { matches!(self.pace, Pace::Climbing { superseded: true, .. }) }
-
-    #[doc(hidden)]
-    pub fn set_superseded(&mut self, superseded: bool) {
-        if let Pace::Climbing { superseded: s, .. } = &mut self.pace {
-            *s = !self.streaming && superseded;
-        }
-    }
-
     /// What a shut fold held has left: let go of its lift and of the shut flag that kept it.
     #[doc(hidden)]
     pub fn forget_folded(&mut self) {
@@ -607,7 +568,7 @@ impl GrowTrack {
             match &mut self.pace {
                 Pace::Rest => {
                     let restart = if self.h <= 1e-4 { pace::RESTART_DECAY } else { 0.0 };
-                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, quiet: 0.0, superseded: false };
+                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, quiet: 0.0, superseded: false, cadence: cadence::Cadence::Off };
                 }
                 Pace::Climbing { superseded, .. } => *superseded = false,
             }
@@ -633,9 +594,27 @@ impl GrowTrack {
     /// [`Self::step`] for `dt` seconds, at most a `SUBSTEP`.
     #[doc(hidden)]
     pub fn step_by(&mut self, dt: f32, spring: Spring, edge: &StreamEdge, carrying_tail: bool, superseded: bool) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        if !self.target.is_finite() {
+            self.target = if self.h.is_finite() { self.h } else { 0.0 };
+        }
+        if !self.h.is_finite() || !self.h_exact.is_finite() {
+            self.set_exact_h(f64::from(self.target));
+        }
+        if !self.v.is_finite() {
+            self.v = 0.0;
+        }
+        if !self.age.is_finite() || self.age < 0.0 {
+            self.age = 0.0;
+        }
         let prev_h = self.h;
         self.set_superseded(superseded);
-        let spring = spring.with_duration(spring.duration.max(self.duration) * edge.duration.max(0.05));
+        let snap = spring == Spring::NONE && edge.mask_max == 0.0 && !self.streaming;
+        let base_dur = if self.duration.is_finite() { spring.duration.max(self.duration) } else { spring.duration };
+        let dur_mul = if edge.duration.is_finite() { edge.duration.max(0.05) } else { 1.0 };
+        let spring = with_safe_duration(spring, base_dur * dur_mul);
         let aim = self.stage.aim(self.target);
         let (h64, aim64, target64) = (self.exact_h(), f64::from(aim), f64::from(self.target));
         let rem64 = aim64 - h64;
@@ -667,8 +646,8 @@ impl GrowTrack {
             self.stage = Stage::Free;
         } else if !self.stage.is_set() && self.at_rest(rem) {
             self.set_exact_h(target64);
-            self.v = 0.0;
-            self.a = 0.0;
+            (self.v, self.a) = (0.0, 0.0);
+            if snap { self.mask = 0.0; }
             // Time still passes while a paced row rests, so a word after a pause can tell the
             // pause from a steady stream's next word and cool the arrival-rate filter.
             self.decay_rest_step(dt);
@@ -683,7 +662,7 @@ impl GrowTrack {
             // `WHOLE_REACH` so long glides into spare room never lurch. Sample displacement from
             // `aim` and integrate in `f64` so large coordinates never stall short of `SETTLE`.
             let own = if matches!(self.stage, Stage::RideTo(_)) {
-                own.with_duration(own.duration.max(GROWTH.duration * (self.span / WHOLE_REACH).sqrt()))
+                with_safe_duration(own, own.duration.max(GROWTH.duration * (self.span / WHOLE_REACH).sqrt()))
             } else {
                 own
             };
@@ -694,11 +673,16 @@ impl GrowTrack {
             self.set_exact_h(if landed { aim64 } else { next64 });
             self.v = if landed { 0.0 } else { v };
             self.age += dt;
+        } else if snap {
+            // `Spring::NONE` + unfeathered edge lands in one step instead of ramping from `caps::START`.
+            self.set_exact_h(target64);
+            (self.v, self.mask, self.rest_age) = (0.0, 0.0, 0.0);
+            self.age += dt;
         } else if self.whole {
             // Content that arrived complete has nothing to read as it opens: one critically
             // damped glide on the spring, however far, which a pinned viewport follows.
             self.rest_age = 0.0;
-            let spring = spring.with_duration(spring.duration * (self.span / WHOLE_REACH).sqrt().max(1.0));
+            let spring = with_safe_duration(spring, spring.duration * (self.span / WHOLE_REACH).sqrt().max(1.0));
             let rem_t = target64 - h64;
             let (o, v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
             let next64 = target64 + f64::from(o);
@@ -717,7 +701,8 @@ impl GrowTrack {
             if self.streaming && rem > 0.0 && rem < caps::NEAR {
                 // Desktop's near-target slowdown, with its 0.65 px floor tapering over the last
                 // 4 points so the row settles instead of stopping dead.
-                cap = cap.min((0.085 * rem + 0.65 * (rem / 4.0).min(1.0)) * 60.0 * edge.catch_up);
+                let catch_up = if edge.catch_up.is_finite() { edge.catch_up.max(0.0) } else { 1.0 };
+                cap = cap.min((0.085 * rem + 0.65 * (rem / 4.0).min(1.0)) * 60.0 * catch_up);
             }
             // A cap that drops (near the target, carrying the tail) brakes at most MAX_DECEL, and
             // never faster than lets the row still stop exactly at its target.
@@ -726,7 +711,8 @@ impl GrowTrack {
             // The last points ease out exponentially, so a lagging row never arrives at speed.
             cap = cap.min(caps::APPROACH * rem.abs() + caps::APPROACH_MIN);
             let mut d = target64 + f64::from(o) - h64;
-            let lim = f64::from(cap * dt);
+            let lim = f64::from(cap.max(0.0) * dt);
+            let lim = if lim.is_finite() && lim >= 0.0 { lim } else { 0.0 };
             d = d.clamp(-lim, lim);
             // A growth bent toward a nearer target lands there instead of overshooting.
             let landed = (rem_t >= 0.0 && d >= rem_t) || (rem_t <= 0.0 && d <= rem_t);
@@ -795,7 +781,6 @@ impl GrowTrack {
                 self.pace = Pace::Rest;
                 self.rate = 0.0;
                 self.raw_rate = 0.0;
-                self.a = 0.0;
                 self.rest_age = 0.0;
                 self.rested_at = None;
             }
@@ -804,7 +789,12 @@ impl GrowTrack {
 }
 
 #[cfg(test)]
+mod cadence_tests;
+#[cfg(test)]
+mod nested_tests;
+#[cfg(test)]
+mod snap_tests;
+#[cfg(test)]
 mod tests;
-
 #[cfg(test)]
 mod walk;

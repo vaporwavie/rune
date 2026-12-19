@@ -383,7 +383,7 @@ fn orientation_change_surface_resize_hover_switch_and_embedded_reset_cleanly() {
 
 #[test]
 fn parse_visual_viewport_rejects_non_finite_overflow() {
-    let huge = serde_json::json!([0.0, 1e300, 1e300]);
+    let huge = rune_json::json!([0.0, 1e300, 1e300]);
     assert_eq!(super::super::platform_events::parse_visual_viewport(&huge), None);
 }
 
@@ -392,7 +392,7 @@ fn pinch_zoom_during_resizes_content_keeps_pre_keyboard_baseline_and_zero_inset(
     let mut kb = WebViewportKeyboard::default();
     kb.step(sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, false));
     kb.step(sample(390.0, 460.0, 460.0, Some([0.0, 460.0, 460.0]), true, true));
-    let pure_zoom = parse_web_visual_viewport(&serde_json::json!([0.0, 230.0, 460.0, 2.0]));
+    let pure_zoom = parse_web_visual_viewport(&rune_json::json!([0.0, 230.0, 460.0, 2.0]));
     assert_eq!(pure_zoom, None);
     let zoomed = kb.step(sample(390.0, 460.0, 460.0, pure_zoom.map(|v| v.band), true, true));
     assert!(zoomed.keyboard_resizes_viewport);
@@ -411,7 +411,7 @@ fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
     // unclamped bottom = 749.5): vh * scale = 349.5 * 2 = 699 >= layout_h - EPS -> None.
     for offset_top in [0.0, 100.0, 400.0] {
         assert_eq!(
-            parse_web_visual_viewport(&serde_json::json!([offset_top, offset_top + 349.5, 699.0, 2.0])),
+            parse_web_visual_viewport(&rune_json::json!([offset_top, offset_top + 349.5, 699.0, 2.0])),
             None,
             "pure 2x pinch-zoom at offsetTop={offset_top} must not report a keyboard",
         );
@@ -421,7 +421,7 @@ fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
     // exact keyboard_inset = 337 across offsetTop = 0, 200, and 350, with zoomed = true so
     // legacy canvas keyboardShift stays suppressed while zoomed.
     for offset_top in [0.0_f32, 200.0, 350.0] {
-        let zoomed_kb = parse_web_visual_viewport(&serde_json::json!([
+        let zoomed_kb = parse_web_visual_viewport(&rune_json::json!([
             offset_top,
             offset_top + 181.0,
             699.0,
@@ -429,7 +429,7 @@ fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
         ]));
         assert_eq!(
             zoomed_kb,
-            Some(WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true }),
+            Some(WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true, displaced: false }),
             "2x zoom + keyboard at offsetTop={offset_top} must resolve to [0, 362, 699]",
         );
         let applied = apply_web_viewport(
@@ -447,7 +447,7 @@ fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
     // Slight pinch-zoom (scale = 1.02) with vh = 362 at offsetTop = 24 reports unscaled_h = 369.24
     // (keyboard_inset = 329.76, pan-invariant).
     let slight_zoom =
-        parse_web_visual_viewport(&serde_json::json!([24.0, 386.0, 699.0, 1.02])).unwrap();
+        parse_web_visual_viewport(&rune_json::json!([24.0, 386.0, 699.0, 1.02])).unwrap();
     assert!(slight_zoom.zoomed);
     assert_eq!(slight_zoom.band[0], 0.0);
     assert!((slight_zoom.band[1] - 369.24).abs() < 0.01);
@@ -461,7 +461,7 @@ fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
     assert!((snap.get().keyboard_inset - 329.76).abs() < 0.02);
 
     // Dismissing the keyboard while still 2x pinch-zoomed clears keyboard_inset back to 0.
-    let pure_zoom = parse_web_visual_viewport(&serde_json::json!([0.0, 349.5, 699.0, 2.0]));
+    let pure_zoom = parse_web_visual_viewport(&rune_json::json!([0.0, 349.5, 699.0, 2.0]));
     assert_eq!(pure_zoom, None);
     let applied = apply_web_viewport(
         rt.core_mut(),
@@ -475,19 +475,19 @@ fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
 
     // Unzoomed 3-element payload still parses with zoomed = false; invalid/overflow scales reject.
     assert_eq!(
-        parse_web_visual_viewport(&serde_json::json!([24.0, 386.0, 699.0])),
-        Some(WebVisualViewport { band: [24.0, 386.0, 699.0], zoomed: false })
+        parse_web_visual_viewport(&rune_json::json!([24.0, 386.0, 699.0])),
+        Some(WebVisualViewport { band: [24.0, 386.0, 699.0], zoomed: false, displaced: false })
     );
     assert_eq!(
-        parse_web_visual_viewport(&serde_json::json!([0.0, 100.0, 699.0, 1e300])),
+        parse_web_visual_viewport(&rune_json::json!([0.0, 100.0, 699.0, 1e300])),
         None
     );
     assert_eq!(
-        parse_web_visual_viewport(&serde_json::json!([0.0, 100.0, 699.0, 0.0])),
+        parse_web_visual_viewport(&rune_json::json!([0.0, 100.0, 699.0, 0.0])),
         None
     );
     assert_eq!(
-        parse_web_visual_viewport(&serde_json::json!([0.0, 100.0, 699.0, -2.0])),
+        parse_web_visual_viewport(&rune_json::json!([0.0, 100.0, 699.0, -2.0])),
         None
     );
 }
@@ -547,9 +547,20 @@ fn resizes_content_keyboard_open_and_shrink_request_caret_follow_and_reveal_fiel
     assert!(!opened.has_visual_band);
     rt.frame(1.0 / 60.0);
     let y_after_open = rt.scroll_offset_f64("vp").unwrap().1;
+    let caret_open = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("lower"))
+        .and_then(|e| e.caret)
+        .expect("focused lower field caret rect after keyboard open");
+    assert!(caret_open[3] >= 14.0, "caret height must be non-trivial, got {caret_open:?}");
     assert!(
-        y_after_open > 80.0,
-        "focused lower field must scroll into view above 460 pt viewport, got y={y_after_open}"
+        caret_open[1] >= 0.0 && caret_open[1] + caret_open[3] <= 460.5,
+        "focused lower field caret {caret_open:?} must sit strictly inside 460 pt viewport above keyboard (y={y_after_open})"
+    );
+    assert!(
+        y_after_open >= f64::from(500.0 + caret_open[3] - 460.0) - 0.5,
+        "focused lower field caret must scroll to reveal its bottom above 460 pt viewport, got y={y_after_open} for caret={caret_open:?}"
     );
 
     // Emoji panel grows the `resizes-content` keyboard further (460 -> 410): must follow caret again.
@@ -562,6 +573,16 @@ fn resizes_content_keyboard_open_and_shrink_request_caret_follow_and_reveal_fiel
     assert!(emoji.caret_follow, "further resizes-content shrink must request caret_follow");
     rt.frame(1.0 / 60.0);
     let y_after_emoji = rt.scroll_offset_f64("vp").unwrap().1;
+    let caret_emoji = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("lower"))
+        .and_then(|e| e.caret)
+        .expect("focused lower field caret rect after emoji shrink");
+    assert!(
+        caret_emoji[1] >= 0.0 && caret_emoji[1] + caret_emoji[3] <= 410.5,
+        "focused lower field caret {caret_emoji:?} must sit strictly inside 410 pt viewport after emoji shrink (y={y_after_emoji})"
+    );
     assert!(
         y_after_emoji > y_after_open + 30.0,
         "emoji panel shrink must scroll caret further into view: {y_after_open} -> {y_after_emoji}"
@@ -714,4 +735,90 @@ fn subthreshold_repeat_desktop_resize_and_unfocused_or_retracting_overlay_skip_c
         sample(390.0, 699.0, 844.0, Some([0.0, 699.0, 699.0]), true, false),
     );
     assert!(!dismissed.caret_follow);
+}
+
+#[test]
+fn closed_keyboard_stuck_pan_marks_displaced_with_zero_inset_and_excludes_open_and_zoom() {
+    let mut kb = WebViewportKeyboard::default();
+
+    // Stuck positive pan after flicking the keyboard down (offsetTop = 337, vh = 699 -> [337, 1036, 699]).
+    let stuck_pos = parse_web_visual_viewport(&rune_json::json!([337.0, 1036.0, 699.0])).unwrap();
+    assert_eq!(
+        stuck_pos,
+        WebVisualViewport { band: [337.0, 699.0, 699.0], zoomed: false, displaced: true }
+    );
+    let pos_res = kb.step(sample(390.0, 699.0, 844.0, Some(stuck_pos.band), true, true));
+    assert_eq!(pos_res.keyboard_inset, 0.0);
+
+    // Extreme stuck positive pan where offsetTop >= layout_h still resolves as displaced with zero inset.
+    let stuck_extreme = parse_web_visual_viewport(&rune_json::json!([720.0, 1419.0, 699.0])).unwrap();
+    assert_eq!(
+        stuck_extreme,
+        WebVisualViewport { band: [0.0, 699.0, 699.0], zoomed: false, displaced: true }
+    );
+    let extreme_res = kb.step(sample(390.0, 699.0, 844.0, Some(stuck_extreme.band), true, true));
+    assert_eq!(extreme_res.keyboard_inset, 0.0);
+
+    // Negative top rubber-band overscroll (offsetTop = -40, vh = 699 -> [-40, 659, 699]) must NOT
+    // create a false bottom keyboard inset, and marks displaced = true.
+    let stuck_neg = parse_web_visual_viewport(&rune_json::json!([-40.0, 659.0, 699.0])).unwrap();
+    assert_eq!(
+        stuck_neg,
+        WebVisualViewport { band: [0.0, 699.0, 699.0], zoomed: false, displaced: true }
+    );
+    let neg_res = kb.step(sample(390.0, 699.0, 844.0, Some(stuck_neg.band), true, true));
+    assert_eq!(neg_res.keyboard_inset, 0.0);
+
+    // Aligned closed keyboard (offsetTop <= 0.5) is not displaced.
+    assert_eq!(
+        parse_web_visual_viewport(&rune_json::json!([0.0, 699.0, 699.0])),
+        Some(WebVisualViewport { band: [0.0, 699.0, 699.0], zoomed: false, displaced: false })
+    );
+    assert_eq!(
+        parse_web_visual_viewport(&rune_json::json!([0.4, 699.4, 699.0])),
+        Some(WebVisualViewport { band: [0.4, 699.0, 699.0], zoomed: false, displaced: false })
+    );
+
+    // Open keyboard at [337, 699, 699] (vh = 362) is NOT displaced; neither is pinch-zoom + keyboard.
+    assert_eq!(
+        parse_web_visual_viewport(&rune_json::json!([337.0, 699.0, 699.0])),
+        Some(WebVisualViewport { band: [337.0, 699.0, 699.0], zoomed: false, displaced: false })
+    );
+    assert_eq!(
+        parse_web_visual_viewport(&rune_json::json!([200.0, 381.0, 699.0, 2.0])),
+        Some(WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true, displaced: false })
+    );
+}
+
+#[test]
+fn pinch_scale_parser_coexists_with_mobile_keyboard_and_pure_zoom_pan() {
+    let mut kb = WebViewportKeyboard::default();
+
+    // Unpinched 3-element payload and null/invalid payloads default to pinch_scale 1.0.
+    assert_eq!(parse_web_pinch_scale(&rune_json::json!(null)), 1.0);
+    assert_eq!(parse_web_pinch_scale(&rune_json::json!([0.0, 699.0, 699.0])), 1.0);
+    assert_eq!(parse_web_pinch_scale(&rune_json::json!([0.0, 699.0, 699.0, 1.01])), 1.0);
+    assert_eq!(parse_web_pinch_scale(&rune_json::json!([0.0, 699.0, 699.0, -2.0])), 1.0);
+
+    // Pure pinch-zoom (2x) returns `None` from visual-band parsing (not a keyboard) while
+    // `parse_web_pinch_scale` still extracts 2.0 for crisp backing-store upscaling.
+    let pure_zoom_json = rune_json::json!([120.0, 469.5, 699.0, 2.0]);
+    assert_eq!(parse_web_visual_viewport(&pure_zoom_json), None);
+    assert_eq!(parse_web_pinch_scale(&pure_zoom_json), 2.0);
+    let pure_res = kb.step(sample(390.0, 699.0, 844.0, None, true, true));
+    assert_eq!(pure_res.keyboard_inset, 0.0);
+
+    // Pinch-zoom (2x) with an open mobile overlay keyboard reports BOTH keyboard_inset AND pinch scale.
+    let zoomed_kb_json = rune_json::json!([180.0, 361.0, 699.0, 2.0]);
+    let parsed_kb = parse_web_visual_viewport(&zoomed_kb_json).expect("zoomed keyboard band");
+    assert_eq!(parsed_kb, WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true, displaced: false });
+    assert_eq!(parse_web_pinch_scale(&zoomed_kb_json), 2.0);
+    let kb_res = kb.step(sample(390.0, 699.0, 844.0, Some(parsed_kb.band), true, true));
+    assert!((kb_res.keyboard_inset - 337.0).abs() < 0.01);
+
+    // Extreme scale clamps at MAX_PINCH_ZOOM while preserving finite math.
+    assert_eq!(
+        parse_web_pinch_scale(&rune_json::json!([0.0, 100.0, 699.0, 25.0])),
+        MAX_PINCH_ZOOM,
+    );
 }

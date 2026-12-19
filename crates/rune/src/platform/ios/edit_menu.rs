@@ -61,6 +61,7 @@ impl EditMenuActions {
 
     /// Extracts standard iOS edit-menu actions from a Rune text `PopupMenu` (returned by
     /// `RuntimeCore::take_text_menu`), suppressing Select All when `can_select_all` is false.
+    #[cfg(test)]
     pub(crate) fn from_popup_menu(menu: &PopupMenu, can_select_all: bool) -> Self {
         let mut bits = 0u32;
         if menu.find("cut").is_some_and(|i| i.is_enabled()) {
@@ -181,6 +182,7 @@ fn plan_edit_sections(
                     });
                 }
             }
+            _ => {}
         }
     }
     if !current.is_empty() {
@@ -228,6 +230,7 @@ impl EditMenuContent {
         }
     }
 
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) fn from_popup_menu(menu: &PopupMenu, can_select_all: bool) -> Self {
         match EditMenuPlan::from_popup_menu(menu, can_select_all) {
             Some(plan) => Self::Popup(Arc::new(plan)),

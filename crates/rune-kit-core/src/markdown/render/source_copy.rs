@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use rune_markdown::{Event, Options, Tag, TagEnd};
 
 enum SrcNode {
     List(Vec<SrcItem>),
@@ -44,7 +44,7 @@ fn push_node(stack: &mut [Frame], node: SrcNode) {
 /// exact item byte ranges (using the same `Options` and `list_interrupts` as `parser.rs`).
 fn parse_block_tree(src: &str) -> Vec<SrcNode> {
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let events = super::super::interrupt::list_interrupts(src, Parser::new_ext(src, opts).into_offset_iter());
+    let events = super::super::interrupt::list_interrupts(src, super::super::parser::parser_ext(src, opts).into_offset_iter());
     let mut stack = vec![Frame::Root(Vec::new())];
     let mut in_leaf: usize = 0;
     for (ev, range) in events {
@@ -146,9 +146,12 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
         }
         SrcNode::List(items) => {
             let mut touched: Option<(usize, usize)> = None;
+            let mut chunked_list = false;
             for t in sel.texts().iter().filter(|t| t.is_selected()) {
                 let rest = under_prefix(t.path(), prefix)?;
-                let idx = parse_prefixed_index(first_segment(rest), 'i')?;
+                let stripped = strip_chunk_prefix(rest);
+                chunked_list |= stripped.len() != rest.len();
+                let idx = parse_prefixed_index(first_segment(stripped), 'i')?;
                 touched = Some(touched.map_or((idx, idx), |(a, b)| (a.min(idx), b.max(idx))));
             }
             let (first, last) = touched?;
@@ -158,7 +161,7 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
             // Are all non-empty selectable texts belonging to touched items `first..=last` whole?
             let all_touched_whole = sel.texts().iter().filter(|t| {
                 under_prefix(t.path(), prefix)
-                    .and_then(|r| parse_prefixed_index(first_segment(r), 'i'))
+                    .and_then(|r| parse_prefixed_index(first_segment(strip_chunk_prefix(r)), 'i'))
                     .is_some_and(|idx| (first..=last).contains(&idx))
             }).all(|t| t.is_whole() || t.is_empty());
             if all_touched_whole {
@@ -172,7 +175,15 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
             // Partial selection within a single item: descend into a nested list or quote if
             // all selected texts live inside one child block of that item.
             if first == last {
-                let body_prefix = format!("{prefix}/i{first}/#1");
+                let body_prefix = if chunked_list {
+                    format!(
+                        "{prefix}/g{}/c{}/i{first}/#1",
+                        first / super::GROUP_BLOCKS,
+                        (first % super::GROUP_BLOCKS) / super::LEAF_SIZE,
+                    )
+                } else {
+                    format!("{prefix}/i{first}/#1")
+                };
                 let mut child_idx: Option<usize> = None;
                 for t in sel.texts().iter().filter(|t| t.is_selected()) {
                     let rest = under_prefix(t.path(), &body_prefix)?;
@@ -197,7 +208,7 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
 /// `starts`) that `sel` touches; when `sel` stays inside a single list block and covers one or
 /// more whole list items (top-level or nested), slices those items verbatim from `src`; returns
 /// `None` for partial intra-item selections so copying falls back to drawn text.
-fn strip_chunk_prefix(path: &str) -> &str {
+pub(super) fn strip_chunk_prefix(path: &str) -> &str {
     let Some((g, rest)) = path.split_once('/') else { return path };
     if parse_prefixed_index(g, 'g').is_none() {
         return path;
@@ -209,12 +220,32 @@ fn strip_chunk_prefix(path: &str) -> &str {
     tail
 }
 
-pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[String], chunked: bool, sel: &rune::TextSelection) -> Option<String> {
+#[inline]
+fn strip_window_prefix(path: &str, windowed: bool) -> &str {
+    if windowed {
+        path.strip_prefix("vblocks/").unwrap_or(path)
+    } else {
+        path
+    }
+}
+
+pub(in crate::markdown) fn source_copy(
+    src: &str,
+    starts: &[usize],
+    names: &[String],
+    chunked: bool,
+    windowed: bool,
+    sel: &rune::TextSelection,
+) -> Option<String> {
     // The longest key that is the path or its first segments: an app's key may hold a `/`.
     let block_of = |path: &str| {
+        let path = strip_window_prefix(path, windowed);
         if chunked {
             let rel = strip_chunk_prefix(path);
             return parse_prefixed_index(first_segment(rel), 'b').filter(|&b| b < starts.len());
+        }
+        if windowed && names.is_empty() {
+            return parse_prefixed_index(first_segment(path), 'b').filter(|&b| b < starts.len());
         }
         names.iter().enumerate()
             .filter(|(_, k)| path == k.as_str() || path.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('/')))
@@ -228,19 +259,29 @@ pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[Str
     let (first, last) = touched?;
     if first == last && !sel.texts().iter().filter(|t| block_of(t.path()) == Some(first)).all(|t| t.is_whole() || t.is_empty()) {
         let owned_prefix;
-        let prefix = if chunked {
+        let base_prefix = if chunked {
             owned_prefix = format!(
                 "g{}/c{}/b{first}",
                 first / super::GROUP_BLOCKS,
                 (first % super::GROUP_BLOCKS) / super::LEAF_SIZE,
             );
             owned_prefix.as_str()
+        } else if windowed {
+            let block_key = names.get(first).map_or_else(|| format!("b{first}"), Clone::clone);
+            let direct = format!("vblocks/{block_key}");
+            let padded = format!("{direct}/#0");
+            owned_prefix = if sel.texts().iter().filter(|t| t.is_selected()).all(|t| under_prefix(t.path(), &padded).is_some()) {
+                padded
+            } else {
+                direct
+            };
+            owned_prefix.as_str()
         } else {
             names.get(first)?.as_str()
         };
         // Fast path: only parse block source when selected texts sit under a list item (`i<n>`).
         let in_list = sel.texts().iter().filter(|t| t.is_selected()).any(|t| {
-            under_prefix(t.path(), prefix)
+            under_prefix(t.path(), base_prefix)
                 .is_some_and(|r| r.split('/').any(|seg| parse_prefixed_index(seg, 'i').is_some()))
         });
         if !in_list {
@@ -251,7 +292,7 @@ pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[Str
         let block_src = src.get(start..end)?;
         let tree = parse_block_tree(block_src);
         let root = tree.first()?;
-        return slice_within_node(block_src, root, prefix, sel);
+        return slice_within_node(block_src, root, base_prefix, sel);
     }
     if (first == 0 && last + 1 >= starts.len()) || sel.texts().iter().all(|t| t.is_whole() || t.is_empty()) {
         return Some(src.to_owned());

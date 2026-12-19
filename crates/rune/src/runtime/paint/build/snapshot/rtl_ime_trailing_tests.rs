@@ -497,11 +497,11 @@ fn ime_composition_custom_layout_exact_widths_clip_culling_and_element_info() {
 }
 
 #[test]
-fn parley_ime_composition_keeps_1pt_inset_and_matches_live_paint() {
+fn engine_ime_composition_keeps_1pt_inset_and_matches_live_paint() {
     fn view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
         col().size(240.0, 60.0).child(
             text_input(edit, TextStyle::new(14.0, 400.0))
-                .key("parley_comp")
+                .key("engine_comp")
                 .single_line()
                 .size(200.0, 32.0)
                 .color(Color::WHITE)
@@ -517,8 +517,8 @@ fn parley_ime_composition_keeps_1pt_inset_and_matches_live_paint() {
         vec![Clause::new(0..5), Clause::new(5..11).target()],
     )).submit);
 
-    let parley_text = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
-    let mut rt = Runtime::with_text(edit, view, (240.0, 60.0), Env::new(true, 1.0), parley_text);
+    let engine_text = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
+    let mut rt = Runtime::with_text(edit, view, (240.0, 60.0), Env::new(true, 1.0), engine_text);
     rt.window_focus(true);
     let out = rt.frame_snapshot(0.0);
     assert_balanced(&out.snapshot);
@@ -529,7 +529,7 @@ fn parley_ime_composition_keeps_1pt_inset_and_matches_live_paint() {
         .iter()
         .filter_map(|c| match c {
             PaintCommand::Fill { key: Some(k), role: "composition", shape, .. }
-                if k.as_ref() == "parley_comp" =>
+                if k.as_ref() == "engine_comp" =>
             {
                 Some(shape.rect)
             }
@@ -708,7 +708,10 @@ fn trailing_on_last_line_works_under_custom_text_measurer() {
 
     // 7. Narrowing `fit_msg` from 100pt to 60pt wraps "0123456789ab" into 2 full 60pt lines
     //    (60 + 8 + 40 > 60) and transitions trailing child cleanly onto a new line below.
-    rt.update(|s, _| s.width = 60.0);
+    rt.update(|s, tx| {
+        s.width = 60.0;
+        tx.instant();
+    });
     rt.frame(1.0 / 60.0);
     let els_narrow = rt.elements();
     let fit_msg2 = find_el(&els_narrow, "fit_msg").rect;

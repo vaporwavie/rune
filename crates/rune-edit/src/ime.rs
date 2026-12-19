@@ -1,9 +1,8 @@
 //! Input method events: what the platform's input method (dead keys, CJK, the emoji picker,
 //! dictation) composes, for the focused `text_input` or an app's own editor (`App::on_ime`);
 //! and a field's [`Composition`], stepped by those events.
+use std::borrow::Cow;
 use std::ops::Range;
-
-use zeroize::Zeroize;
 
 use rune_core::machine::Effects;
 
@@ -33,7 +32,7 @@ pub enum Ime {
 impl Drop for Ime {
     fn drop(&mut self) {
         match self {
-            Self::Preedit(text, ..) | Self::Commit(text) => text.zeroize(),
+            Self::Preedit(text, ..) | Self::Commit(text) => crate::wipe(text),
             Self::Select(_) | Self::Enabled | Self::Disabled => {}
         }
     }
@@ -68,16 +67,21 @@ impl Clause {
     }
 }
 
-/// A field's text around its selection, which the platform's input method reads to convert
-/// committed text again (reconversion) and to convert with the context around the caret
-/// (Windows' document feed). One paragraph, at most a KiB either side of the selection.
-#[doc(hidden)]
+/// A focused field's text window around its selection, exposed to platform input methods for
+/// reconversion and context-aware conversion (such as Windows' document feed and macOS
+/// reconversion).
+///
+/// Always retains the entire active selection (which may span multiple paragraphs), plus up to
+/// 1 KiB of surrounding context on each side clamped to paragraph boundaries (`'\n'`) when
+/// produced by `Runtime::ime_text` (or a multi-line byte-budgeted window on hosts that request
+/// cross-paragraph context).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImeText {
+    /// Context window around the selection.
     pub text: String,
-    /// Where `text` starts in the field's text, in bytes.
+    /// Byte offset where `text` starts in the field's full text.
     pub start: usize,
-    /// The selection, a byte range of `text`.
+    /// Active selection as a byte range within `text`.
     pub selection: Range<usize>,
 }
 
@@ -86,11 +90,13 @@ impl ImeText {
         Self { text: t[start..end].to_owned(), start, selection: a - start..b - start }
     }
 
-    /// The word (UAX #29) around byte `at` of `text`, for reconversion with no selection.
-    #[doc(hidden)]
+    /// Returns the UAX #29 word byte range within [`Self::text`] containing byte `at`, or
+    /// `at..at` when `at` does not fall inside a non-whitespace word (for reconversion with an
+    /// empty selection).
     pub fn word_at(&self, at: usize) -> Range<usize> {
-        use unicode_segmentation::UnicodeSegmentation;
-        self.text.split_word_bound_indices().map(|(i, w)| i..i + w.len()).find(|r| r.start <= at && at < r.end && !self.text[r.clone()].trim().is_empty())
+        rune_text_types::segmenter::split_word_bound_indices(&self.text)
+            .map(|(i, w)| i..i + w.len())
+            .find(|r| r.start <= at && at < r.end && !self.text[r.clone()].trim().is_empty())
             .unwrap_or(at..at)
     }
 }
@@ -132,14 +138,25 @@ pub(super) enum Event<'a> {
 
 /// What a composition step asks of its field.
 #[derive(Debug, PartialEq)]
-pub(super) enum Effect {
-    /// Insert the committed text at the caret.
-    Commit(String),
+pub(super) enum Effect<'a> {
+    /// Insert the committed text at the caret (`Borrowed` from `Ime::Commit`, `Owned` on `Finish`).
+    Commit(Cow<'a, str>),
     /// Select this byte range of the text, for the input method to convert again.
     Select(Range<usize>),
 }
 
 impl Composition {
+    /// Wipes any active preedit buffer in place and returns to `Idle` without routing through
+    /// `ime::step`, so `TextEdit::drop` never pulls the full IME state machine into binaries that
+    /// never construct editable fields.
+    #[inline]
+    pub(super) fn clear_for_drop(&mut self) {
+        if let Self::Composing(state) = self {
+            crate::wipe(&mut state.text);
+            *self = Self::Idle;
+        }
+    }
+
     pub(super) fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
         match self {
             Composition::Idle => None,
@@ -218,7 +235,7 @@ impl Composition {
 }
 
 /// Steps `composition`.
-pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<Effect> {
+pub(super) fn step<'a>(composition: &mut Composition, event: Event<'a>) -> Effects<Effect<'a>> {
     let previous = std::mem::take(composition);
     match (previous, event) {
         (mut old, Event::Ime(Ime::Preedit(text, cursor, clauses))) => {
@@ -248,7 +265,7 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
         }
         (mut old, Event::Ime(Ime::Commit(text))) => {
             wipe(&mut old);
-            Effects::one(Effect::Commit(text.clone()))
+            Effects::one(Effect::Commit(Cow::Borrowed(text.as_str())))
         }
         (Composition::Idle, Event::Ime(Ime::Select(range))) => {
             Effects::one(Effect::Select(range.clone()))
@@ -262,7 +279,7 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
             *composition = old;
             Effects::none()
         }
-        (Composition::Composing(state), Event::Finish) => Effects::one(Effect::Commit(state.text)),
+        (Composition::Composing(state), Event::Finish) => Effects::one(Effect::Commit(Cow::Owned(state.text))),
         (Composition::Idle, Event::Finish) => Effects::none(),
         (mut old, Event::Cancel) => {
             wipe(&mut old);
@@ -273,9 +290,12 @@ pub(super) fn step(composition: &mut Composition, event: Event<'_>) -> Effects<E
 
 fn wipe(composition: &mut Composition) {
     if let Composition::Composing(state) = composition {
-        state.text.zeroize();
+        crate::wipe(&mut state.text);
     }
 }
+
+/// Maximum bytes of context returned on each side of the selection by [`TextEdit::ime_text`].
+pub(super) const IME_TEXT_CONTEXT_BYTES: usize = 1024;
 
 /// Default UTF-8 byte budget for a multi-line platform IME window (4 KiB).
 #[doc(hidden)]
@@ -380,13 +400,17 @@ impl crate::TextEdit {
     /// document feed); none for a secret or mid-composition.
     #[doc(hidden)]
     pub fn ime_text(&self) -> Option<ImeText> {
-        if self.secure || self.is_composing() { return None; }
+        if self.secure || self.is_composing() {
+            return None;
+        }
         let (a, b) = self.range();
         let t = &self.text;
-        let mut start = t[..a].rfind('\n').map_or(0, |i| i + 1).max(a.saturating_sub(1024));
-        while !t.is_char_boundary(start) { start += 1; }
-        let mut end = t[b..].find('\n').map_or(t.len(), |i| b + i).min(b + 1024);
-        while !t.is_char_boundary(end) { end -= 1; }
+        // Clamp to the 1 KiB context window on UTF-8 boundaries before searching for LF so long
+        // paragraphs scan at most 1 KiB on each side while preserving exact boundary behavior.
+        let lo = t.ceil_char_boundary(a.saturating_sub(IME_TEXT_CONTEXT_BYTES));
+        let start = t[lo..a].rfind('\n').map_or(lo, |i| lo + i + 1);
+        let hi = t.floor_char_boundary(b.saturating_add(IME_TEXT_CONTEXT_BYTES).min(t.len()));
+        let end = t[b..hi].find('\n').map_or(hi, |i| b + i);
         Some(ImeText::slice(t, start, end, a, b))
     }
 
@@ -404,9 +428,11 @@ impl crate::TextEdit {
         if self.secure { self.cancel_composition(); return false; }
         let mut finished = false;
         for effect in step(&mut self.composition, Event::Finish) {
-            if let Effect::Commit(mut s) = effect {
+            if let Effect::Commit(s) = effect {
                 self.commit_composed(&s);
-                s.zeroize();
+                if let Cow::Owned(mut owned) = s {
+                    crate::wipe(&mut owned);
+                }
                 finished = true;
             }
         }

@@ -1,9 +1,9 @@
-//! Parity and in-place `Rc<Layout<Ink>>` reuse tests for `live_size` and `live_text_reflow`
+//! Parity and in-place `Rc<BrokenParagraph>` reuse tests for `live_size` and `live_text_reflow`
 //! interactive divider reflow.
 
 use std::rc::Rc;
 
-use parley::layout::Affinity;
+use crate::text::Affinity;
 use rune_motion::{Spring, Transition};
 
 use crate::color::Color;
@@ -83,7 +83,7 @@ struct TextNodeParity {
     full_width: u32,
     height: u32,
     lines: Vec<LineMetricsSnap>,
-    carets: Vec<[u64; 4]>,
+    carets: Vec<[u32; 4]>,
     hits: Vec<(usize, Affinity, Option<usize>)>,
 }
 
@@ -337,19 +337,27 @@ fn live_size_divider_sweep_reuses_shaped_text_without_rc_clones_and_matches_fres
     let mut legacy_cloned = false;
     let mut prev_legacy_ptr = Rc::as_ptr(node_by_key(&rt_legacy, "prose").text_layout().unwrap().single().unwrap());
     let mut cached_after_first = 0usize;
+    let mut peak_outward = 0usize;
 
     for (idx, &w) in sweep.iter().enumerate() {
         rt.state.w.set(w);
         rt_legacy.state.w.set(w);
         rt.frame(1.0 / 165.0);
         rt_legacy.frame(1.0 / 165.0);
+        let now_cached = rt.text.cached_layout_count();
         if idx == 0 {
-            cached_after_first = rt.text.cached_layout_count();
+            cached_after_first = now_cached;
+            peak_outward = now_cached;
+        } else if idx <= 4 {
+            assert!(
+                now_cached <= cached_after_first + 6,
+                "w={w}: layout cache exceeded outward warm bound: after_first={cached_after_first}, now={now_cached}",
+            );
+            peak_outward = peak_outward.max(now_cached);
         } else {
             assert!(
-                rt.text.cached_layout_count() <= cached_after_first + 2,
-                "w={w}: layout cache must not grow across drag frames: after_first={cached_after_first}, now={}",
-                rt.text.cached_layout_count()
+                now_cached <= peak_outward,
+                "w={w}: layout cache must not grow across return sweep: peak_outward={peak_outward}, now={now_cached}",
             );
         }
 

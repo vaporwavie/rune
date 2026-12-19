@@ -1,11 +1,14 @@
 //! Dispatch browser DOM events and commit activation-sensitive input inside its handler.
 
+use crate::platform::web::app::WebAppExt as _;
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::sync::Arc;
 
-use winit::keyboard::ModifiersState;
-use winit::window::Window;
+use rune_window::keyboard::ModifiersState;
+use rune_window::window::Window;
 
-use super::{hide_menu, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
+use super::{hide_menu, sync_field_copy, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
 use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, Running, file_dialog, hover_none};
 use crate::platform::web_math::{self, platform_events::PrimaryPointer};
 
@@ -21,12 +24,13 @@ const FAST_SCROLL: u8 = 8;
 const FAST_TOUCH_HANDLE_DRAG: u8 = 9;
 const FAST_TOUCH_HOLD_CONFIRM: u8 = 10;
 
-/// Stack-parsed `viewport` snapshot emitted by `platform.js`, bypassing `serde_json::Value`
+/// Stack-parsed `viewport` snapshot emitted by `platform.js`, bypassing `rune_json::Value`
 /// tree allocations on high-frequency `visualViewport` resize/scroll bursts.
 pub(super) struct FastViewport {
     h: f32,
     insets: [f32; 4],
     visual: Option<web_math::viewport_keyboard::WebVisualViewport>,
+    pinch_scale: f32,
 }
 
 fn parse_opt_nonneg_f32(token: &str) -> Option<f32> {
@@ -39,7 +43,7 @@ fn parse_opt_nonneg_f32(token: &str) -> Option<f32> {
 
 /// Parses `platform.js`'s canonical `{"kind":"viewport","h":...,"insets":[...],"visual":...}`
 /// payload directly off `raw` without heap allocations; returns `None` to fall back to
-/// `serde_json` on any unexpected shape.
+/// `rune_json` on any unexpected shape.
 pub(super) fn parse_fast_viewport(raw: &str) -> Option<FastViewport> {
     let rest = raw.strip_prefix(r#"{"kind":"viewport","h":"#)?;
     let (h_str, rest) = rest.split_once(r#","insets":["#)?;
@@ -54,8 +58,8 @@ pub(super) fn parse_fast_viewport(raw: &str) -> Option<FastViewport> {
         return None;
     }
     let visual_str = rest.strip_suffix('}')?;
-    let visual = if visual_str == "null" {
-        None
+    let (visual, pinch_scale) = if visual_str == "null" {
+        (None, 1.0)
     } else {
         let inner = visual_str.strip_prefix('[')?.strip_suffix(']')?;
         let mut vp = inner.split(',');
@@ -69,9 +73,12 @@ pub(super) fn parse_fast_viewport(raw: &str) -> Option<FastViewport> {
         if vp.next().is_some() {
             return None;
         }
-        web_math::viewport_keyboard::resolve_scaled_visual_viewport(top, bottom, layout_h, scale)
+        (
+            web_math::viewport_keyboard::resolve_scaled_visual_viewport(top, bottom, layout_h, scale),
+            web_math::viewport_keyboard::sanitize_pinch_scale(scale),
+        )
     };
-    Some(FastViewport { h, insets, visual })
+    Some(FastViewport { h, insets, visual, pinch_scale })
 }
 
 impl Running {
@@ -80,49 +87,78 @@ impl Running {
         insets: [f32; 4],
         h: f32,
         parsed: Option<web_math::viewport_keyboard::WebVisualViewport>,
+        pinch_scale: f32,
         window: &Arc<Window>,
     ) -> bool {
         let visual_moved = self.input.visual_viewport != parsed;
         self.input.visual_viewport = parsed;
-        let (phys, scale) = (window.inner_size(), (window.scale_factor() as f32).max(1e-3));
+        let pinch_scale = web_math::viewport_keyboard::sanitize_pinch_scale(pinch_scale);
+        let pinch_moved = pinch_scale != self.input.pinch_scale;
+        self.input.pinch_scale = pinch_scale;
+        let (phys, scale) = (window.inner_size(), self.current_device_scale(window));
         let text_focused = self.app.rt().web_has_text_proxy_focus();
         let applied = web_math::viewport_keyboard::apply_web_viewport(self.app.rt_mut(), &mut self.input.viewport_kb, web_math::viewport_keyboard::WebViewportSample {
             layout_w: phys.width as f32 / scale, layout_h: phys.height as f32 / scale, large_h: h,
             visual: parsed.map(|v| v.band), embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
         });
         let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
-        if !insets_moved && !moved {
-            if !visual_moved && !applied.needs_frame { return false; }
-            if applied.needs_frame || text_focused { return true; }
-            let bridge_band = parsed.filter(|v| !v.zoomed).map(|v| v.band);
-            let app_handles_keyboard = self.app.rt().keyboard_inset_read();
-            if bridge_band != self.input.visual_viewport_sent
-                || self.input.app_handles_keyboard_sent != app_handles_keyboard
-            {
-                self.input.visual_viewport_sent = bridge_band;
-                self.input.app_handles_keyboard_sent = app_handles_keyboard;
-                let [top, bottom, layout_h] = bridge_band.unwrap_or([0.0; 3]);
-                sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
+        if moved {
+            self.resize_surface(window, phys, scale);
+            self.app.rt_mut().invalidate();
+            return true;
+        }
+        let mut pinch_resized = false;
+        if pinch_moved && self.pinch_zoom_eligible() {
+            pinch_resized = self.resize_surface_changed(window, phys, scale);
+            if pinch_resized {
+                self.frame_touch.mark_full();
+                self.app.rt_mut().invalidate();
+                if self.shared.is_visible() && !self.raf_wake.is_occluded() {
+                    self.frame_cap.arm_urgent();
+                    self.resize_redraw.resized();
+                } else {
+                    self.note_covered_dirty();
+                }
             }
+        }
+        if insets_moved {
+            self.app.rt_mut().invalidate();
+            return true;
+        }
+        if !visual_moved && !applied.needs_frame {
             return false;
         }
-        if moved { self.resize_surface(window, phys, scale); }
-        self.app.rt_mut().invalidate();
-        true
+        let displaced_unzoomed = parsed.is_some_and(|v| !v.zoomed && v.displaced);
+        if !displaced_unzoomed && (applied.needs_frame || text_focused) {
+            return !pinch_resized;
+        }
+        let bridge_visual = parsed.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
+        let app_handles_keyboard = self.app.rt().keyboard_inset_read();
+        if bridge_visual != self.input.visual_viewport_sent
+            || self.input.app_handles_keyboard_sent != app_handles_keyboard
+        {
+            self.input.visual_viewport_sent = bridge_visual;
+            self.input.app_handles_keyboard_sent = app_handles_keyboard;
+            let ([top, bottom, layout_h], displaced) = bridge_visual.unwrap_or(([0.0; 3], false));
+            sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard, displaced);
+        }
+        !pinch_resized && (applied.needs_frame || text_focused)
     }
 
-    fn apply_viewport(&mut self, event: &serde_json::Value, window: &Arc<Window>) -> bool {
+    fn apply_viewport(&mut self, event: &rune_json::Value, window: &Arc<Window>) -> bool {
         let insets = std::array::from_fn(|i| event["insets"][i].as_f64().unwrap_or(0.0).max(0.0) as f32);
         let h = event["h"].as_f64().unwrap_or(0.0).max(0.0) as f32;
         let parsed = web_math::viewport_keyboard::parse_web_visual_viewport(&event["visual"]);
-        self.apply_viewport_values(insets, h, parsed, window)
+        let pinch_scale = web_math::viewport_keyboard::parse_web_pinch_scale(&event["visual"]);
+        self.apply_viewport_values(insets, h, parsed, pinch_scale, window)
     }
 
-    /// Dispatches a stack-parsed `viewport` event without `serde_json::Value` allocations.
+    /// Dispatches a stack-parsed `viewport` event without `rune_json::Value` allocations.
     pub(super) fn apply_fast_viewport(&mut self, vp: FastViewport, window: &Arc<Window>) -> bool {
         if matches!(self.draw, Draw::TerminalFailed) { return false; }
-        self.frame_touch.mark_full();
-        self.apply_viewport_values(vp.insets, vp.h, vp.visual, window)
+        let redraw = self.apply_viewport_values(vp.insets, vp.h, vp.visual, vp.pinch_scale, window);
+        if redraw { self.frame_touch.mark_full(); }
+        redraw
     }
 
     fn apply_mods_bits(&mut self, bits: u32) -> bool {
@@ -216,7 +252,7 @@ impl Running {
     }
 
     /// Handles one high-frequency non-text DOM event delivered over the direct typed numeric
-    /// bridge, bypassing `JSON.stringify`, `Zeroizing<String>`, and `serde_json::from_str`.
+    /// bridge, bypassing `JSON.stringify`, `Zeroizing<String>`, and `rune_json::parse_owned`.
     pub(super) fn input_fast_event(&mut self, tag: u8, arg0: u32, x: f32, y: f32, window: &Arc<Window>) -> bool {
         if matches!(self.draw, Draw::TerminalFailed) { return false; }
         match tag {
@@ -246,7 +282,7 @@ impl Running {
         }
     }
 
-    fn apply_primary_pointer(&mut self, event: &serde_json::Value) -> bool {
+    fn apply_primary_pointer(&mut self, event: &rune_json::Value) -> bool {
         let pointer = web_math::platform_events::parse_primary_pointer(event);
         if PRIMARY_POINTER.replace(pointer) == pointer { return false; }
         if pointer == PrimaryPointer::Hover && self.input.viewport_kb.reset_for_hover() { self.app.rt_mut().clear_web_resized_viewport(); }
@@ -315,6 +351,7 @@ impl Running {
             rt.rest();
             rt.release_hidden();
         }
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Rest { all: true });
         if let Some(cpu) = self.draw.cpu_mut() {
             let outcome = cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches);
             if outcome.evicted_caches {
@@ -345,15 +382,24 @@ impl Running {
                 self.last_presented = None;
             }
         }
+        self.reset_idle_surface();
         self.in_canvas.give_back_cpu();
         self.in_canvas.give_back_gpu();
     }
 
     /// Handles one DOM event. Returns whether a frame must be drawn: a page's scroll only draws
     /// when it moves the band (the browser's compositor scrolls the pixels Rune already drew).
-    pub(in crate::platform::web) fn input_event(&mut self, event: &mut serde_json::Value, window: &Arc<Window>) -> bool {
+    pub(in crate::platform::web) fn input_event(&mut self, event: &mut rune_json::Value, window: &Arc<Window>) -> bool {
         if matches!(self.draw, Draw::TerminalFailed) { return false; }
-        if let Some(redraw) = self.in_canvas_bridge_event(event, window) { return redraw; }
+        let focus_ev = (event["kind"].as_str() == Some("focus"))
+            .then(|| event["focused"].as_bool().unwrap_or(false));
+        if let Some(focused) = focus_ev {
+            self.on_window_focus_changed(focused, crate::time::Instant::now());
+        }
+        if let Some(redraw) = self.in_canvas_bridge_event(event, window) {
+            if let Some(focused) = focus_ev { let _ = self.frame_cap.set_focused(focused); }
+            return redraw;
+        }
         use web_math::platform_events::{self as pe, InitAction, VisibilityAction};
         if event["kind"].as_str() == Some("mods") {
             let flag = |k: &str| u32::from(event[k].as_bool().unwrap_or(false));
@@ -505,6 +551,7 @@ impl Running {
                 let viewport_changed = self.apply_viewport(event, window);
                 let init = self.app.apply_init(&self.shared, event, viewport_changed, pointer_changed);
                 let _ = self.frame_cap.set_focused(init.focus.focused);
+                self.on_window_focus_changed(init.focus.focused, crate::time::Instant::now());
                 self.finish_focus(init.focus, window);
                 if init.clear_presented { self.last_presented = None; }
                 match init.action {
@@ -529,6 +576,7 @@ impl Running {
             Some("motion") => if !pe::apply_motion(self.app.rt_mut(), event) { return false; },
             Some("transparency") => if !pe::apply_transparency(self.app.rt_mut(), event) { return false; },
             Some("fullscreen") => if !pe::apply_fullscreen(self.app.rt_mut(), event) { return false; },
+            Some("shortcuts_inhibit") => if !pe::apply_shortcuts_inhibit(self.app.rt_mut(), event) { return false; },
             Some("languages") => if !pe::apply_languages(self.app.rt_mut(), event) { return false; },
             Some("clock_change") => if !self.app.apply_clock_change(event) { return false; },
             Some("hour_cycle") => if !pe::apply_hour_cycle(self.app.rt_mut(), event) { return false; },
@@ -538,7 +586,10 @@ impl Running {
             // The browser's `forced-colors` system colours and `prefers-contrast: more` preference.
             Some("contrast") => if !pe::apply_contrast(self.app.rt_mut(), event) { return false; },
             // The browser's default font size (root `font-size` / 16px), for `Cx::system_text_scale`.
-            Some("text_scale") => if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; },
+            Some("text_scale") => {
+                if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; }
+                self.input.wheel_line_px = None;
+            }
             Some("focus") => {
                 let focus = self.app.apply_focus(event);
                 let cap_wake = self.frame_cap.set_focused(focus.focused);
@@ -546,17 +597,38 @@ impl Running {
                     self.observability.report_focus(event["focused"].as_bool().unwrap_or(false));
                 }
                 self.finish_focus(focus, window);
-                if !focus.changed { return cap_wake; }
+                let covered = web_math::web_surface_covered(
+                    !self.shared.is_visible(),
+                    self.suspended,
+                    self.raf_wake.is_occluded(),
+                );
+                if !focus.changed {
+                    return !covered && cap_wake;
+                }
+                if !focus.focused && covered {
+                    self.commit_dom_frame(window, false);
+                    self.note_covered_dirty();
+                    return false;
+                }
             }
             Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
                 VisibilityAction::NoOp => return false,
-                VisibilityAction::Redraw => return true,
+                VisibilityAction::Redraw => {
+                    let focused = event["focused"].as_bool().unwrap_or_else(Self::document_has_focus);
+                    self.on_window_focus_changed(focused, crate::time::Instant::now());
+                    return true;
+                }
                 VisibilityAction::Hide => { self.frame_reports.clear_input(); self.last_presented = None; self.commit_hidden(window); return false; }
                 VisibilityAction::Show => {
                     self.last_presented = None;
                     self.frame_cap.reset_timing();
                     self.frame_cap.arm_urgent();
+                    if self.resume_if_laid_out(window) {
+                        self.frame_touch.mark_full();
+                    }
                     self.ensure_webgpu_surface_configured();
+                    let focused = event["focused"].as_bool().unwrap_or_else(Self::document_has_focus);
+                    self.on_window_focus_changed(focused, crate::time::Instant::now());
                     return true;
                 }
             },
@@ -585,6 +657,11 @@ impl Running {
                 // draws it, one frame for every key and press that came before it.
                 if kind == "edit" && self.sync_live_edit() { return true; }
             }
+            Some(kind @ ("field_copy" | "field_cut")) => {
+                if let Some(text) = self.app.web_field_clipboard(event["key"].as_str().unwrap_or_default(), kind == "field_cut", &mut self.input.mirror) {
+                    sync_field_copy(&self.input.handle, &text);
+                }
+            }
             Some("sync") => self.input.mirror.invalidate(), // Composition's final sync was deferred by the DOM.
             Some("field_blur") => {
                 let escape = event["escape"].as_bool().unwrap_or(false);
@@ -603,23 +680,18 @@ impl Running {
             }
             Some("file_drag_over" | "file_drag_leave" | "file_drop" | "text_drag_over" | "text_drop") => return self.handle_file_drop(event, window),
             Some("paste") => {
-                let text = match event["text"].take() {
-                    serde_json::Value::String(s) => s,
-                    _ => String::new(),
-                };
-                let mut content = crate::ClipboardContent::new(text);
-                if let serde_json::Value::String(html) = event["html"].take() && !html.is_empty() {
-                    content = content.with_html(html);
-                }
-                // Claim the page's file handles now, so dropping the paste releases them.
-                let content = content.with_web_files(crate::clipboard::web_file::from_event(&event["files"]));
+                let content = super::take_paste_content(event);
                 let image = (event["image"].as_bool() == Some(true)).then_some(&self.input.handle);
                 self.app.paste_event(&self.clipboard, content, image);
             }
             Some(kind @ ("secure" | "secure_replace" | "autofill")) => {
                 // A `Copy` tag, so `kind`'s borrow of `event` ends before the text is taken.
                 let op = match kind { "secure" => 0u8, "secure_replace" => 1, _ => 2 };
-                if let serde_json::Value::String(text) = event["text"].take() {
+                let text = match event.get_mut("text") {
+                    Some(rune_json::Value::String(s)) => Some(std::mem::take(s)),
+                    _ => None,
+                };
+                if let Some(text) = text {
                     let key = event["key"].as_str().unwrap_or_default();
                     let secure = event["secure"].as_bool() == Some(true);
                     match op {
@@ -629,7 +701,7 @@ impl Running {
                     }
                 }
             }
-            Some("ime") => if !self.app.web_ime(event) { return false; },
+            Some("ime") => if !self.app.web_ime(event, &mut self.input.mirror) { return false; },
             Some("key") => {
                 {
                     let rt = self.app.rt_mut();

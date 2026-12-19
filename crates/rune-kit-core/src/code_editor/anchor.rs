@@ -173,7 +173,7 @@ struct SnapshotMeasurer(Option<Rc<dyn TextMeasurer>>);
 
 impl SnapshotMeasurer {
     fn as_deref(&self) -> Option<&dyn TextMeasurer> {
-        self.0.as_ref().map(|m| &**m)
+        self.0.as_deref()
     }
 }
 
@@ -203,6 +203,7 @@ struct LayoutRows {
     style: TextStyle,
     measurer: SnapshotMeasurer,
     display: Box<str>,
+    folded_source: Option<Box<str>>,
     line_starts: Box<[usize]>,
     line_ends: Box<[usize]>,
     visible_lines: Box<[VisibleLineMetrics]>,

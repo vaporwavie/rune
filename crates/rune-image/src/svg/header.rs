@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust SVG and SVGZ header probe and root-tag normalization for browser-native SVG
-//! rasterization on `wasm32` when `rune-image`'s `svg` (`resvg`) feature is disabled.
+//! rasterization on `wasm32` when `rune-image`'s `svg` (`rune-svg`) feature is disabled.
 //!
 //! Enforces the same 32 MiB byte ceiling, bounded SVGZ decompression, 4096 px raster cap,
-//! intrinsic dimension resolution, and `ImageLimits` pixel budget checks as `svg::imp`, without
-//! pulling `resvg`, `usvg`, `tiny-skia`, `roxmltree`, or `svgtypes` into the WebAssembly bundle.
+//! intrinsic dimension resolution, and `ImageLimits` pixel budget checks as `rune-svg`, without
+//! pulling `rune-svg` into the WebAssembly bundle.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -153,7 +153,8 @@ pub(crate) fn prepare_for_browser<'a>(
         }
     }
 
-    edits.sort_by_key(|(span, _)| span.start);
+    // At most two disjoint root attributes (`width` and `height`), so `span.start` is unique.
+    rune_core::sort::small_sort_unstable_by(&mut edits, |(a, _), (b, _)| a.start < b.start);
     let mut out = String::with_capacity(text.len() + append.len() + 32);
     let mut cursor = 0usize;
     for (span, replacement) in edits {
@@ -601,7 +602,7 @@ fn parse_length(raw: &str) -> SvgLength {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/src/from_url.js")]
 extern "C" {
     /// Resolves to `[width, height, Uint8Array]`, straight sRGB RGBA rasterized natively by the
@@ -617,7 +618,7 @@ extern "C" {
 
 /// Validates and rasterizes SVG or SVGZ bytes natively in the browser through `decodeSvg`,
 /// returning `(width, height, intrinsic, straight_rgba8)`.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
 pub(crate) async fn rasterize_in_browser(
     label: &str,
     bytes: &[u8],

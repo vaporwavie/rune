@@ -1,4 +1,4 @@
-//! Markdown (pulldown-cmark): headings, paragraphs, emphasis, inline code, code blocks, lists
+//! Markdown (rune-markdown): headings, paragraphs, emphasis, inline code, code blocks, lists
 //! (with GFM task checkboxes; see [`Markdown::on_task`]), block quotes, rules, links, GFM tables,
 //! ```` ```diff ```` fences and (with the `mermaid` feature) ```` ```mermaid ```` diagrams,
 //! rendered from a [`MarkdownStyle`]. Fences are syntax-coloured by [`crate::syntax`] when
@@ -60,7 +60,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use rune_markdown::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use rune::{
     Align, Color, Cursor, El, Family, Link, LinkPaint, Span, TextHighlight, TextStyle, Tx, col, el, icon, rich, row,
     text,
@@ -109,7 +109,7 @@ pub use renderers::{
     uninstall_diagram_renderer, uninstall_fence, uninstall_fence_placeholder, uninstall_inline_math_renderer,
     uninstall_math_renderer,
 };
-pub use style::{DiagramPaint, MarkdownStyle};
+pub use style::{DEFAULT_DIAGRAM_MAX_ITEMS, DiagramPaint, MAX_DIAGRAM_ITEMS, MarkdownStyle};
 pub use table::{Table, TablePlan, TableShrink};
 pub use task::TaskActiveMark;
 pub use text_links::TextLink;
@@ -233,6 +233,7 @@ pub struct Markdown {
     reveal_caret: Option<rune::Live<[f32; 4]>>,
     streaming: bool,
     streaming_motion: bool,
+    stable_block_paths: bool,
     windowed: bool,
     on_link: Option<LinkWire>,
     on_link_secondary: Option<LinkWire>,
@@ -251,6 +252,8 @@ pub struct Markdown {
     inline_text_key: Option<u64>,
     selectable: bool,
     copy_source: bool,
+    copy_html: bool,
+    mono_tab_columns: std::num::NonZeroU8,
     scroll_wide: bool,
     wrap_code: bool,
     wrap_anywhere: bool,
@@ -274,6 +277,7 @@ pub struct Markdown {
     trailing_last_line: Option<(f32, El)>,
     justify: bool,
     reveal_lines: Option<f32>,
+    heading_level_offset: u8,
 }
 
 #[cfg(test)]
@@ -321,7 +325,8 @@ impl Markdown {
             && self.text_links.is_none()
             && self.inline_text.is_none()
             && self.on_task.is_none()
-            && !(self.selectable && self.copy_source)
+            && !(self.selectable && (self.copy_source || !self.copy_html))
+            && self.mono_tab_columns == rune::text::DEFAULT_MONO_TAB_COLUMNS
             && self.highlighter.is_builtin()
             && self.renderers.is_none()
             && self.diagram_frame.is_none()
@@ -341,11 +346,21 @@ impl Markdown {
         let settled_greedy_tail =
             !self.streaming && self.justify && self.reveal_lines.is_none() && render::has_streamed_greedy_doc(doc_id);
         let root = if can_cache {
+            struct StyleHash<'a>(&'a MarkdownStyle, bool);
+            impl Hash for StyleHash<'_> {
+                fn hash<H: Hasher>(&self, state: &mut H) {
+                    style::hash::hash_style(self.0, self.1, state);
+                }
+            }
             let renderer_gen = if has_fence || may_have_math { renderers::renderer_generation() } else { 0 };
+            // `can_cache` already excludes `code_frame`, `renderers`, active global fence/math hooks,
+            // and built-in math (including entity/backslash-escaped fence labels), so only windowed
+            // height estimates and GFM tables read `text_width`.
+            let include_text_width = self.windowed || src_ref.contains('|');
             let h = rune::memo::digest(&(
                 (
                     src_ref,
-                    style,
+                    StyleHash(style, include_text_width),
                     root_key.as_deref(),
                     &self.block_keys,
                     &self.highlights,
@@ -357,6 +372,7 @@ impl Markdown {
                 (
                     [
                         self.streaming_motion,
+                        self.stable_block_paths,
                         self.tasks_read_only,
                         self.link_menu,
                         self.selectable,
@@ -371,6 +387,7 @@ impl Markdown {
                     self.reveal_lines.map(f32::to_bits),
                     self.missing_image,
                     self.tentative,
+                    self.heading_level_offset,
                 ),
             ));
             rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail))
@@ -405,6 +422,16 @@ impl Markdown {
             && self.reveal_lines.is_none()
             && self.input_transform.is_none()
             && render::doc_tail_para_closed(src_ref, &blocks, &maps);
+        let copy_src = if self.selectable && self.copy_source {
+            let owned_src = std::mem::take(&mut self.src);
+            Some(Rc::new(match (borrowed_src, copy_snap) {
+                (_, Some(owner)) => owner,
+                (None, None) => CopySourceOwner::Source(owned_src),
+                (Some(s), None) => CopySourceOwner::Owned(copy_src_string(s)),
+            }))
+        } else {
+            None
+        };
         let trailing_last_line = RefCell::new(self.trailing_last_line.take());
         let r = Renderer {
             trailing_last_line,
@@ -414,29 +441,82 @@ impl Markdown {
             tail_para_closed,
             ..self.renderer(style, sources, tasks)
         };
-        let chunked = self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
+        let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
+        let stable = self.stable_block_paths && !self.windowed && !blocks.is_empty();
+        let chunked = !windowed_blocks && keys.is_empty()
+            && (stable || (blocks.len() > render::LEAF_SIZE && chunks.is_some()));
+        // The settled parser needs no incremental summaries. An empty index renders the
+        // same ranges without claiming any cached groups.
+        let empty;
+        let render_chunks = if chunked && chunks.is_none() {
+            empty = render::ChunkIndex::default();
+            Some(&empty)
+        } else if chunked || windowed_blocks {
+            chunks.as_deref()
+        } else {
+            None
+        };
         // The document reads the way its first words do; until any arrive, the way it was asked.
         let root = memo::with_renderer(&r, || {
             bidi::directed(
-                r.blocks_with_chunks(&blocks, Some(&meta), chunks.as_deref(), &maps, &keys, true, &dirs),
+                r.blocks_with_chunks(
+                    &blocks,
+                    Some(&meta),
+                    render_chunks,
+                    &maps,
+                    &starts,
+                    &keys,
+                    true,
+                    &dirs,
+                    copy_src.clone(),
+                ),
                 root_dir,
             )
             .selection_group(self.selectable)
         });
         let root = if self.streaming && !self.streaming_motion { root.instant_changes() } else { root };
-        if !(self.selectable && self.copy_source) {
-            return root;
-        }
-        let names = if chunked { Vec::new() } else { rendered_keys(blocks.len(), &keys) };
-        let copy_src = match (borrowed_src, copy_snap) {
-            (_, Some(owner)) => owner,
-            (None, None) => CopySourceOwner::Source(self.src),
-            (Some(s), None) => CopySourceOwner::Owned(copy_src_string(s)),
+        let copy_html = self.copy_html;
+        let plain_fallback = move |sel: &rune::TextSelection| {
+            (!copy_html && (!sel.text().is_empty() || sel.truncated())).then(|| sel.text().to_owned())
         };
-        root.selection_copy(move |sel| copy_src.with_str(|s| source_copy(s, &starts, &names, chunked, sel)))
+        let root = if let Some(copy_src) = copy_src {
+            let names = if chunked || (windowed_blocks && keys.is_empty()) {
+                Vec::new()
+            } else {
+                rendered_keys(blocks.len(), &keys)
+            };
+            if windowed_blocks {
+                // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
+                let starts_copy: Box<[usize]> = starts.as_slice().into();
+                root.selection_copy(move |sel| {
+                    copy_src
+                        .with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
+                        .or_else(|| plain_fallback(sel))
+                })
+            } else {
+                root.selection_copy(move |sel| {
+                    copy_src
+                        .with_str(|s| source_copy(s, &starts, &names, chunked, false, sel))
+                        .or_else(|| plain_fallback(sel))
+                })
+            }
+        } else if self.selectable && !copy_html {
+            root.selection_copy(plain_fallback)
+        } else {
+            root
+        };
+        if self.selectable && !self.copy_html {
+            root.selection_copy_html(|_| None)
+        } else {
+            root
+        }
     }
 }
 
+#[cfg(test)]
+mod block_window_tests;
+#[cfg(test)]
+mod growth_window_tests;
 #[cfg(test)]
 mod hard_breaks_tests;
 #[cfg(test)]
@@ -454,9 +534,13 @@ mod perf_tests;
 #[cfg(test)]
 mod renderers_tests;
 #[cfg(test)]
+mod resize_memo_tests;
+#[cfg(test)]
 mod streaming_chunk_tests;
 #[cfg(test)]
 mod streaming_motion_tests;
+#[cfg(test)]
+mod streaming_table_perf_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]

@@ -251,10 +251,15 @@ fn memo_and_region_invalidate_only_for_queried_shader_and_replay_reads() {
         region_builds: Cell<u32>,
         static_builds: Cell<u32>,
     }
+    fn count_real_build(counter: &Cell<u32>) {
+        if !crate::memo::is_verifying() {
+            counter.set(counter.get() + 1);
+        }
+    }
     fn view(s: &S, cx: &mut Cx<S>) -> El {
         s.views.set(s.views.get() + 1);
         let m = memo("shader-memo", 0u32, || {
-            s.memo_builds.set(s.memo_builds.get() + 1);
+            count_real_build(&s.memo_builds);
             let k = match cx.shader_status(&s.spec) {
                 ShaderStatus::Pending => "m-pending",
                 ShaderStatus::Ready => "m-ready",
@@ -263,12 +268,12 @@ fn memo_and_region_invalidate_only_for_queried_shader_and_replay_reads() {
             col().child(el().key(k).size(10.0, 10.0))
         });
         let r = region("shader-region", || {
-            s.region_builds.set(s.region_builds.get() + 1);
+            count_real_build(&s.region_builds);
             let k = if cx.is_shader_ready(&s.spec) { "r-ready" } else { "r-pending" };
             col().child(el().key(k).size(10.0, 10.0))
         });
         let untouched = region("shader-static", || {
-            s.static_builds.set(s.static_builds.get() + 1);
+            count_real_build(&s.static_builds);
             col().child(el().key("static-leaf").size(10.0, 10.0))
         });
         col()
@@ -351,11 +356,11 @@ fn worker_core_attach_wake_wakes_in_flight_prewarm_and_detects_already_completed
     let mut worker: WorkerCore<u32, u32> = WorkerCore::default();
     let key_inflight = ElementShaderPipelineKey {
         content_hash: 0xAA,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
     };
     let key_done = ElementShaderPipelineKey {
         content_hash: 0xBB,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
     };
 
     let (started_tx, started_rx) = mpsc::channel();
@@ -517,13 +522,15 @@ fn reset_shader_statuses_clears_ready_and_failed_and_dirties_only_when_watched()
     fn view(s: &S, cx: &mut Cx<S>) -> El {
         s.views.set(s.views.get() + 1);
         memo("reset-memo", 0u32, || {
-            s.memo_builds.set(s.memo_builds.get() + 1);
+            if !crate::memo::is_verifying() {
+                s.memo_builds.set(s.memo_builds.get() + 1);
+            }
             let key = match cx.shader_status(&s.watched) {
                 ShaderStatus::Pending => "m-pending",
                 ShaderStatus::Ready => "m-ready",
                 ShaderStatus::Failed => "m-failed",
             };
-            el().key(key).size(20.0, 20.0)
+            col().child(el().key(key).size(20.0, 20.0))
         })
     }
 
@@ -574,7 +581,7 @@ fn worker_core_detach_unwatched_prewarm_wakes_stops_prewarm_but_keeps_demand() {
     use crate::render::pipelines::cache::ElementShaderPipelineKey;
 
     let mut worker: WorkerCore<u32, u32> = WorkerCore::default();
-    let fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let fmt = rune_gpu::TextureFormat::Rgba8Unorm;
     let key_active = ElementShaderPipelineKey { content_hash: 0x101, format: fmt };
     let key_queued = ElementShaderPipelineKey { content_hash: 0x102, format: fmt };
     let key_demand = ElementShaderPipelineKey { content_hash: 0x103, format: fmt };

@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use crate::handle::PinGuard;
-use rune::{Color, El};
-use rustc_hash::FxHashMap;
+use rune::{Color, El, HasPopup};
+use rune_core::fx::FxHashMap;
 
 use super::atoms::PropName;
 use super::nodes::{is_props_obj, take_children};
@@ -339,7 +339,7 @@ impl NodeArgs {
     pub fn on_press(&self, el: El, name: &str) -> El {
         let el = self.on_press_with(el, name, Vec::new());
         if self.flag("menuTrigger") && self.handler(name).is_some() {
-            el.press_on_down()
+            el.press_on_down().has_popup(HasPopup::Menu)
         } else {
             el
         }

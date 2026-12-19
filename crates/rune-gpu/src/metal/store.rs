@@ -9,9 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(debug_assertions)]
-use objc2_metal::MTLResource;
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use super::Shared;
 use super::resource::BufferRaw;
@@ -21,7 +19,7 @@ const SPARES: usize = 2;
 /// Written ranges remembered, to bring a spare up to date by copying only what it misses.
 pub(super) const LOG: usize = 256;
 /// Idle duration without a swap before idle spares are released back to Metal.
-pub(super) const SPARE_IDLE_COOLDOWN: Duration = Duration::from_secs(2);
+pub(super) const SPARE_IDLE_COOLDOWN: Duration = Duration::from_millis(500);
 
 /// Swaps made in the process. A pass that sees it change rebinds its buffers' current storage.
 pub(super) static SWAPS: AtomicU64 = AtomicU64::new(0);
@@ -115,7 +113,7 @@ impl CopyPlan {
         if self.len <= 1 {
             return;
         }
-        self.spans[..self.len].sort_unstable_by_key(|&(start, _)| start);
+        rune_core::sort::small_sort_unstable_by(&mut self.spans[..self.len], |a, b| a.0 < b.0);
         let mut merged = 0usize;
         for i in 0..self.len {
             let (start, end) = self.spans[i];
@@ -286,7 +284,7 @@ impl Store {
                 if let Some(current) = &slots.current
                     && let Some(label) = current.raw.label()
                 {
-                    fresh.raw.setLabel(Some(&label));
+                    fresh.raw.set_label(Some(&label));
                 }
                 (Arc::new(fresh), u64::MAX)
             }
@@ -313,8 +311,9 @@ impl Store {
         let held = slots.writes;
         let Some(old) = slots.current.replace(next) else { unreachable!("checked above") };
         slots.spares.push_back((old, held));
-        if slots.spares.len() > SPARES { slots.spares.pop_front(); }
-        slots.last_swap = Some(Instant::now());
+        let evicted = if slots.spares.len() > SPARES { slots.spares.pop_front() } else { None };
+        #[allow(clippy::disallowed_methods)]
+        { slots.last_swap = Some(Instant::now()); }
         let register = !slots.registered;
         if register { slots.registered = true; }
         slots.write(offset, data);
@@ -323,6 +322,7 @@ impl Store {
         // cannot resolve the old storage under the new counter or miss the new allocation.
         SWAPS.fetch_add(1, Ordering::Release);
         drop(slots);
+        drop(evicted);
         if register { shared.register_spare_store(self); }
         true
     }
@@ -363,8 +363,12 @@ impl Store {
                 true
             }
         };
-        // Drop Metal buffer allocations outside the store lock.
-        drop(dropped);
+        // Drop idle Metal buffer allocations outside the store lock inside an autoreleasepool;
+        // each spare had `Arc::strong_count == 1` (zero in-flight command buffers), so
+        // `BufferRaw::drop` marks it `MTLPurgeableState::Empty` right before `objc_release`.
+        if !dropped.is_empty() {
+            rune_objc::autoreleasepool(|| drop(dropped));
+        }
         keep_registered
     }
 
@@ -387,9 +391,21 @@ impl Shared {
         self.has_spares.store(true, Ordering::Release);
     }
 
+    /// Non-blockingly reaps completed command buffers and immediately releases all idle spare
+    /// `MTLBuffer`s across tracked stores without waiting for `SPARE_IDLE_COOLDOWN`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn trim_spare_stores(&self) {
+        if !self.has_spares.load(Ordering::Acquire) {
+            return;
+        }
+        self.reap();
+        self.trim_spares(true);
+    }
+
     /// Drops idle spares on tracked buffer stores once `SPARE_IDLE_COOLDOWN` has elapsed since
     /// their last swap, or immediately when `force_idle` is true. Fast-paths with one atomic load
     /// when no store holds spares.
+    #[allow(clippy::disallowed_methods)]
     pub(super) fn trim_spares(&self, force_idle: bool) {
         self.trim_spares_at(Instant::now(), force_idle);
     }

@@ -1,5 +1,5 @@
 //! Unit tests for platform segmenter helpers and Windows lazy-loader state machine
-//! (cross-platform), macOS `libicucore` delegation (`#[cfg(target_os = "macos")]`), and Windows
+//! (cross-platform), Apple `libicucore` delegation (`#[cfg(target_vendor = "apple")]`), and Windows
 //! `icu.dll` delegation (`#[cfg(target_os = "windows")]`).
 
 use super::*;
@@ -213,9 +213,27 @@ fn word_ends_cross_platform_tailoring() {
 }
 
 #[test]
+fn word_ends_public_reexport_matches_module_path() {
+    let text = "can't foo.bar 1.5 1,000.50 a:b";
+    let via_root = crate::word_ends(text);
+    let via_mod = crate::segmenter::word_ends(text);
+    assert_eq!(via_root, via_mod);
+    assert_eq!(
+        slices(text, &via_root),
+        vec!["can't", " ", "foo", ".", "bar", " ", "1.5", " ", "1,000.50", " ", "a", ":", "b"]
+    );
+    assert!(crate::word_ends("").is_empty());
+    assert!(crate::segmenter::word_ends("").is_empty());
+    assert_eq!(
+        slices("hello world", &crate::segmenter::words("hello world")),
+        vec!["hello", " ", "world"]
+    );
+}
+
+#[test]
 fn mixed_script_digits_preserve_wb8_boundaries() {
     let mut calls = 0usize;
-    for sample in ["1๑2", "1๑๒2", "a1๑2b", "1.๑", "a\u{0E31}b"] {
+    for sample in ["1๑2", "1๑๒2", "a1๑2b", "1.๑", "a\u{0E31}b", "1\u{0E31}2"] {
         assert!(
             complex_script_runs(sample).is_empty(),
             "non-dictionary digits/marks must not start a complex run in {sample:?}",
@@ -227,6 +245,11 @@ fn mixed_script_digits_preserve_wb8_boundaries() {
         assert_eq!(slices(sample, &ends), vec![sample]);
     }
     assert_eq!(calls, 0);
+
+    // Surrounding whitespace still splits cleanly while WB4 keeps the SA Extend mark attached.
+    let spaced = "a\u{0E31} b";
+    let spaced_ends = words_with_complex_segmenter(spaced, |_, _, _| true);
+    assert_eq!(slices(spaced, &spaced_ends), vec!["a\u{0E31}", " ", "b"]);
 
     // Thai letters flanking Thai digits keep the digits as one Numeric word between dictionary runs.
     let mixed = "ภาษา๑๒๓ไทย";
@@ -499,7 +522,7 @@ fn win32_lang_load_table_defers_warm_until_first_frame_presented() {
     assert_eq!(table.encounter(ComplexLang::Ja), LangLoadEffect::UseIcu);
 }
 
-#[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+#[cfg(target_os = "windows")]
 mod win32_live {
     use super::*;
     use std::time::Duration;
@@ -636,9 +659,143 @@ mod win32_live {
             assert_eq!(mixed_parts.concat(), mixed);
         }
     }
+
+    #[test]
+    fn southeast_asian_dictionary_bounds_preserve_burmese_word_navigation() {
+        super::super::install();
+        let samples = [
+            (ComplexLang::Th, "th", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
+            (ComplexLang::Lo, "lo", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
+            (ComplexLang::Km, "km", "ភាសាខ្មែរជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា"),
+            (ComplexLang::My, "my", "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်"),
+        ];
+
+        for (lang, code, text) in samples {
+            let mut dict_out = Vec::new();
+            super::super::win32::dictionary_words(text, code, &mut dict_out);
+            let state = wait_settled(lang);
+            assert!(
+                matches!(state, LangLoadState::Ready | LangLoadState::Unavailable),
+                "{code}: expected slot to settle, got {state:?}",
+            );
+            if state != LangLoadState::Ready {
+                continue;
+            }
+            assert!(
+                !dict_out.is_empty(),
+                "{code}: expected interior UBRK_WORD dictionary breaks in {text:?}",
+            );
+            for &b in &dict_out {
+                assert!(b > 0 && b < text.len() && text.is_char_boundary(b));
+            }
+
+            let uncached = super::super::win32::word_bounds_uncached_for_test(text, lang)
+                .expect("uncached UBRK_WORD should succeed when icu.dll is ready");
+            let expected_filtered: Vec<usize> = uncached
+                .into_iter()
+                .filter(|&b| super::super::is_valid_dictionary_boundary(text, b))
+                .collect();
+            assert_eq!(
+                dict_out, expected_filtered,
+                "{code}: cached dictionary_words must match filtered uncached UBRK_WORD",
+            );
+
+            // Burmese `၏` (UTF-16 offsets 30 and 31, bytes 90 and 93) must remain distinct word
+            // boundaries in both `dictionary_words` and Parley's `Analyzer` (UBRK_LINE omits them).
+            if lang == ComplexLang::My {
+                let genitive_start = text.find('၏').expect("Burmese sample contains U+104F");
+                let genitive_end = genitive_start + '၏'.len_utf8();
+                assert!(
+                    dict_out.contains(&genitive_start) && dict_out.contains(&genitive_end),
+                    "Burmese dictionary_words must preserve word boundaries around U+104F ({genitive_start}, {genitive_end}): {dict_out:?}",
+                );
+                let mut analyzer = crate::engine::Analyzer::default();
+                let mut analysis = crate::engine::Analysis::default();
+                analyzer.analyze(
+                    text,
+                    crate::engine::BaseDirection::Auto,
+                    crate::engine::AnalysisMode::default(),
+                    crate::engine::LineBreakConfig::default(),
+                    &[],
+                    &mut analysis,
+                );
+                let engine_words: Vec<usize> = text
+                    .char_indices()
+                    .zip(analysis.info.iter())
+                    .filter_map(|((byte, _), info)| info.is_word_boundary().then_some(byte))
+                    .collect();
+                assert!(
+                    engine_words.contains(&genitive_start) && engine_words.contains(&genitive_end),
+                    "Engine word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {engine_words:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn engine_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+        let mut ts = crate::TextSystem::default();
+        let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
+        for (lang, label, text) in [
+            (ComplexLang::Th, "Thai", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
+            (ComplexLang::Lo, "Lao", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
+            (ComplexLang::Km, "Khmer", "ភាសាខ្មែរជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា"),
+            (
+                ComplexLang::My,
+                "Burmese",
+                "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်",
+            ),
+        ] {
+            let layout = ts.layout_blocks_inner(
+                text,
+                &[],
+                &[],
+                &[],
+                style,
+                1.0,
+                Some(60.0),
+                crate::Alignment::Start,
+                false,
+                true,
+            );
+            let state = wait_settled(lang);
+            assert!(
+                matches!(state, LangLoadState::Ready | LangLoadState::Unavailable),
+                "{label}: expected slot to settle, got {state:?}",
+            );
+            if state == LangLoadState::Ready {
+                assert!(
+                    layout.len() >= 2,
+                    "{label}: expected Parley to wrap spaceless text at 60px via icu.dll, got {} line(s)",
+                    layout.len(),
+                );
+            }
+        }
+    }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn manifest_omits_windows_baked_line_dictionaries_by_default() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune-text/Cargo.toml");
+    assert!(
+        manifest.contains("segmenter-dictionaries = []"),
+        "segmenter-dictionaries must remain opt-in without parley"
+    );
+    assert!(!manifest.contains("parley"), "rune-text manifest must not depend on parley");
+    let win_section = manifest
+        .split(r#"[target.'cfg(target_os = "windows")'.dependencies]"#)
+        .nth(1)
+        .and_then(|s| s.split("\n[").next())
+        .expect("windows target dependency table");
+    assert!(
+        !win_section.contains("line-dictionaries"),
+        "default Windows build must delegate SEA line breaks to icu.dll instead of linking baked line dictionaries"
+    );
+}
+
+#[cfg(target_vendor = "apple")]
 mod macos_live {
     use super::*;
 
@@ -716,7 +873,6 @@ mod macos_live {
         }
     }
 
-    #[cfg(not(feature = "segmenter-dictionaries"))]
     #[test]
     fn dictionary_words_filters_uax14_no_break_cases() {
         let mut out = Vec::new();
@@ -746,7 +902,7 @@ mod macos_live {
     }
 
     #[test]
-    fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+    fn engine_wraps_spaceless_sea_paragraphs_at_narrow_width() {
         let mut ts = crate::TextSystem::default();
         let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
         for (label, text) in [
@@ -763,7 +919,7 @@ mod macos_live {
                 style,
                 1.0,
                 Some(60.0),
-                parley::Alignment::Start,
+                crate::Alignment::Start,
                 false,
                 true,
             );

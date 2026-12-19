@@ -7,12 +7,11 @@ use std::os::windows::{
     fs::{MetadataExt as _, OpenOptionsExt as _},
     io::AsRawHandle as _,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
-use windows_sys::Win32::{
+use rune_sha::Sha256;
+use rune_win32::Win32::{
     Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -21,6 +20,7 @@ use windows_sys::Win32::{
     System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
 };
 
+pub use super::warm::{StandbyWarmGuard, warm_standby_image_pages};
 pub use crate::tx::windows::remove_file_safe;
 
 /// `FaultSite::Custom` key forcing `file_id_128` to return `None` (simulating FAT32 / exFAT).
@@ -29,18 +29,25 @@ pub const FAULT_WIN_DISABLE_FILE_ID_INFO: &str = "win_disable_file_id_info";
 /// Identifies a verified Windows bundle across same-volume renames on NTFS, ReFS (128-bit
 /// `FileIdInfo`), and filesystems without stable file IDs (`exe_len` + `exe_sha256`, plus
 /// optional companion `dll_len` + `dll_sha256` for packaged thin-launcher builds).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BundleId {
-    #[serde(default)]
     pub file_id: Option<String>,
-    #[serde(default)]
     pub exe_len: u64,
-    #[serde(default)]
     pub exe_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dll_len: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dll_sha256: Option<String>,
+}
+
+impl BundleId {
+    /// Serializes this bundle identity to compact UTF-8 JSON.
+    pub fn to_json_string(&self) -> Result<String, String> {
+        crate::json::to_string(self)
+    }
+
+    /// Parses a [`BundleId`] from a UTF-8 JSON string (accepting legacy 3-field `v1` records).
+    pub fn from_json_str(json: &str) -> Result<Self, String> {
+        crate::json::from_str(json)
+    }
 }
 
 /// Computes the full [`BundleId`] of `dir` for `exe_name` and optional `companion_dll`.
@@ -260,6 +267,10 @@ fn bundle_file_id(dir: &Path, exe: &Path, dll: Option<&Path>) -> Option<String> 
     }
 }
 
+pub(crate) fn file_id_128_of(path: &Path) -> Option<String> {
+    file_id_128(path)
+}
+
 #[allow(unsafe_code)]
 fn file_id_128(path: &Path) -> Option<String> {
     #[cfg(any(test, feature = "test-hooks"))]
@@ -377,6 +388,48 @@ pub fn read_bundle_version(
     }
 
     #[allow(unsafe_code)]
+    fn query_bytes<'a>(data: &'a [u8], sub_block: &str, unit_bytes: usize) -> Option<&'a [u8]> {
+        let query: Vec<u16> = sub_block.encode_utf16().chain([0]).collect();
+        let mut ptr: *const c_void = core::ptr::null();
+        let mut len = 0u32;
+        // SAFETY: `data` is initialized by `GetFileVersionInfoW` and `query` is NUL-terminated.
+        if unsafe {
+            VerQueryValueW(
+                data.as_ptr().cast(),
+                query.as_ptr(),
+                &raw mut ptr,
+                &raw mut len,
+            )
+        } == 0
+            || ptr.is_null()
+            || len == 0
+        {
+            return None;
+        }
+        let base = data.as_ptr().addr();
+        let start = ptr.addr();
+        let byte_len = (len as usize).checked_mul(unit_bytes)?;
+        if start < base || start.checked_add(byte_len)? > base.checked_add(data.len())? {
+            return None;
+        }
+        Some(&data[start - base..start - base + byte_len])
+    }
+
+    fn query_translations(data: &[u8]) -> Vec<(u16, u16)> {
+        let Some(raw) = query_bytes(data, r"\VarFileInfo\Translation", 1) else {
+            return Vec::new();
+        };
+        raw.chunks_exact(4)
+            .map(|c| {
+                (
+                    u16::from_le_bytes([c[0], c[1]]),
+                    u16::from_le_bytes([c[2], c[3]]),
+                )
+            })
+            .collect()
+    }
+
+    #[allow(unsafe_code)]
     fn read_pe(path: &Path) -> Option<String> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut dummy = 0u32;
@@ -390,41 +443,26 @@ pub fn read_bundle_version(
         if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
             return None;
         }
-        for field in ["ProductVersion", "FileVersion"] {
-            let sub = format!(r"\StringFileInfo\040904b0\{field}");
-            let query: Vec<u16> = sub.encode_utf16().chain([0]).collect();
-            let mut ptr: *const c_void = core::ptr::null();
-            let mut len = 0u32;
-            // SAFETY: `data` is initialized by `GetFileVersionInfoW` and `query` is NUL-terminated.
-            if unsafe {
-                VerQueryValueW(
-                    data.as_ptr().cast(),
-                    query.as_ptr(),
-                    &raw mut ptr,
-                    &raw mut len,
-                )
-            } == 0
-                || ptr.is_null()
-                || len == 0
-            {
-                continue;
-            }
-            let base = data.as_ptr().addr();
-            let start = ptr.addr();
-            let byte_len = (len as usize).checked_mul(2)?;
-            if start < base || start.checked_add(byte_len)? > base + data.len() {
-                continue;
-            }
-            let slice = &data[start - base..start - base + byte_len];
-            let units: Vec<u16> = slice
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let nul = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-            if let Ok(text) = String::from_utf16(&units[..nul]) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
+        let mut langs = query_translations(&data);
+        if !langs.contains(&(0x0409, 0x04B0)) {
+            langs.push((0x0409, 0x04B0));
+        }
+        for (lang, cp) in langs {
+            for field in ["ProductVersion", "FileVersion"] {
+                let sub = format!(r"\StringFileInfo\{lang:04x}{cp:04x}\{field}");
+                let Some(slice) = query_bytes(&data, &sub, 2) else {
+                    continue;
+                };
+                let units: Vec<u16> = slice
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let nul = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                if let Ok(text) = String::from_utf16(&units[..nul]) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
                 }
             }
         }
@@ -465,6 +503,27 @@ pub fn verify_version_banner(
     expected_version: &str,
     build_channel: crate::model::BuildChannel,
 ) -> Result<(), String> {
+    verify_version_banner_with_options(
+        exe,
+        app_slug,
+        app_name,
+        expected_version,
+        build_channel,
+        false,
+    )
+}
+
+/// Runs `<exe> --version` and verifies its stdout banner against `expected_version`, optionally
+/// permitting any non-empty parenthesized channel when `allow_any_channel` is `true` (used when
+/// `WindowsPublisherPolicy::Disabled` permits cross-channel local/dev testing).
+pub fn verify_version_banner_with_options(
+    exe: &Path,
+    app_slug: &str,
+    app_name: &str,
+    expected_version: &str,
+    build_channel: crate::model::BuildChannel,
+    allow_any_channel: bool,
+) -> Result<(), String> {
     use std::os::windows::process::CommandExt as _;
     use std::process::{Command, Stdio};
 
@@ -494,6 +553,19 @@ pub fn verify_version_banner(
                 let expected_name = format!("{app_name} {expected_version} ({ch})");
                 if reported == expected_slug || reported == expected_name {
                     return Ok(());
+                }
+                if allow_any_channel {
+                    let any_ch = |prefix: &str| {
+                        reported
+                            .strip_prefix(prefix)
+                            .and_then(|rest| rest.strip_suffix(')'))
+                            .is_some_and(|c| !c.is_empty() && !c.contains(['(', ')']))
+                    };
+                    if any_ch(&format!("{app_slug} {expected_version} ("))
+                        || any_ch(&format!("{app_name} {expected_version} ("))
+                    {
+                        return Ok(());
+                    }
                 }
                 return Err(format!(
                     "reconstructed binary reported '{reported}', expected '{expected_slug}'"
@@ -553,109 +625,148 @@ pub fn first_start(exe: &Path) {
     }
 }
 
-pub(crate) fn binaries(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let is_dir = e.file_type().is_ok_and(|ft| {
-            if ft.is_symlink() {
-                e.path().is_dir()
-            } else {
-                ft.is_dir()
-            }
-        });
-        if is_dir {
-            binaries(&e.path(), out);
-        } else {
-            let name = e.file_name();
-            if Path::new(&name)
-                .extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("exe") || x.eq_ignore_ascii_case("dll"))
-            {
-                out.push(e.path());
-            }
-        }
-    }
+pub(super) const MAX_BUNDLE_ENTRIES: usize = 32_768;
+
+pub(super) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Unpacks a `.zip` via Windows `System32\tar.exe -xf -` (stdin + `current_dir`, CJK-safe).
-pub(crate) fn unpack_zip(zip: &Path, into: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt as _;
-    use std::process::Command;
+pub(super) fn has_binary_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        let e = e.trim();
+        e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll")
+    })
+}
 
-    let archive = fs::File::open(zip).map_err(|e| format!("could not open update archive: {e}"))?;
-    let tar = std::env::var_os("SystemRoot")
-        .map_or_else(
-            || std::path::PathBuf::from(r"C:Windows"),
-            std::path::PathBuf::from,
-        )
-        .join("System32")
-        .join("tar.exe");
-    let out = Command::new(tar)
-        .args(["-xf", "-"])
-        .current_dir(into)
-        .stdin(archive)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("failed to run tar.exe: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "could not unpack zip archive: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+pub(super) fn reparse_err(path: &Path) -> String {
+    format!("refusing symlink or reparse point: {}", path.display())
+}
+
+pub(super) fn ensure_real_dir(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("could not inspect {label} {}: {e}", path.display()))?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(reparse_err(path));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{label} is not a directory: {}", path.display()));
     }
     Ok(())
 }
 
-pub(crate) fn locate(unpacked: &Path, exe_name: &str) -> Result<std::path::PathBuf, String> {
-    if unpacked.join(exe_name).is_file() {
-        return Ok(unpacked.to_path_buf());
-    }
-    let dirs: Vec<std::path::PathBuf> = fs::read_dir(unpacked)
-        .map_err(|e| format!("could not read unpacked dir: {e}"))?
-        .flatten()
-        .filter(|e| {
-            e.file_type().is_ok_and(|ft| {
-                if ft.is_symlink() {
-                    e.path().is_dir()
-                } else {
-                    ft.is_dir()
-                }
-            })
-        })
-        .map(|e| e.path())
-        .collect();
-    match dirs.as_slice() {
-        [one] if one.join(exe_name).is_file() => Ok(one.clone()),
-        _ => Err(format!("the update archive has no {exe_name}")),
+pub(super) fn has_regular_file(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if is_reparse_or_symlink(&m) => Err(reparse_err(path)),
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("could not inspect {}: {e}", path.display())),
     }
 }
 
-pub(crate) fn unpack_payload(
-    format: crate::model::PayloadFormat,
-    archive: &Path,
-    into: &Path,
-    exe_name: &str,
-) -> Result<(), String> {
-    match format {
-        crate::model::PayloadFormat::TarZst => {
-            #[cfg(feature = "tar-zst")]
-            {
-                crate::tar_zst::unpack_file(archive, into, crate::tar_zst::Policy::default())
-                    .map_err(|e| format!("could not unpack tar.zst archive: {e}"))?;
-                Ok(())
+/// Iteratively validates a staged bundle tree and collects its regular `.exe` and `.dll` files.
+pub(crate) fn validate_and_collect_binaries(root: &Path) -> Result<Vec<PathBuf>, String> {
+    super::stage::validate_and_collect_binaries(root)
+}
+
+pub(crate) fn binaries(dir: &Path, out: &mut Vec<PathBuf>) {
+    if ensure_real_dir(dir, "bundle directory").is_err() {
+        return;
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_BUNDLE_ENTRIES {
+                return;
             }
-            #[cfg(not(feature = "tar-zst"))]
-            {
-                let _ = (archive, into);
-                Err("tar-zst feature is disabled".to_owned())
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() && has_binary_ext(&path) {
+                out.push(path);
             }
         }
-        crate::model::PayloadFormat::Zip => unpack_zip(archive, into),
-        crate::model::PayloadFormat::RawBinary => fs::copy(archive, into.join(exe_name))
-            .map(|_| ())
-            .map_err(|e| format!("could not place raw binary: {e}")),
-        other => Err(format!("unsupported Windows payload format: {other:?}")),
+    }
+}
+
+/// Resolves `%SystemRoot%\System32\tar.exe`, falling back to `C:\Windows\System32\tar.exe`
+/// when `system_root` is unset or empty.
+pub fn tar_exe_path_from(system_root: Option<&std::ffi::OsStr>) -> std::path::PathBuf {
+    system_root
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        )
+        .join("System32")
+        .join("tar.exe")
+}
+
+/// Unpacks a `.zip` archive into `into` using `overlay::extract_archive` when
+/// `feature = "win-install"` is enabled, or `System32\tar.exe -xf -` plus validation otherwise.
+pub(crate) fn unpack_zip(zip: &Path, into: &Path) -> Result<(), String> {
+    #[cfg(feature = "win-install")]
+    {
+        crate::win_install::overlay::extract_archive(zip, into)
+    }
+    #[cfg(not(feature = "win-install"))]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Command;
+
+        ensure_real_dir(into, "unpack dir")?;
+        let archive =
+            fs::File::open(zip).map_err(|e| format!("could not open update archive: {e}"))?;
+        let sys_root = std::env::var_os("SystemRoot");
+        let tar = tar_exe_path_from(sys_root.as_deref());
+        let out = Command::new(tar)
+            .args(["-xf", "-"])
+            .current_dir(into)
+            .stdin(archive)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("failed to run tar.exe: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "could not unpack zip archive: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        validate_and_collect_binaries(into).map(|_| ())
+    }
+}
+
+pub(crate) fn locate(unpacked: &Path, exe_name: &str) -> Result<PathBuf, String> {
+    ensure_real_dir(unpacked, "unpacked dir")?;
+    if has_regular_file(&unpacked.join(exe_name))? {
+        return Ok(unpacked.to_path_buf());
+    }
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(unpacked).map_err(|e| format!("could not read unpacked dir: {e}"))? {
+        let path = entry
+            .map_err(|e| format!("could not read unpacked entry: {e}"))?
+            .path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(reparse_err(&path));
+        }
+        if meta.is_dir() {
+            dirs.push(path);
+        }
+    }
+    match dirs.as_slice() {
+        [one] if has_regular_file(&one.join(exe_name))? => Ok(one.clone()),
+        _ => Err(format!("the update archive has no {exe_name}")),
     }
 }

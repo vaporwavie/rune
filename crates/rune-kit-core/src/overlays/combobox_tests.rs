@@ -343,7 +343,7 @@ fn styled_combobox_shares_headless_state_types_and_filter_contract() {
     assert!(rt.state.combo.is_open());
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
@@ -416,6 +416,7 @@ fn combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_acti
     assert_eq!(rt.state.combo.active(), Some("opt-0"));
     assert_eq!(search_active_descendant(&rt).as_deref(), Some("hc-option-opt-0"));
 
+    rt.check_live_only(false);
     let settled = builds.get();
 
     // Sweeping the pointer across enabled and disabled options causes zero view commits and leaves
@@ -444,6 +445,7 @@ fn combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_acti
     assert!(scrolled, "wheel scroll should scroll the combobox list");
     assert_eq!(builds.get(), settled, "Combobox wheel scroll must not commit the view");
     assert_eq!(rt.state.combo.active(), Some("opt-0"));
+    rt.check_live_only(true);
 
     // Keyboard navigation updates active + aria-activedescendant cleanly while pointer rests.
     send_key(&mut rt, Key::Down);
@@ -495,6 +497,7 @@ fn combobox_hover_and_wheel_scroll_zero_commits_and_decoupled_from_keyboard_acti
     rt.frame(0.0);
     assert!(!rt.state.combo.is_open());
     assert_eq!(rt.state.chosen, vec!["opt-1", "opt-23"]);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
 
 #[test]
@@ -576,7 +579,7 @@ fn multi_select_chips_wrap_preserve_filter_and_remove_by_button_and_backspace() 
     assert!(rt.state.combo.is_open());
 
     // Listbox is multiselectable; active option starts unselected.
-    let has_state = |n: &serde_json::Value, st: &str| {
+    let has_state = |n: &rune::rune_json::Value, st: &str| {
         n["states"].as_array().is_some_and(|arr| arr.iter().any(|v| v == st))
     };
     let tree = rt.accessibility_json();
@@ -604,6 +607,8 @@ fn multi_select_chips_wrap_preserve_filter_and_remove_by_button_and_backspace() 
     let (sx, sy) = rt.find("tags-option-sigma").expect("sigma option");
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    rt.settle_all();
     rt.frame(0.0);
     assert!(rt.state.combo.is_open(), "pointer toggle must keep popover open");
     assert_eq!(rt.state.combo.search().text, "kit");
@@ -672,4 +677,74 @@ fn multi_select_chips_wrap_preserve_filter_and_remove_by_button_and_backspace() 
         find_a11y(&tree, &crate::headless::combobox_chip_remove_key("tags", "alpha")).unwrap()["name"],
         "Remove Custom Alpha"
     );
+}
+
+#[test]
+fn combobox_trigger_and_search_expose_aria_popup_and_controls_including_empty() {
+    struct App {
+        combo: ComboboxState,
+        split: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let opts = [ComboboxOption::new("a", "Alpha"), ComboboxOption::new("b", "Beta")];
+        let trigger = if s.split {
+            let t = Combobox::new("model", &s.combo, &opts, |s: &mut App| &mut s.combo)
+                .label("Model")
+                .current(Some("a"))
+                .build_trigger(&k);
+            Combobox::new("model", &s.combo, &opts, |s: &mut App| &mut s.combo)
+                .label("Model")
+                .current(Some("a"))
+                .build_overlay(&k, &mut layer);
+            t
+        } else {
+            Combobox::new("model", &s.combo, &opts, |s: &mut App| &mut s.combo)
+                .label("Model")
+                .current(Some("a"))
+                .build(&k, &mut layer)
+        };
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    let has_state = |n: &rune::rune_json::Value, st: &str| {
+        n["states"].as_array().is_some_and(|arr| arr.iter().any(|v| v == st))
+    };
+    for split in [false, true] {
+        let mut rt = Runtime::new(App { combo: ComboboxState::default(), split }, view, (480.0, 360.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let closed = rt.accessibility_json();
+        let trig = find_a11y(&closed, "model-value-trigger").expect("closed trigger");
+        assert_eq!(trig["hasPopup"], "dialog");
+        assert!(trig["controls"].is_null());
+
+        let (tx, ty) = rt.find("model-value-trigger").expect("trigger");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.state.combo.is_open());
+        let open = rt.accessibility_json();
+        let trig = find_a11y(&open, "model-value-trigger").expect("open trigger");
+        assert_eq!(trig["hasPopup"], "dialog");
+        assert_eq!(trig["controls"], rune::rune_json::json!(["model-content"]));
+        assert_eq!(find_a11y(&open, "model-content").expect("dialog")["role"], "dialog");
+        let search = find_a11y(find_a11y(&open, "search").expect("search"), "input").expect("input");
+        assert_eq!(search["role"], "editable-combo-box");
+        assert!(has_state(search, "expanded"));
+        assert_eq!(search["autoComplete"], "list");
+        assert_eq!(search["controls"], rune::rune_json::json!(["viewport"]));
+        assert_eq!(search["activeDescendant"], "model-option-a");
+
+        // Zero filtered matches keeps live listbox controls wired and clears activeDescendant.
+        send_key(&mut rt, Key::Text("zzz".into()));
+        rt.settle_all();
+        rt.frame(0.0);
+        let empty = rt.accessibility_json();
+        let search = find_a11y(find_a11y(&empty, "search").expect("search"), "input").expect("input");
+        assert!(has_state(search, "expanded"));
+        assert_eq!(search["controls"], rune::rune_json::json!(["viewport"]));
+        assert!(search["activeDescendant"].is_null());
+        assert_eq!(find_a11y(&empty, "viewport").expect("empty listbox")["role"], "list-box");
+    }
 }

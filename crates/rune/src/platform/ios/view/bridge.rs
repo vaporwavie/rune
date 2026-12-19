@@ -5,8 +5,13 @@
 
 use std::path::PathBuf;
 
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+#[cfg(feature = "accessibility")]
+use rune_a11y::NodeId;
+#[cfg(feature = "accessibility")]
+use rune_objc::{BOOL, from_objc_bool, msg_send};
+use rune_objc::{AnyObject, Retained};
+#[cfg(feature = "accessibility")]
+use crate::runtime::KeyboardTarget;
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
 use crate::platform::ios::drag_drop::DropSessionKind;
@@ -393,6 +398,67 @@ pub(in crate::platform::ios) unsafe fn query_can_perform(
         .is_some_and(|inner| inner.app.can_perform_edit_action(action))
 }
 
+pub(in crate::platform::ios) unsafe fn query_wants_system_paste_shortcut(
+    view: &Retained<AnyObject>,
+) -> bool {
+    // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+    let Some(cell_ref) = (unsafe { live_view_cell(view) }) else {
+        return false;
+    };
+    let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+        return false;
+    };
+    guard
+        .as_mut()
+        .is_some_and(|inner| inner.app.wants_system_paste_shortcut())
+}
+
+/// Dispatches a responder paste synchronously on the UIKit main thread (resolving any open
+/// text `PopupMenu` cleanly and dismissing `UIEditMenuInteraction`), waking the view when
+/// handled. Returns `true` when a paste request was queued and flushed.
+pub(in crate::platform::ios) unsafe fn dispatch_responder_paste(
+    view: &Retained<AnyObject>,
+) -> bool {
+    // SAFETY: caller guarantees `view` is a strongly retained live `RuneView` on the main thread.
+    let Some(cell_ref) = (unsafe { live_view_cell(view) }) else {
+        return false;
+    };
+    let mut pending = super::selection::PendingSelectionUi::default();
+    let handled = {
+        let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+            return false;
+        };
+        guard.as_mut().is_some_and(|inner| {
+            let from_open_popup = inner.edit_menu.has_pending_popup();
+            if inner.edit_menu.is_visible() {
+                inner.edit_menu.phase = crate::platform::ios::edit_menu::EditMenuPhase::Hidden;
+                pending.menu_dismiss = true;
+            }
+            inner.app.perform_responder_paste(from_open_popup)
+        })
+    };
+    if handled {
+        crate::platform::ios::presses::mark_paste_dispatched();
+    }
+    if !pending.is_empty() {
+        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
+        unsafe {
+            super::selection::flush_ui(
+                &cell_ref.selection_host,
+                &**view,
+                &cell_ref.slot,
+                pending,
+                cell_ref.slot.is_alive(),
+            );
+        }
+    }
+    if handled {
+        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+    handled
+}
+
 pub(in crate::platform::ios) unsafe fn dispatch_edit_action(
     this: *mut AnyObject,
     action: EditAction,
@@ -401,6 +467,11 @@ pub(in crate::platform::ios) unsafe fn dispatch_edit_action(
     let Some(view) = (unsafe { retain_live_view(this) }) else {
         return;
     };
+    if action == EditAction::Paste {
+        // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+        let _ = unsafe { dispatch_responder_paste(&view) };
+        return;
+    }
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let cell = unsafe { cell_ptr(&*view) };
     if cell.is_null() {
@@ -419,4 +490,66 @@ pub(in crate::platform::ios) unsafe fn dispatch_edit_action(
         // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
         unsafe { step_view_retained(&view, Event::Wake) };
     }
+}
+
+/// Returns the live `RuneTextInput` subview iff `element_ptr` / `node_id` still identifies the
+/// live, editable, focused accessibility element backing the active text session and its responder
+/// currently holds UIKit first responder.
+///
+/// Drops all `RefCell` borrows (`inner` and `text_host`) before sending `isFirstResponder` so
+/// any reentrant UIKit callback cannot trigger a borrow conflict.
+#[cfg(feature = "accessibility")]
+pub(in crate::platform::ios) unsafe fn active_first_responder_text_input(
+    view: &AnyObject,
+    node_id: NodeId,
+    element_ptr: *const AnyObject,
+) -> Option<Retained<AnyObject>> {
+    // SAFETY: caller guarantees `view` is a live `RuneView` on UIKit's main thread.
+    let cell = unsafe { cell_ptr(view) };
+    if cell.is_null() {
+        return None;
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return None;
+    }
+    let active_session_id = {
+        let mut guard = cell_ref.inner.try_borrow_mut().ok()?;
+        let inner = guard.as_mut()?;
+        if !inner.a11y.is_live_focused_editable_text(node_id, element_ptr) {
+            return None;
+        }
+        let session = inner.text_sessions.active()?;
+        let session_id = session.id;
+        let target_path = match &session.target {
+            KeyboardTarget::Field { path, .. } | KeyboardTarget::App { path, .. } => path.as_str(),
+        };
+        let (rt, _) = inner.app.runtime_core_mut()?;
+        let (rune_id, sub) = crate::a11y::tree::split_id(node_id);
+        if sub != 0 {
+            return None;
+        }
+        let sv = rt.semantic_view();
+        let idx = sv.index_of_id(rune_id)?;
+        if !sv.allowed(idx)
+            || sv.subtree_exiting(idx)
+            || sv.node_disabled(idx)
+            || sv.is_node_read_only(idx)
+        {
+            return None;
+        }
+        if sv.nodes()[idx].path.as_str() != target_path {
+            return None;
+        }
+        session_id
+    };
+    let responder = {
+        let host = cell_ref.text_host.try_borrow().ok()?;
+        host.current_responder_for(active_session_id)?
+    };
+    // SAFETY: both `inner` and `text_host` borrows have dropped; `responder` is a strongly
+    // retained live `RuneTextInput` on the main thread.
+    let is_first: BOOL = unsafe { msg_send![&*responder, isFirstResponder] };
+    from_objc_bool(is_first).then_some(responder)
 }

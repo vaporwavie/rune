@@ -1,7 +1,7 @@
 //! Transactional bundle replacement skeleton (`BundleTx`) and persistent install locking
 //! (`InstallLock`) shared between in-app updates and `rune bundle --install`.
 
-// Workspace lints deny unsafe_code here; narrow OS lock FFI lives in `lock.rs`.
+// Workspace lints deny unsafe_code here; narrow OS FFI lives in `lock.rs` and Linux `sys.rs`.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +13,8 @@ pub mod lock;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "linux")]
+pub(crate) mod sys;
 #[cfg(windows)]
 pub mod windows;
 
@@ -70,11 +72,14 @@ pub struct SwapHandle {
     pub strategy: &'static str,
 }
 
-/// Transactional bundle installer holding a persistent [`InstallLock`] across the swap.
+/// Transactional bundle installer holding an exclusive install lock across the swap.
 pub struct BundleTx {
     live_path: PathBuf,
     state: TxState,
+    #[cfg(not(target_os = "macos"))]
     lock: Option<InstallLock>,
+    #[cfg(target_os = "macos")]
+    lock: Option<macos::DestDirLock>,
     swap: Option<SwapHandle>,
 }
 
@@ -96,7 +101,8 @@ impl BundleTx {
         &self.live_path
     }
 
-    /// Acquires the persistent `.{live_name}.install.lock` sibling file.
+    /// Acquires the exclusive install lock protecting `live_path` (destination parent directory
+    /// `flock` with zero dotfiles on macOS, persistent `.{live_name}.install.lock` elsewhere).
     pub fn acquire_lock(&mut self, blocking: bool) -> Result<(), UpdateError> {
         if self.state != TxState::Idle {
             return Err(UpdateError::handoff(format!(
@@ -104,7 +110,10 @@ impl BundleTx {
                 self.state
             )));
         }
+        #[cfg(not(target_os = "macos"))]
         let lock = InstallLock::acquire(&self.live_path, blocking)?;
+        #[cfg(target_os = "macos")]
+        let lock = macos::DestDirLock::acquire(&self.live_path, blocking)?;
         self.lock = Some(lock);
         self.state = step_tx(self.state, TxEvent::LockAcquired).unwrap_or(TxState::Locked);
         Ok(())

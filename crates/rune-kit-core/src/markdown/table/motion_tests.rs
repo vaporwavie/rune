@@ -3,6 +3,9 @@ use rune::{Color, Cx, Env, GrowthSpec, PillStyle, Runtime, col};
 
 use super::super::*;
 
+mod arrival_tests;
+mod entry_tests;
+
 struct StreamDoc {
     src: String,
     style: MarkdownStyle,
@@ -308,12 +311,12 @@ fn closing_table_glides_widest_last_row_preserves_mid_flight_spring_and_handles_
         assert!(!rt.animating, "closed table must rest at 0 Hz after settling");
     }
 
-    // B. Earlier row's `0.20 s` spring is mid-flight when `t.open` flips `true -> false`:
+    // B. The first row's `0.20 s` spring is mid-flight when `t.open` flips `true -> false`:
     //    closing the table must never cancel or snap the in-flight spring.
     {
         let mut rt = new_rt(
             StreamDoc {
-                src: "| A | B |\n|---|---|\n| very_wide_row_zero_already_arriving | 1".to_owned(),
+                src: "| A | B |\n|---|---|\n| item".to_owned(),
                 style: MarkdownStyle::neutral(true),
                 width: 680.0,
                 streaming: true,
@@ -323,8 +326,8 @@ fn closing_table_glides_widest_last_row_preserves_mid_flight_spring_and_handles_
             1.0,
         );
         let w0 = table_outer(&rt).rect[2];
-        // Settle row 0 and begin row 1 so `t.open` stays true while row 0's spring launches.
-        push_chunk(&mut rt, " |\n| short | 2");
+        // Row zero can already open the column while its last cell is still arriving.
+        push_chunk(&mut rt, "_with_a_much_longer_identifier | 1");
         rt.frame(dt);
         rt.frame(dt);
         let w_mid = table_outer(&rt).rect[2];
@@ -332,7 +335,7 @@ fn closing_table_glides_widest_last_row_preserves_mid_flight_spring_and_handles_
         assert!(w_mid > w0 + 5.0 && w_target - w_mid > 80.0, "spring is mid-flight: w0={w0} w_mid={w_mid} target={w_target}");
 
         // Now close the table (`t.open` flips `true -> false`) while >80pt remains on the spring.
-        push_chunk(&mut rt, " |\n\nClosed.\n");
+        push_chunk(&mut rt, " |\n| short | 2 |\n\nClosed.\n");
         rt.frame(dt);
         let w_after_close = table_outer(&rt).rect[2];
         assert!(
@@ -369,10 +372,7 @@ fn closing_table_glides_widest_last_row_preserves_mid_flight_spring_and_handles_
         assert!(w_mid > w_open + 1.0 && w_target - w_mid > 80.0, "final row spring launched: {w_open} -> {w_mid} -> {w_target}");
 
         // Stream ends (`streaming: true -> false`) on the very next SSE event while the spring is in flight.
-        rt.update(|d, tx| {
-            tx.instant();
-            d.streaming = false;
-        });
+        rt.update(|d, tx| { tx.instant(); d.streaming = false; });
         rt.frame(dt);
         let w_after_end = table_outer(&rt).rect[2];
         assert!(
@@ -525,28 +525,21 @@ fn rtl_ruled_columns_glide_without_rule_or_glyph_detachment() {
         },
         1.0,
     );
+    let th0 = by_suffix(&rt, "/th/c1").rect;
+    let th_pad = (th0[0] + th0[2]) - cell_ink_bounds(&rt, th0, 1.0, "RTL header").1;
+    let r00 = by_suffix(&rt, "/r0/c1").rect;
+    let r0_pad = (r00[0] + r00[2]) - cell_ink_bounds(&rt, r00, 1.0, "RTL cell").1;
     push_chunk(&mut rt, "| ثاني | قيمة عربية طويلة جدا لتوسيع العمود الثاني بسلاسة |\n");
     for step in 0..120 {
         rt.frame(dt);
         let th_c1 = by_suffix(&rt, "/th/c1").rect;
         let rule = by_suffix(&rt, "/th/c1/rule").rect;
-        assert!(
-            ((rule[0] + rule[2]) - (th_c1[0] + th_c1[2])).abs() < 0.2,
-            "step {step}: RTL column rule {rule:?} detached from cell right edge {th_c1:?}"
-        );
-        let (_, th_ink_right) = cell_ink_bounds(&rt, th_c1, 1.0, "RTL header 'القيمة'");
-        assert!(
-            (th_ink_right - (th_c1[0] + th_c1[2] - 10.0)).abs() < 2.5,
-            "step {step}: RTL header ink ({th_ink_right}) detached from animated cell right padding ({}) in {th_c1:?}",
-            th_c1[0] + th_c1[2] - 10.0
-        );
+        assert!(((rule[0] + rule[2]) - (th_c1[0] + th_c1[2])).abs() < 0.2, "step {step}: RTL rule {rule:?} detached from {th_c1:?}");
+        let th_ink_right = cell_ink_bounds(&rt, th_c1, 1.0, "RTL header 'القيمة'").1;
+        assert!((((th_c1[0] + th_c1[2]) - th_ink_right) - th_pad).abs() < 2.0, "step {step}: RTL header ink ({th_ink_right}) detached (want pad {th_pad}) in {th_c1:?}");
         let r0_c1 = by_suffix(&rt, "/r0/c1").rect;
-        let (_, r0_ink_right) = cell_ink_bounds(&rt, r0_c1, 1.0, "RTL cell '١٠'");
-        assert!(
-            (r0_ink_right - (r0_c1[0] + r0_c1[2] - 10.0)).abs() < 2.5,
-            "step {step}: RTL ink ({r0_ink_right}) detached from animated cell right padding ({}) in {r0_c1:?}",
-            r0_c1[0] + r0_c1[2] - 10.0
-        );
+        let r0_ink_right = cell_ink_bounds(&rt, r0_c1, 1.0, "RTL cell '١٠'").1;
+        assert!((((r0_c1[0] + r0_c1[2]) - r0_ink_right) - r0_pad).abs() < 2.0, "step {step}: RTL ink ({r0_ink_right}) detached (want pad {r0_pad}) in {r0_c1:?}");
     }
     assert!(!rt.animating, "RTL table must rest at 0 Hz after settling");
 }
@@ -555,9 +548,8 @@ fn rtl_ruled_columns_glide_without_rule_or_glyph_detachment() {
 fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
     let dt = 1.0 / 120.0;
 
-    // 1. Centered + right-aligned (including inline code `` `42` ``) when `streaming` flips
-    //    `true -> false` mid-spring: `.nowrap()` stays active so glyphs keep riding the animated
-    //    cell bounds instead of snapping to target X and clipping behind `clip_soft(0.0)`.
+    // 1. Centered and right-aligned glyphs, including inline code, keep following
+    //    the moving cell bounds when streaming ends mid-spring.
     {
         let mut rt = new_rt(
             StreamDoc {
@@ -585,10 +577,7 @@ fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
         let c2_mid = by_suffix(&rt, "/r0/c2");
         assert!(c2_mid.target[2] - c2_mid.rect[2] > 60.0, "spring is mid-flight before stream end: {c2_mid:?}");
 
-        rt.update(|d, tx| {
-            tx.instant();
-            d.streaming = false;
-        });
+        rt.update(|d, tx| { tx.instant(); d.streaming = false; });
 
         let mut prev_code_right = cell_ink_bounds(&rt, c2_mid.rect, 1.0, "mid `42`").1;
         for step in 0..120 {
@@ -631,24 +620,23 @@ fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
             },
             1.0,
         );
+        let suffixes = ["/th/c1", "/r0/c1", "/r0/c0"];
+        let want_pads: Vec<f32> = suffixes.iter().map(|&s| {
+            let c = by_suffix(&rt, s).rect;
+            (c[0] + c[2]) - cell_ink_bounds(&rt, c, 1.0, s).1
+        }).collect();
         push_chunk(&mut rt, "| crates/rune-kit/src/markdown/table/measure.rs | قيمة عربية طويلة جدا لتوسيع العمود الثاني |\n");
         rt.frame(dt);
         rt.frame(dt);
         assert!(by_suffix(&rt, "/r0/c1").target[2] - by_suffix(&rt, "/r0/c1").rect[2] > 60.0);
 
-        rt.update(|d, tx| {
-            tx.instant();
-            d.streaming = false;
-        });
+        rt.update(|d, tx| { tx.instant(); d.streaming = false; });
         for step in 0..120 {
             rt.frame(dt);
-            for suffix in ["/th/c1", "/r0/c1", "/r0/c0"] {
+            for (&suffix, &want_pad) in suffixes.iter().zip(&want_pads) {
                 let c = by_suffix(&rt, suffix).rect;
-                let (_, ink_r) = cell_ink_bounds(&rt, c, 1.0, suffix);
-                assert!(
-                    (ink_r - (c[0] + c[2] - 10.0)).abs() < 2.5,
-                    "step {step} ({suffix}): RTL-table ink ({ink_r}) detached after streaming=false in {c:?}"
-                );
+                let ink_r = cell_ink_bounds(&rt, c, 1.0, suffix).1;
+                assert!((((c[0] + c[2]) - ink_r) - want_pad).abs() < 2.0, "step {step} ({suffix}): RTL-table ink ({ink_r}) detached (want pad {want_pad}) in {c:?}");
             }
         }
         assert!(!rt.animating, "post-stream RTL table must rest at 0 Hz");
@@ -738,8 +726,7 @@ fn shrinking_aligned_columns_in_full_width_table_card_glide_widest_and_inline_co
     }
     assert!(!rt.animating, "shrunk table_card must rest at 0 Hz after settling");
 
-    // Cells with active external `link_icons` or `link_pill` chips keep greedy wrapping so wrapped
-    // link icons/pills in right-aligned or centered columns never overflow `.nowrap()` or break seams.
+    // Right-aligned links wrap with their icons and pills when the column shrinks.
     let pill_src = concat!(
         "| Summary | Links |\n",
         "|:---|---:|\n",

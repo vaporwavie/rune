@@ -14,10 +14,12 @@ use super::anchor::{CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot};
 use super::brackets::find_matching_bracket;
 use super::edit::{EditOptions, handle_code_key};
 use super::fold::{FoldMap, resolve_line_starts};
-use super::gutter::{GutterCaches, GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot};
+use super::gutter::{
+    EditorGutterSelect, GutterCaches, GutterLineFill, GutterOptions, GutterPlan, ProjectedRowFill, active_line_bg,
+    build_code_pane_row_fills, build_gutter, gutter_caches_slot, project_display_line_fills, project_line_fills,
+};
 use super::{CodeEditor, CodeSurfaceOpts};
-use crate::controls::text_input::{editor_input, field_shell, name_field};
-use crate::syntax::hash_of;
+use crate::controls::text_input::{editor_input_spec, field_shell, name_field};
 use crate::{Kit, ScrollBar, ScrollBarStyle, State};
 
 /// Chains `$field = $field.$method(v)` for every `Some(v)` option, in order.
@@ -29,11 +31,37 @@ macro_rules! with_some {
     };
 }
 
+/// `\n` bytes in `s`, counted eight bytes at a time via carry-free MSB-masked SWAR.
+#[inline]
+pub(super) fn count_newlines(s: &[u8]) -> usize {
+    let (chunks, rem) = s.as_chunks::<8>();
+    let mut n = 0usize;
+    for &c in chunks {
+        let xor = u64::from_le_bytes(c) ^ 0x0a0a_0a0a_0a0a_0a0a;
+        let eq_lo = (xor & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+        let eq = !(eq_lo | xor | 0x7f7f_7f7f_7f7f_7f7f);
+        n += eq.count_ones() as usize;
+    }
+    n + rem.iter().filter(|&&b| b == b'\n').count()
+}
+
+/// Steps a forward selection whose active `focus` lands immediately after `'\n'` back by one byte
+/// so the active-line band and gutter highlight stay on the last selected line.
+#[inline]
+fn step_back_trailing_newline(bytes: &[u8], anchor: usize, focus: usize) -> usize {
+    let a = anchor.min(bytes.len());
+    let f = focus.min(bytes.len());
+    if f > a && bytes[f - 1] == b'\n' { f - 1 } else { f }
+}
+
 /// Borrows `edit.text` zero-copy when no display transforms, IME preedit, or secure masking are
 /// active, and computes the caret's byte offset in the resulting display text.
 pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
     if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
-        return (Cow::Borrowed(&edit.text), edit.focus.min(edit.text.len()));
+        return (
+            Cow::Borrowed(&edit.text),
+            step_back_trailing_newline(edit.text.as_bytes(), edit.anchor, edit.focus),
+        );
     }
     let (owned, pre_range) = edit.display();
     let caret = match pre_range {
@@ -45,7 +73,10 @@ pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
                 .min(pre_end - pre_start);
             (pre_start + rel).min(owned.len())
         }
-        None => edit.display_index(edit.focus).min(owned.len()),
+        None => {
+            let (da, df) = edit.display_selection_range(edit.anchor, edit.focus);
+            step_back_trailing_newline(owned.as_bytes(), da, df)
+        }
     };
     (Cow::Owned(owned), caret)
 }
@@ -60,15 +91,26 @@ impl CodeEditor {
         let red = self.invalid && !disabled && (k.invalid_text || self.surface.plain);
         let (ink, hint) = if red { (c.danger.fg, c.danger.fg) } else { (c.text_base, k.field_placeholder_color()) };
 
-        let mut edit = self.edit;
-        edit.sync_invariants();
+        let mut spec = self.spec;
+        spec.edit.sync_invariants();
+        spec.edit.set_line_home_end(self.line_home_end);
+        let edit = &mut spec.edit;
 
         // Compute wrap width and gutter/active-line plan only when needed.
         let lang = self.language.as_deref();
-        let site_key = self.surface.site_key(lang);
+        let model_id = self.lens.is_some().then(|| edit.model_id());
+        self.surface.model_id = model_id;
+        let call_site_key = self.surface.layout_site_key();
+        let base_site_key = self.surface.site_key(lang, self.highlight_key, model_id);
+        let is_secure = edit.is_secure();
+        let line_fills = std::mem::take(&mut self.surface.line_fills);
+        let project_line_fills_on = self.surface.line_fills_include_gutter && !is_secure && !line_fills.is_empty();
+        let gutter_line_fills =
+            if is_secure { Vec::new() } else { std::mem::take(&mut self.surface.gutter_line_fills) };
         let show_active_line = self.highlight_active_line && !disabled;
-        let has_plan = self.surface.line_numbers || show_active_line;
-        let need_source_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some();
+        let has_plan = self.surface.line_numbers || show_active_line || project_line_fills_on;
+        let need_source_meta =
+            !self.surface.folds.is_empty() || self.surface.layout_handle.is_some() || project_line_fills_on;
         let source_starts = need_source_meta.then(|| resolve_line_starts(&edit.text, None));
         let source_line_count = source_starts.as_ref().map_or(0, Vec::len);
         let fold_map = if !self.surface.folds.is_empty() && !edit.is_secure() {
@@ -93,73 +135,162 @@ impl CodeEditor {
         let pad_x = self.surface.pad_x;
         let pad_y = self.surface.pad_y;
         let explicit_wrap_width = self.surface.wrap_width;
-        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
-        let cached_w = gutter_slot.as_ref().and_then(|s| s.borrow().wrap_width(site_key));
-        let resolve_wrap = |lc: usize| -> Option<f32> {
-            if !self.wrap {
-                return None;
-            }
-            explicit_wrap_width
-                .or(cached_w)
-                .or_else(|| self.surface.estimate_wrap_width(lc, style, self.gutter_width, has_folds, pad_x))
-        };
+        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(|| (gutter_caches_slot(), Rc::new(())));
+        let site_key = gutter_slot
+            .as_ref()
+            .map_or(base_site_key, |(slot, pass)| slot.borrow_mut().claim_site_key(call_site_key, base_site_key, pass));
+        let consumed_wrap = has_plan || self.surface.layout_handle.is_some();
 
-        let mut plan_wrap_width = None;
-        let plan = if has_plan {
+        let mut used_wrap_width = None;
+        let mut wrap_confirmed = !self.wrap;
+        let mut expected_gutter_w = 0.0f32;
+        let mut pad_x2 = 2.0 * pad_x;
+        let mut wrap_pending = false;
+        let mut active_line_for_syntax: Option<usize> = None;
+        let (plan, row_fills) = if has_plan {
+            let mut display_edit_tmp: Option<TextEdit> = None;
             let (display_text, line_count, active_line) = if has_folds {
-                let focus_clamped = edit.focus.min(edit.text.len());
-                let active_src = edit.text.as_bytes()[..focus_clamped].iter().filter(|&&b| b == b'\n').count();
+                let focus_clamped = if edit.is_composing() {
+                    edit.focus.min(edit.text.len())
+                } else {
+                    step_back_trailing_newline(edit.text.as_bytes(), edit.anchor, edit.focus)
+                };
+                let active_src = count_newlines(&edit.text.as_bytes()[..focus_clamped]);
                 let display_text = if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
                     match &fold_byte_map {
                         Some(bm) => bm.display_text(&edit.text),
                         None => Cow::Borrowed(edit.text.as_str()),
                     }
                 } else {
-                    let mut tmp = edit.clone();
+                    let mut tmp = edit.view_snapshot();
                     if !fold_conceal.is_empty() {
                         tmp.set_concealed(fold_conceal.iter().cloned());
                     }
-                    Cow::Owned(display_text_and_caret(&tmp).0.into_owned())
+                    let text = Cow::Owned(display_text_and_caret(&tmp).0.into_owned());
+                    display_edit_tmp = Some(tmp);
+                    text
                 };
                 (display_text, source_line_count, active_src)
             } else {
-                let (display_text, display_caret) = display_text_and_caret(&edit);
+                let (display_text, display_caret) = display_text_and_caret(edit);
                 let bytes = display_text.as_bytes();
                 let caret_clamped = display_caret.min(bytes.len());
-                let active_line = bytes[..caret_clamped].iter().filter(|&&b| b == b'\n').count();
-                let tail_newlines = bytes[caret_clamped..].iter().filter(|&&b| b == b'\n').count();
+                let active_line = count_newlines(&bytes[..caret_clamped]);
+                let tail_newlines = count_newlines(&bytes[caret_clamped..]);
                 (display_text, active_line + tail_newlines + 1, active_line)
             };
-            let wrap_width = resolve_wrap(line_count);
-            plan_wrap_width = wrap_width;
-            let source_text: &str = if has_folds { &edit.text } else { &display_text };
-            GutterPlan::build_with_folds(
-                source_text,
-                &display_text,
+            active_line_for_syntax = Some(active_line);
+            let resolved = self.surface.resolve_wrap_width(
+                self.wrap,
+                gutter_slot.as_ref(),
+                site_key,
+                call_site_key,
                 line_count,
                 style,
-                GutterOptions {
-                    first_line: self.surface.first_line,
-                    min_digits: self.surface.gutter_digits,
-                    explicit_width: self.gutter_width,
-                    active_line: Some(active_line),
-                    wrap_width,
-                    wrap_anywhere: self.wrap_anywhere,
-                    line_starts: None,
-                    format_numbers: self.surface.line_numbers,
-                },
-                has_folds.then_some(&fold_map),
-                fold_byte_map.as_ref(),
-            )
+                self.gutter_width,
+                has_folds,
+            );
+            used_wrap_width = resolved.wrap_width;
+            wrap_confirmed = resolved.confirmed;
+            expected_gutter_w = resolved.expected_gutter_w;
+            pad_x2 = resolved.pad_x2;
+            wrap_pending = self.wrap && resolved.wrap_width.is_none();
+            let source_text: &str = if has_folds { &edit.text } else { &display_text };
+            let gutter_opts = GutterOptions {
+                first_line: self.surface.first_line,
+                min_digits: self.surface.gutter_digits,
+                explicit_width: self.gutter_width,
+                active_line: Some(active_line),
+                wrap_width: resolved.wrap_width,
+                wrap_pending,
+                wrap_anywhere: self.wrap_anywhere,
+                line_starts: None,
+                format_numbers: self.surface.line_numbers,
+            };
+            let plan = if edit.is_secure() {
+                GutterPlan::build_with_folds_secure(
+                    source_text,
+                    &display_text,
+                    line_count,
+                    style,
+                    gutter_opts,
+                    has_folds.then_some(&fold_map),
+                    fold_byte_map.as_ref(),
+                )
+            } else {
+                GutterPlan::build_with_folds(
+                    source_text,
+                    &display_text,
+                    line_count,
+                    style,
+                    gutter_opts,
+                    has_folds.then_some(&fold_map),
+                    fold_byte_map.as_ref(),
+                )
+            };
+            let row_fills = if project_line_fills_on {
+                if edit.has_display_transforms() || edit.preedit().is_some() {
+                    let display_edit: &TextEdit = match &display_edit_tmp {
+                        Some(tmp) => tmp,
+                        None => edit,
+                    };
+                    let display_starts = resolve_line_starts(&display_text, None);
+                    let display_plan_owned = (display_starts.len() != plan.visible_line_count()).then(|| {
+                        let disp_opts = GutterOptions { active_line: None, format_numbers: false, ..gutter_opts };
+                        GutterPlan::build_with_folds(
+                            &display_text,
+                            &display_text,
+                            display_starts.len(),
+                            style,
+                            disp_opts,
+                            None,
+                            None,
+                        )
+                    });
+                    let bounds_plan = display_plan_owned.as_ref().unwrap_or(&plan);
+                    let collapsed_src = fold_map
+                        .has_collapsed()
+                        .then(|| (source_starts.as_deref().unwrap_or(&[]), edit.text.len(), &plan));
+                    project_display_line_fills(
+                        &line_fills,
+                        display_edit,
+                        &display_starts,
+                        display_text.len(),
+                        collapsed_src,
+                        bounds_plan,
+                    )
+                } else {
+                    project_line_fills(&line_fills, source_starts.as_deref().unwrap_or(&[]), edit.text.len(), &plan)
+                }
+            } else {
+                Vec::new()
+            };
+            (plan, row_fills)
         } else {
-            GutterPlan::default()
+            (GutterPlan::default(), Vec::new())
         };
 
         if let Some(handle) = &self.surface.layout_handle {
             let starts = source_starts.unwrap_or_else(|| resolve_line_starts(&edit.text, None));
-            let wrap_width = if has_plan { plan_wrap_width } else { resolve_wrap(starts.len()) };
-            let wrap_settled = !self.wrap || explicit_wrap_width.is_some() || cached_w.is_some();
-            let snapshot = CodeLayoutSnapshot::build_with_folds(
+            let (wrap_width, pending, confirmed) = if has_plan {
+                (used_wrap_width, wrap_pending, wrap_confirmed)
+            } else {
+                let resolved = self.surface.resolve_wrap_width(
+                    self.wrap,
+                    gutter_slot.as_ref(),
+                    site_key,
+                    call_site_key,
+                    starts.len(),
+                    style,
+                    self.gutter_width,
+                    has_folds,
+                );
+                used_wrap_width = resolved.wrap_width;
+                expected_gutter_w = resolved.expected_gutter_w;
+                pad_x2 = resolved.pad_x2;
+                (resolved.wrap_width, self.wrap && resolved.wrap_width.is_none(), resolved.confirmed)
+            };
+            let snapshot = CodeLayoutSnapshot::build_with_folds_inner(
                 &edit.text,
                 starts,
                 fold_map,
@@ -172,23 +303,60 @@ impl CodeEditor {
                     wrap_anywhere: self.wrap_anywhere,
                     line_starts: None,
                 },
+                !pending,
+                edit.is_secure(),
             );
-            handle.publish_snapshot(snapshot, wrap_settled);
+            let settled = confirmed
+                || (explicit_wrap_width.is_some()
+                    && handle.text_rect().is_some_and(|r| r[2].is_finite() && r[2] > 0.0));
+            handle.publish_snapshot(snapshot, settled);
         }
 
-        // Syntax highlighting spans (cached per revision) + user spans.
-        let spans = self.surface.take_merged_spans(k, self.highlighter.as_ref(), self.highlight_key, lang, &edit.text);
+        // Syntax highlighting spans (incrementally cached per model & revision) + user spans;
+        // never pass secure plaintext into the shared highlight cache or bracket matcher.
+        let (spans, syntax_pending) = if edit.is_secure() {
+            (rune::SharedSpans::from_vec(std::mem::take(&mut self.surface.extra_spans)), None)
+        } else {
+            if !edit.text.is_empty()
+                && (self.highlighter.is_some() || lang.is_some())
+                && edit.certified_text_hash().is_none()
+            {
+                let _ = edit.certify_text_hash();
+            }
+            let active_line = active_line_for_syntax.unwrap_or_else(|| {
+                let focus = edit.focus.min(edit.text.len());
+                count_newlines(&edit.text.as_bytes()[..focus])
+            });
+            self.surface.take_merged_editor_spans(
+                k,
+                self.highlighter.as_ref(),
+                self.highlight_key,
+                lang,
+                edit,
+                active_line,
+            )
+        };
         let min_inner = self.surface.min_inner(line_px, pad_y);
+        let focused = edit.focused;
+        let bracket_pair = (self.highlight_matching_brackets
+            && !disabled
+            && !edit.is_secure()
+            && !edit.is_composing()
+            && edit.anchor == edit.focus)
+            .then(|| find_matching_bracket(&edit.text, edit.focus))
+            .flatten();
 
-        let mut field = editor_input(k, &edit, style, ink, self.placeholder.clone(), hint)
+        let mut field = editor_input_spec(k, spec, style, ink, self.placeholder.clone(), hint)
             .dir(Direction::Ltr)
             .w_full()
             .min_h(min_inner)
-            .line_home_end(self.line_home_end)
             .reveal_caret_on_focus(self.reveal_caret_on_focus)
             .spellcheck(self.spellcheck)
             .text_substitutions(rune::TextSubstitutions::NONE)
+            .autocapitalize(rune::Autocapitalize::None)
+            .autocorrect(false)
             .trailing_space_on_double_click(self.trailing_space_on_double_click)
+            .multi_caret_click(self.multi_caret_click)
             .invalid(self.invalid)
             .read_only(self.read_only);
         field = name_field(
@@ -200,15 +368,28 @@ impl CodeEditor {
         );
         if !self.wrap {
             field = field.nowrap();
-        } else if self.wrap_anywhere {
-            field = field.wrap_anywhere();
+        } else {
+            field = if self.wrap_anywhere { field.wrap_anywhere().wrap_greedy() } else { field.wrap_greedy() };
         }
-        field = attach_layout_observer(field, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
-        let line_fills = std::mem::take(&mut self.surface.line_fills);
+        field = attach_layout_observer(
+            field,
+            self.wrap,
+            gutter_slot,
+            site_key,
+            call_site_key,
+            used_wrap_width,
+            expected_gutter_w,
+            pad_x2,
+            consumed_wrap,
+            self.surface.layout_handle.clone(),
+        );
+        field = spans.apply_to_el(field);
+        let field_line_fills = if self.surface.line_fills_include_gutter { Vec::new() } else { line_fills };
+        let text_decorations = std::mem::take(&mut self.surface.text_decorations);
         with_some!(field:
-            (!spans.is_empty()).then_some(spans) => spans,
             (!fold_conceal.is_empty()).then_some(fold_conceal) => conceal,
-            (!line_fills.is_empty()).then_some(line_fills) => line_fills,
+            (!field_line_fills.is_empty()).then_some(field_line_fills) => line_fills,
+            (!text_decorations.is_empty()).then_some(text_decorations) => text_decorations,
             self.caret_color => caret_color,
             self.caret_blink => caret_blink,
             self.caret_style => caret_style,
@@ -221,12 +402,7 @@ impl CodeEditor {
 
         // Paint-only caller highlights + matching bracket highlights (zero text reshaping).
         let mut text_highlights = std::mem::take(&mut self.surface.text_highlights);
-        if self.highlight_matching_brackets
-            && !disabled
-            && !edit.is_composing()
-            && edit.anchor == edit.focus
-            && let Some((open, close)) = find_matching_bracket(&edit.text, edit.focus)
-        {
+        if let Some((open, close)) = bracket_pair {
             let bg = c.border_focus.alpha(if k.dark { 0.24 } else { 0.16 });
             let ring = c.border_focus.alpha(if k.dark { 0.55 } else { 0.45 });
             let r = k.radius_xs().min(2.0);
@@ -241,11 +417,18 @@ impl CodeEditor {
             field = field.text_highlights(text_highlights);
         }
 
+        let gutter_select = if !disabled && self.gutter_line_selection {
+            self.lens.clone().map(|lens| EditorGutterSelect { lens, on_selection: self.on_selection.clone() })
+        } else {
+            None
+        };
+
         // Attach interactive handlers when enabled.
         if !disabled {
             let edit_opts = EditOptions {
                 indent: self.indent,
                 indent_with_tab: self.indent_with_tab,
+                handle_enter: self.handle_enter,
                 auto_indent: self.auto_indent,
                 auto_close_pairs: self.auto_close_pairs,
             };
@@ -256,23 +439,43 @@ impl CodeEditor {
             let sel_for_key = self.on_selection.clone();
 
             with_some!(field: self.lens => on_edit_handler, self.on_submit => on_submit_handler);
-            if !read_only && let Some(lens) = lens_for_key {
+            let line_home_end = self.line_home_end;
+            if let Some(lens) = lens_for_key {
                 let composed = KeyHandler::from_erased(move |mut s, ev, tx| {
+                    // Sync `line_home_end` lazily on Home/End instead of setting
+                    // `El::line_home_end` (whose focus-sync override discards and re-measures
+                    // the initial frame and every fresh `TextEdit` replacement).
+                    if matches!(ev.key, rune::Key::Home | rune::Key::End)
+                        && let Some(e) = lens.try_call(s.reborrow())
+                        && e.line_home_end() != line_home_end
+                    {
+                        e.set_line_home_end(line_home_end);
+                    }
                     if let Some(hook) = &user_key
                         && hook.call(s.reborrow(), ev, tx)
                     {
                         return true;
                     }
-                    // `(text length, text hash, selection)` before the key, and whether it was handled.
-                    let Some(((before_len, before_hash, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
-                        let before = (e.text.len(), hash_of(&e.text), (e.anchor, e.focus));
+                    if read_only {
+                        return false;
+                    }
+                    // `(content_revision, caret_stamp)` before the key, and whether it was handled.
+                    // `handle_code_key` mutates only through `TextEdit` editing methods, so
+                    // `content_revision()` detects text changes in O(1) without hashing the doc,
+                    // and `caret_stamp()` tracks primary and secondary carets (including bidi
+                    // affinity) with zero allocation in single-caret mode (and is skipped when no
+                    // listener is registered).
+                    let Some(((before_rev, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
+                        let before = (e.content_revision(), sel_for_key.is_some().then(|| e.caret_stamp()));
                         (before, handle_code_key(e, ev, edit_opts))
                     }) else {
                         return false;
                     };
                     let (text_changed, sel_changed) = lens.try_call(s.reborrow()).map_or((false, false), |e| {
-                        let tc = e.text.len() != before_len || hash_of(&e.text) != before_hash;
-                        (tc, (e.anchor, e.focus) != before_sel)
+                        (
+                            e.content_revision() != before_rev,
+                            before_sel.as_ref().is_some_and(|prev| !prev.same_carets(&e.caret_stamp())),
+                        )
                     });
                     if text_changed && let Some(f) = &change_for_key {
                         f.call(s.reborrow(), tx);
@@ -286,6 +489,7 @@ impl CodeEditor {
             } else if let Some(user_key) = user_key {
                 field = field.on_input_key_handler(user_key);
             }
+            let on_hover_offset = self.surface.on_hover_offset.take();
             with_some!(field:
                 self.on_change => on_input_change_handler,
                 self.on_selection => on_input_selection_handler,
@@ -293,6 +497,7 @@ impl CodeEditor {
                 self.on_paste => on_input_paste_handler,
                 self.on_copy => on_input_copy_handler,
                 self.on_secondary => on_secondary_press_local_handler,
+                on_hover_offset => on_hover_offset_handler,
             );
             if let Some((build_menu, pick_menu)) = self.field_menu {
                 field = field.field_menu_handler(build_menu, pick_menu);
@@ -305,19 +510,51 @@ impl CodeEditor {
             &self.surface,
             SurfaceBody {
                 code_el: field,
-                plan: &plan,
+                plan,
                 style,
                 pad_x,
                 pad_y,
                 min_inner,
                 wrap: self.wrap,
                 active_bg: (self.highlight_active_line && !disabled).then(|| active_line_bg(k)),
+                row_fills,
+                gutter_line_fills,
+                explicit_gutter_width: self.gutter_width.is_some_and(|w| w.is_finite() && w > 0.0),
                 stretch_body: false,
+                editor_select: gutter_select,
                 disabled,
             },
         );
 
         let mut root = col().role("textbox").dir(Direction::Ltr).child(content);
+        if let Some(k_id) = self.surface.key {
+            root = root.key(k_id);
+        }
+        if let Some((pending_rev, step_seq)) = syntax_pending {
+            let wake_key = rune::WakeKey::new(crate::syntax::hash_of((
+                "code_editor::syntax_tick",
+                site_key,
+                pending_rev,
+                step_seq,
+            )));
+            root = root.child(
+                el().key(format!("syntax-tick-{pending_rev}-{step_seq}"))
+                    .pin(Some(0.0), Some(0.0), None, None)
+                    .size(0.0, 0.0)
+                    .transition(rune::Transition::none())
+                    .inert()
+                    .a11y_hidden()
+                    .on_layout_any(move |_, tx| {
+                        tx.instant();
+                        tx.wake_after_key(wake_key, std::time::Duration::ZERO);
+                    })
+                    .on_drawn_layout_handler(rune::LayoutHandler::any(|_, tx| tx.live_only()))
+                    .on_unmount_any(move |tx| {
+                        tx.cancel_wake(wake_key);
+                        tx.live_only();
+                    }),
+            );
+        }
         if !self.surface.plain && self.surface.internal_scroll {
             root = root.clip_rounded(k.field_metrics().radius);
         }
@@ -325,32 +562,55 @@ impl CodeEditor {
             Some(w) => root.w(w),
             None => root.w_full(),
         };
-        field_shell(k, root, self.surface.plain, self.state, self.invalid, edit.focused)
+        field_shell(k, root, self.surface.plain, self.state, self.invalid, focused)
     }
 }
 
 /// Attaches wrap-width measurement and/or [`CodeLayoutHandle`] text-rect observation to a code text
 /// element.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn attach_layout_observer(
     el: El,
     wrap: bool,
-    gutter_slot: Option<Rc<RefCell<GutterCaches>>>,
+    gutter_slot: Option<(Rc<RefCell<GutterCaches>>, Rc<()>)>,
     site_key: u64,
+    call_site_key: u64,
+    used_wrap_width: Option<f32>,
+    expected_gutter_w: f32,
+    pad_x2: f32,
+    consumed_wrap: bool,
     layout_handle: Option<CodeLayoutHandle>,
 ) -> El {
-    if wrap && let Some(slot) = gutter_slot {
+    if wrap && let Some((slot, pass)) = gutter_slot {
+        let mounted_pin = slot.borrow_mut().pin_wrap_width_for_call_site(site_key, call_site_key, pass);
         el.on_layout_any_exact(move |rect, tx| {
-            let changed = slot.borrow_mut().update_wrap_width(site_key, rect[2]);
+            let _keep_alive = &mounted_pin;
+            let has_valid_width = rect[2].is_finite() && rect[2] > 0.0;
+            let was_pending = if has_valid_width {
+                slot.borrow_mut().record_wrap_width_for_call_site(
+                    site_key,
+                    call_site_key,
+                    rect[2],
+                    expected_gutter_w,
+                    pad_x2,
+                )
+            } else {
+                slot.borrow_mut().clear_wrap_width_for_call_site(site_key, call_site_key);
+                false
+            };
+            let width_matches = has_valid_width && used_wrap_width.map(f32::to_bits) == Some(rect[2].to_bits());
+            let needs_rebuild = consumed_wrap && has_valid_width && (was_pending || !width_matches);
             if let Some(handle) = &layout_handle {
-                handle.record_text_rect(rect, !changed);
+                handle.record_text_rect(rect, width_matches);
             }
-            if !changed {
+            if !needs_rebuild {
                 tx.live_only();
             }
         })
     } else if let Some(h) = layout_handle {
-        el.on_layout_any(move |rect, tx| {
-            h.record_text_rect(rect, true);
+        el.on_layout_any_exact(move |rect, tx| {
+            let settled = !wrap || (rect[2].is_finite() && rect[2] > 0.0);
+            h.record_text_rect(rect, settled);
             tx.live_only();
         })
     } else {
@@ -360,22 +620,26 @@ pub(super) fn attach_layout_observer(
 
 /// Inputs for assembling the shared code pane, optional line-number gutter, horizontal scroll
 /// container, and vertical scroll viewport.
-pub(super) struct SurfaceBody<'a> {
+pub(super) struct SurfaceBody {
     pub(super) code_el: El,
-    pub(super) plan: &'a GutterPlan,
+    pub(super) plan: GutterPlan,
     pub(super) style: TextStyle,
     pub(super) pad_x: f32,
     pub(super) pad_y: f32,
     pub(super) min_inner: f32,
     pub(super) wrap: bool,
     pub(super) active_bg: Option<Color>,
+    pub(super) row_fills: Vec<ProjectedRowFill>,
+    pub(super) gutter_line_fills: Vec<GutterLineFill>,
+    pub(super) explicit_gutter_width: bool,
     pub(super) stretch_body: bool,
+    pub(super) editor_select: Option<EditorGutterSelect>,
     pub(super) disabled: bool,
 }
 
 /// Builds the shared code pane (with optional active-line band), optional horizontal scroll
 /// viewport, optional line-number gutter, and vertical scroll wrapper.
-pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: SurfaceBody<'_>) -> El {
+pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: SurfaceBody) -> El {
     let mut code_pane = col().key("code-pane").dir(Direction::Ltr).py(b.pad_y).px(b.pad_x);
     if !b.wrap && surface.internal_scroll {
         code_pane = code_pane.w_full();
@@ -389,6 +653,11 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
                 .motion(Spring::NONE)
                 .motion_intent(MotionIntent::STEP),
         );
+    }
+    if !b.row_fills.is_empty() {
+        for fill_el in build_code_pane_row_fills(&b.row_fills, b.pad_y, !surface.line_numbers) {
+            code_pane = code_pane.child(fill_el);
+        }
     }
     code_pane = code_pane.child(b.code_el);
 
@@ -415,8 +684,19 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
             b.pad_y,
             b.min_inner,
             b.active_bg,
+            &b.row_fills,
+            &b.gutter_line_fills,
             surface.on_fold_toggle.as_ref(),
             surface.fold_labels.as_ref(),
+            super::gutter::GutterMarkersConfig {
+                markers: &surface.markers,
+                explicit_lanes: surface.gutter_marker_lanes,
+                explicit_width: b.explicit_gutter_width,
+                key_prefix: surface.key.as_deref(),
+                on_press: surface.on_marker_press.as_ref(),
+            },
+            surface.on_gutter_press.as_ref(),
+            b.editor_select,
             b.disabled,
         ));
     }

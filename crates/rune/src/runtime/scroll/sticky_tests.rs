@@ -1,3 +1,7 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Align, Live, Side, col, el, row};
 
@@ -233,7 +237,7 @@ fn cached_section_with_sticky_descendant_stays_live_on_scroll() {
     rt.frame(0.0);
     let cached = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cached")).unwrap();
     assert!(rt.paint.cache_live_scratch[cached], "sticky contents must not reuse a frozen raster");
-    assert!(!rt.paint.node_caches.contains_key(&rt.tree.nodes[cached].id));
+    assert!(!rt.paint.node_caches.or_init().contains_key(&rt.tree.nodes[cached].id));
     let h = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("header")).unwrap();
     assert_eq!(h.rect[1], 0.0);
     assert_eq!(h.stuck, 100.0);
@@ -948,7 +952,7 @@ fn indexed_anchor_keeps_and_finish_keeps_parity_with_retained_and_growth() {
     rt.frame(0.0);
     rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 160.0));
     rt.frame(1.0 / 60.0);
-    let off0 = rt.scroll.scrolls[&rt.node("vp").unwrap().id].offset;
+    let off0 = rt.scroll.scrolls[&rt.node("root/vp").unwrap().id].offset;
     assert!((off0 - 160.0).abs() < 1.0);
 
     let settle = |rt: &mut Runtime<AnchorRetainedState>, dt: f64| {
@@ -967,7 +971,7 @@ fn indexed_anchor_keeps_and_finish_keeps_parity_with_retained_and_growth() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.retained_stats().splices, 1);
     assert!(!rt.scroll.requests.has_keeps());
-    assert!((rt.scroll.scrolls[&rt.node("vp").unwrap().id].offset - off0).abs() < 0.5);
+    assert!((rt.scroll.scrolls[&rt.node("root/vp").unwrap().id].offset - off0).abs() < 0.5);
 
     // 2. Animated growth prepend inside the anchored viewport captures via NodeLists::scrolls,
     //    stays held while growth animates (finish_keeps sparse check), and compensates offset.
@@ -979,7 +983,7 @@ fn indexed_anchor_keeps_and_finish_keeps_parity_with_retained_and_growth() {
     assert!(rt.scroll.requests.has_keeps(), "active growth must keep scroll anchor alive");
     settle(&mut rt, 1.0 / 60.0);
     assert!(!rt.scroll.requests.has_keeps(), "settled growth must release scroll anchor");
-    let off1 = rt.scroll.scrolls[&rt.node("vp").unwrap().id].offset;
+    let off1 = rt.scroll.scrolls[&rt.node("root/vp").unwrap().id].offset;
     assert!(
         (off1 - (off0 + 80.0)).abs() < 1.5,
         "anchored viewport must compensate prepended growth (got {off1} vs {})",

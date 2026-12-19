@@ -279,13 +279,17 @@ impl WebViewportKeyboard {
     }
 }
 
-/// Parsed browser `visualViewport` vertical band plus whether pinch-zoom (`scale > 1.01`) is active.
+/// Parsed browser `visualViewport` vertical band plus pinch-zoom and closed-keyboard displacement flags.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WebVisualViewport {
     /// Resolved unscaled `[top, bottom, layout_h]` band in layout CSS points.
     pub(crate) band: [f32; 3],
     /// True when `visualViewport.scale > 1.01` (legacy `keyboardShift` stays disabled while zoomed).
     pub(crate) zoomed: bool,
+    /// True when unzoomed, the virtual keyboard is closed (`layout_h - vh <= RESIZE_KB_CLOSE_THRESHOLD`),
+    /// and `visualViewport.offsetTop` remains displaced past 0.5 CSS pt (e.g. stuck iOS pan after
+    /// flicking the keyboard down).
+    pub(crate) displaced: bool,
 }
 
 /// Resolves a raw browser `visualViewport` band `(top, bottom, layout_h)` at pinch-zoom `scale`
@@ -314,13 +318,21 @@ pub(crate) fn resolve_scaled_visual_viewport(
         return None;
     }
     if scale <= PINCH_ZOOM_SCALE_THRESHOLD {
-        let clamped_bottom = bottom.min(layout_h);
-        if clamped_bottom <= top {
-            return None;
+        let vh = bottom - top;
+        let clamped_top = top.clamp(0.0, layout_h);
+        let clamped_bottom = (clamped_top + vh).min(layout_h);
+        let displaced = (layout_h - vh) <= RESIZE_KB_CLOSE_THRESHOLD && top.abs() > 0.5;
+        if clamped_bottom <= clamped_top {
+            return displaced.then_some(WebVisualViewport {
+                band: [0.0, layout_h, layout_h],
+                zoomed: false,
+                displaced: true,
+            });
         }
         return Some(WebVisualViewport {
-            band: [top, clamped_bottom, layout_h],
+            band: [clamped_top, clamped_bottom, layout_h],
             zoomed: false,
+            displaced,
         });
     }
     let unscaled_h = (bottom - top) * scale;
@@ -330,13 +342,14 @@ pub(crate) fn resolve_scaled_visual_viewport(
     Some(WebVisualViewport {
         band: [0.0, unscaled_h, layout_h],
         zoomed: true,
+        displaced: false,
     })
 }
 
 /// Parses a `platform.js` `visual` JSON array (`[top, bottom, layout_h]` when unzoomed or
 /// unclamped `[top, top + vh, layout_h, scale]` when pinch-zoomed past `1.01`), returning the
 /// resolved unscaled band + zoom flag, or `None` on pure pinch-zoom / invalid input.
-pub(crate) fn parse_web_visual_viewport(value: &serde_json::Value) -> Option<WebVisualViewport> {
+pub(crate) fn parse_web_visual_viewport(value: &rune_json::Value) -> Option<WebVisualViewport> {
     let [top, bottom, layout_h] = super::platform_events::parse_visual_viewport(value)?;
     let scale = match value.as_array()?.get(3) {
         None => 1.0,
@@ -409,6 +422,351 @@ pub(crate) fn apply_web_viewport(
         needs_frame: kb_changed || metrics_dirtied || caret_follow,
         has_visual_band: res.visual_viewport_y.is_some(),
         caret_follow,
+    }
+}
+
+/// Maximum pinched surface pixel area (`4096 × 4096` = 64 MiB RGBA8) so accessibility or trackpad
+/// pinch-zoom cannot exhaust GPU/Wasm backing memory. Never downgrades native unpinched DPR.
+pub(crate) const MAX_PINCH_SURFACE_PIXELS: u64 = 16_777_216;
+/// Upper bound on browser `visualViewport.scale` applied to backing-store resolution.
+pub(crate) const MAX_PINCH_ZOOM: f32 = 8.0;
+/// Quantization step for pinch-zoomed backing-store scales so smooth pinch gestures avoid
+/// reallocating swapchains and text atlases on every fractional scale tick.
+pub(crate) const PINCH_SCALE_STEP: f32 = 0.25;
+
+/// Resolved web canvas backing-store physical size, logical CSS viewport, and effective scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WebSurfaceGeometry {
+    /// Physical backing-store dimensions clamped to `max_dim` and pinch area budget.
+    pub(crate) physical: (u32, u32),
+    /// Logical viewport dimensions in CSS points (`physical / scale`).
+    pub(crate) viewport: (f32, f32),
+    /// Effective device-pixels-per-CSS-point backing scale passed to `RuntimeCore::set_viewport`.
+    pub(crate) scale: f32,
+}
+
+/// Sanitizes a host `devicePixelRatio` into a finite positive scale (defaulting to `1.0`).
+#[inline]
+pub(crate) fn sanitize_device_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.max(1e-3)
+    } else {
+        1.0
+    }
+}
+
+/// Sanitizes a browser `visualViewport.scale` into `1.0` when unpinched (`<= 1.01` or invalid),
+/// or a finite scale clamped to `[1.0, MAX_PINCH_ZOOM]` when pinch-zoomed.
+#[inline]
+pub(crate) fn sanitize_pinch_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > PINCH_ZOOM_SCALE_THRESHOLD {
+        scale.min(MAX_PINCH_ZOOM)
+    } else {
+        1.0
+    }
+}
+
+/// Parses the optional 4th element (`scale`) of `platform.js`'s `visual` JSON array, returning
+/// `1.0` when absent, invalid, or at/below the pinch-zoom threshold (`1.01`).
+pub(crate) fn parse_web_pinch_scale(value: &rune_json::Value) -> f32 {
+    value
+        .as_array()
+        .and_then(|v| v.get(3))
+        .and_then(rune_json::Value::as_f64)
+        .map_or(1.0, |s| sanitize_pinch_scale(s as f32))
+}
+
+/// Whether a web canvas may scale its physical backing store with browser pinch-zoom: restricted
+/// to full-window GPU canvases (`!embedded && !document && !fit_height && is_gpu`).
+#[inline]
+pub(crate) const fn pinch_scale_eligible(
+    embedded: bool,
+    document: bool,
+    fit_height: bool,
+    is_gpu: bool,
+) -> bool {
+    !embedded && !document && !fit_height && is_gpu
+}
+
+/// Computes the rounded physical dimensions `(w, h)` for a CSS box at backing scale `scale`.
+#[inline]
+fn rounded_surface_dims(css_size: (f32, f32), scale: f32) -> (u64, u64) {
+    let rw = (css_size.0 as f64 * scale as f64).round().max(1.0) as u64;
+    let rh = (css_size.1 as f64 * scale as f64).round().max(1.0) as u64;
+    (rw, rh)
+}
+
+/// Computes an isotropic scale whose rounded physical dimensions stay within `max_dim` along both
+/// axes without squashing the logical aspect ratio.
+#[inline]
+fn isotropic_dim_capped_scale(css_size: (f32, f32), max_dim: u32) -> f32 {
+    let limit = max_dim.max(1) as f64;
+    let max_side = (css_size.0 as f64).max(css_size.1 as f64);
+    if !max_side.is_finite() || max_side <= 0.0 {
+        return 1.0;
+    }
+    let mut s = (limit / max_side) as f32;
+    let limit_u64 = max_dim.max(1) as u64;
+    // Guard against f32 rounding nudging the rounded dominant side 1 px past `max_dim`.
+    while s > 1e-3 {
+        let (rw, rh) = rounded_surface_dims(css_size, s);
+        if rw <= limit_u64 && rh <= limit_u64 {
+            break;
+        }
+        s = (s - 1e-4).max(1e-3);
+    }
+    sanitize_device_scale(s)
+}
+
+/// Computes the effective backing-store scale for a canvas of CSS size `css_size` under
+/// `device_scale` and browser `pinch_scale`, respecting `max_dim` and [`MAX_PINCH_SURFACE_PIXELS`].
+///
+/// - When unpinched (`pinch <= 1.01`), preserves exact unquantized fractional `device_scale`
+///   without ever downgrading native high-DPI displays (e.g. 6K), unless a side exceeds
+///   `max_dim`, in which case the scale caps isotropically so logical aspect ratio never squashes.
+/// - When pinched, snaps `device_scale * pinch` to [`PINCH_SCALE_STEP`] (`0.25`) increments never
+///   below `base` (when `base` fits `max_dim`), and steps down by [`PINCH_SCALE_STEP`] whenever
+///   the **rounded** physical dimensions exceed `max_dim` or `MAX_PINCH_SURFACE_PIXELS.max(base_px)`.
+pub(crate) fn pinched_surface_scale(
+    device_scale: f32,
+    pinch_scale: f32,
+    css_size: (f32, f32),
+    max_dim: u32,
+) -> f32 {
+    let base = sanitize_device_scale(device_scale);
+    let pinch = sanitize_pinch_scale(pinch_scale);
+    let (cw, ch) = css_size;
+    let has_css = cw.is_finite() && ch.is_finite() && cw > 0.0 && ch > 0.0;
+    if !has_css {
+        if pinch <= 1.0 {
+            return base;
+        }
+        let raw = base * pinch;
+        return ((raw / PINCH_SCALE_STEP).round() * PINCH_SCALE_STEP).max(base);
+    }
+    let limit_u64 = max_dim.max(1) as u64;
+    let (base_rw, base_rh) = rounded_surface_dims(css_size, base);
+    if base_rw > limit_u64 || base_rh > limit_u64 {
+        return isotropic_dim_capped_scale(css_size, max_dim);
+    }
+    if pinch <= 1.0 {
+        return base;
+    }
+    let raw = base * pinch;
+    let stepped = ((raw / PINCH_SCALE_STEP).round() * PINCH_SCALE_STEP).max(base);
+    let limit = limit_u64 as f64;
+    let cw64 = cw as f64;
+    let ch64 = ch as f64;
+    let pixel_budget = MAX_PINCH_SURFACE_PIXELS.max(base_rw.saturating_mul(base_rh));
+    let dim_cap = (limit / cw64).min(limit / ch64);
+    let area_cap = (pixel_budget as f64 / (cw64 * ch64)).sqrt();
+    let cap = dim_cap.min(area_cap);
+    if !cap.is_finite() || cap <= base as f64 {
+        return base;
+    }
+    let capped = (stepped as f64).min(cap);
+    let mut candidate =
+        (((capped / PINCH_SCALE_STEP as f64).floor() * PINCH_SCALE_STEP as f64) as f32).max(base);
+    while candidate > base {
+        let (rw, rh) = rounded_surface_dims(css_size, candidate);
+        if rw <= limit_u64 && rh <= limit_u64 && rw.saturating_mul(rh) <= pixel_budget {
+            return candidate;
+        }
+        candidate = (candidate - PINCH_SCALE_STEP).max(base);
+    }
+    base
+}
+
+/// Resolves the physical canvas dimensions, logical viewport, and effective scale for a web
+/// surface resize (or `None` when the canvas is zero-sized / suspended).
+pub(crate) fn resolve_web_surface_geometry(
+    reported: (u32, u32),
+    css_rect: Option<(f32, f32)>,
+    device_scale: f32,
+    pinch_scale: f32,
+    pinch_eligible: bool,
+    max_dim: u32,
+) -> Option<WebSurfaceGeometry> {
+    let base = sanitize_device_scale(device_scale);
+    let limit = max_dim.max(1);
+    let css = css_rect.filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+    let fixed_base = match css {
+        Some((w, h)) => {
+            let fix = |got: u32, side: f32| {
+                let want = (side * base).round().max(1.0);
+                if (got as f32 - want).abs() > base.ceil() + 1.0 {
+                    want as u32
+                } else {
+                    got
+                }
+            };
+            (fix(reported.0, w), fix(reported.1, h))
+        }
+        None => reported,
+    };
+    if fixed_base.0 == 0 || fixed_base.1 == 0 {
+        return None;
+    }
+    let css_for_scale = css.unwrap_or((fixed_base.0 as f32 / base, fixed_base.1 as f32 / base));
+    let scale = if pinch_eligible {
+        pinched_surface_scale(base, pinch_scale, css_for_scale, limit)
+    } else if fixed_base.0 > limit || fixed_base.1 > limit {
+        isotropic_dim_capped_scale(css_for_scale, limit)
+    } else {
+        base
+    };
+    let raw_physical = if (scale - base).abs() > 1e-6 {
+        let (rw, rh) = rounded_surface_dims(css_for_scale, scale);
+        (rw.min(limit as u64) as u32, rh.min(limit as u64) as u32)
+    } else {
+        (fixed_base.0.min(limit), fixed_base.1.min(limit))
+    };
+    let viewport = (raw_physical.0 as f32 / scale, raw_physical.1 as f32 / scale);
+    Some(WebSurfaceGeometry { physical: raw_physical, viewport, scale })
+}
+
+/// Rescales a physical pixel size recorded at `from_scale` to `to_scale`, preserving zero axes and
+/// sanitizing non-positive/non-finite scales via [`sanitize_device_scale`].
+#[inline]
+pub(crate) fn rescale_physical_size(size: (u32, u32), from_scale: f32, to_scale: f32) -> (u32, u32) {
+    let (from, to) = (sanitize_device_scale(from_scale), sanitize_device_scale(to_scale));
+    if (to - from).abs() <= 1e-6 { return size; }
+    let ratio = to as f64 / from as f64;
+    let axis = |v: u32| if v == 0 { 0 } else { (v as f64 * ratio).round().clamp(1.0, u32::MAX as f64) as u32 };
+    (axis(size.0), axis(size.1))
+}
+
+/// Resolves an `App::web_document` `(view, band)` in CSS points without compounding overscan
+/// skirts across repeated fallback resizes.
+///
+/// Prefers finite positive `large_viewport` (`100lvh`), then `live_window_inner_h`
+/// (`window.innerHeight`), then `last_view_css` (prior un-skirted viewport height). When none are
+/// available, falls back to `fallback_inner_h / fallback_scale`; if `canvas_is_band` is `true`,
+/// keeps that height directly as `band` without adding another `2 * skirt` (and reports `view =
+/// 0.0` so later fallback calls remain idempotent).
+#[inline]
+pub(crate) fn resolve_document_band_css(
+    large_viewport: f32,
+    live_window_inner_h: Option<f32>,
+    last_view_css: Option<f32>,
+    fallback_inner_h: u32,
+    fallback_scale: f32,
+    canvas_is_band: bool,
+    scale: f32,
+    skirt: f32,
+    max_dim: u32,
+) -> (f32, f32) {
+    let (scale, limit) = (sanitize_device_scale(scale), max_dim.max(1));
+    if let Some(view) = [Some(large_viewport), live_window_inner_h, last_view_css]
+        .into_iter()
+        .flatten()
+        .find(|v| v.is_finite() && *v > 0.0)
+    {
+        return super::startup::band_css_for_view(view, scale, skirt, limit);
+    }
+    let fallback = if fallback_inner_h == 0 {
+        0.0
+    } else {
+        fallback_inner_h as f32 / sanitize_device_scale(fallback_scale)
+    };
+    if canvas_is_band { (0.0, fallback) } else { super::startup::band_css_for_view(fallback, scale, skirt, limit) }
+}
+
+/// Replaces a host-reported physical `inner_size` when DPR changes from `prev_device_scale` to
+/// `device_scale` (e.g. a DOM `"dpr"` event preceding `ResizeObserver`). Leaves `reported`
+/// untouched when DPR is unchanged so browser sub-pixel grid rounding stays intact; when DPR
+/// changed and `css_rect` is valid and positive, uses exact `(css * next).round()`.
+pub(crate) fn normalize_reported_physical_for_dpr(
+    reported: (u32, u32),
+    css_rect: Option<(f32, f32)>,
+    prev_physical: (u32, u32),
+    prev_device_scale: f32,
+    device_scale: f32,
+) -> (u32, u32) {
+    let (prev, next) = (sanitize_device_scale(prev_device_scale), sanitize_device_scale(device_scale));
+    if (next - prev).abs() <= 1e-6 { return reported; }
+    match css_rect {
+        Some((w, h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+            let want = |side: f32| (side as f64 * next as f64).round().clamp(1.0, u32::MAX as f64) as u32;
+            (want(w), want(h))
+        }
+        None if reported == prev_physical && reported.0 > 0 && reported.1 > 0 => {
+            rescale_physical_size(reported, prev, next)
+        }
+        _ => reported,
+    }
+}
+
+/// Reconciled CSS viewport and `canvas.style.height` band (CSS points) for `App::web_document`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DocumentSurfaceSync {
+    pub(crate) viewport: (f32, f32),
+    pub(crate) band_css: f32,
+}
+
+/// Whether `App::web_document` keeps a taller GPU backing store on a same-width shrink: only on
+/// visible, non-resuming touch (`hover_none`) surfaces with unchanged scale, `current.1 <= max_dim`,
+/// and shrink `< MIN_RESIZE_KB_FOCUSED` (transient mobile URL bars without `100lvh`). Desktop,
+/// zoom, DPR, covered/resuming, and large mobile shrinks resize CSS and backing store together.
+#[inline]
+pub(crate) fn should_preserve_document_surface_height(
+    current: (u32, u32),
+    next: (u32, u32),
+    prev_scale: f32,
+    next_scale: f32,
+    hover_none: bool,
+    covered_or_resuming: bool,
+    max_dim: u32,
+) -> bool {
+    let (prev, next_s) = (sanitize_device_scale(prev_scale), sanitize_device_scale(next_scale));
+    hover_none
+        && !covered_or_resuming
+        && next.0 == current.0
+        && next.1 < current.1
+        && current.1 <= max_dim.max(1)
+        && (next_s - prev).abs() <= 1e-6
+        && (current.1 - next.1) as f32 / next_s < MIN_RESIZE_KB_FOCUSED
+}
+
+/// Reconciles `geom` and `target_band` against `actual_physical` (clamped `>= 1`) so
+/// `canvas.style.height`, `set_band`, and `set_viewport` stay 1:1 without vertical squash.
+#[inline]
+pub(crate) fn reconcile_document_surface_viewport(
+    geom: WebSurfaceGeometry,
+    actual_physical: (u32, u32),
+    target_band: f32,
+) -> DocumentSurfaceSync {
+    let scale = sanitize_device_scale(geom.scale);
+    let (w_px, h_px) = (actual_physical.0.max(1), actual_physical.1.max(1));
+    if (w_px, h_px) == geom.physical {
+        let band_css = if target_band.is_finite() && target_band > 0.0 && (geom.viewport.1 - target_band).abs() <= 1.0 {
+            target_band
+        } else {
+            geom.viewport.1
+        };
+        return DocumentSurfaceSync { viewport: geom.viewport, band_css };
+    }
+    let viewport = (w_px as f32 / scale, h_px as f32 / scale);
+    DocumentSurfaceSync { viewport, band_css: viewport.1 }
+}
+
+/// Converts a winit physical pointer/touch coordinate (reported at `winit_scale`, i.e. browser
+/// `devicePixelRatio`) into Rune's physical backing-store coordinate space (`surface_scale`).
+#[inline]
+pub(crate) fn scale_winit_physical_point(
+    pos: (f64, f64),
+    winit_scale: f64,
+    surface_scale: f32,
+) -> (f64, f64) {
+    let surf = surface_scale as f64;
+    if !winit_scale.is_finite() || winit_scale <= 0.0 || !surf.is_finite() || surf <= 0.0 {
+        return pos;
+    }
+    let ratio = surf / winit_scale;
+    if (ratio - 1.0).abs() <= 1e-6 {
+        pos
+    } else {
+        (pos.0 * ratio, pos.1 * ratio)
     }
 }
 

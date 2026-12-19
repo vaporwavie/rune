@@ -13,8 +13,14 @@ pub(in crate::platform::web) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore
     }
     let caps = side.surface.get_capabilities(&side.gpu.adapter);
     let backend = side.gpu.adapter.get_info().backend;
-    let chosen = web_math::select_surface_formats(
+    let preferred = web_math::resolve_preferred_surface_format(
         side.config.format,
+        &caps.formats,
+        backend,
+        side.gpu.web_canvas_profile(),
+    );
+    let chosen = web_math::select_surface_formats(
+        preferred,
         &caps.formats,
         backend,
         rt.srgb_blend(),
@@ -48,6 +54,29 @@ pub(in crate::platform::web) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore
     side.renderer.set_srgb_blend(chosen.srgb_blend());
 }
 
+/// Switches an opaque WebGPU canvas between `Opaque` and `PreMultiplied` while
+/// `El::native_view_under` is active without altering `RuntimeCore::transparent`.
+pub(in crate::platform::web) fn sync_under_alpha(
+    side: &mut GpuSide,
+    rt_transparent: bool,
+    want_under: bool,
+) {
+    let Some(target) = web_math::web_under_alpha_target(
+        side.backend,
+        rt_transparent,
+        side.config.alpha_mode,
+        want_under,
+    ) else {
+        return;
+    };
+    side.config.alpha_mode = target;
+    side.damage.reset();
+    side.renderer.disarm_pose();
+    if !is_unconfigured(side) {
+        configure_surface(side);
+    }
+}
+
 /// Configures `side.surface` through the guarded web helper and updates `side.health` with its
 /// outcome (synchronously on WebGL2, asynchronously on WebGPU).
 pub(in crate::platform::web) fn configure_surface(side: &GpuSide) {
@@ -66,6 +95,8 @@ pub(in crate::platform::web) fn configure_surface(side: &GpuSide) {
     let retry_due = side.retry_due.clone();
     let proxy = side.proxy.clone();
     let window_key = side.window_key.clone();
+    let gpu_lost = side.gpu.lost_flag();
+    let lost = side.lost.clone();
     crate::window::configure_then(&side.surface, &side.gpu, &side.config, move |res| {
         let ok = res.is_ok();
         if !ok {
@@ -103,7 +134,7 @@ pub(in crate::platform::web) fn configure_surface(side: &GpuSide) {
                 }
                 SurfaceHealthEffect::ReportGaveUp(err) => {
                     let msg = format!(
-                        "web canvas surface gave up after {CONFIGURE_MAX_FAILURES} failures, waiting for resize: {err}"
+                        "web canvas surface gave up after {CONFIGURE_MAX_FAILURES} failures: {err}"
                     );
                     web_sys::console::error_1(&format!("rune: {msg}").into());
                     rune_core::diagnostic::emit(
@@ -113,6 +144,13 @@ pub(in crate::platform::web) fn configure_surface(side: &GpuSide) {
                         window_key.as_deref(),
                         &msg,
                     );
+                    let is_gpu_lost = gpu_lost.load(std::sync::atomic::Ordering::Acquire);
+                    let mut slot = lost.borrow_mut();
+                    if web_math::should_report_surface_loss(is_gpu_lost, slot.is_some()) {
+                        *slot = Some(super::Loss::SwapchainError(msg));
+                        drop(slot);
+                        proxy.send_event(Wake::App).ok();
+                    }
                 }
                 SurfaceHealthEffect::ScheduleRetry { attempt, delay } => {
                     let retry_due = retry_due.clone();
@@ -156,12 +194,12 @@ pub(in crate::platform::web) fn unconfigure_surface(side: &mut GpuSide) -> bool 
     if !should_unconfigure {
         return false;
     }
+    side.configure_gen
+        .set(side.configure_gen.get().wrapping_add(1));
     side.retry_due.set(None);
     side.damage.reset();
     side.renderer.disarm_pose();
-    if let Some(canvas) = side.canvas.as_ref() {
-        super::super::health::unconfigure_webgpu_canvas(canvas);
-    }
+    side.surface.unconfigure();
     true
 }
 
@@ -215,24 +253,54 @@ pub(in crate::platform::web) fn on_covered_resized(side: &mut GpuSide) {
 /// Acquires the next canvas texture, reconfiguring and retrying once on `Outdated`/`Lost`.
 pub(in crate::platform::web) fn acquire_texture(
     side: &mut GpuSide,
-) -> Result<wgpu::SurfaceTexture, crate::window::Missed> {
+) -> Result<rune_gpu::SurfaceTexture, crate::window::Missed> {
     if !can_draw(side) || side.config.width == 0 || side.config.height == 0 {
         return Err(crate::window::Missed::Occluded);
     }
     use web_math::{WebAcquireAction, WebAcquireStatus, web_acquire_action};
     let mut retries = 1u8;
     loop {
-        let (frame, status) = match side.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+        let cur_gen = side.configure_gen.get();
+        let scopes = if side.backend == rune_gpu::Backend::BrowserWebGpu
+            && side.checked_acquire_gen.get() != cur_gen
+        {
+            side.checked_acquire_gen.set(cur_gen);
+            super::super::health::Scopes::push(&side.gpu.device)
+        } else {
+            None
+        };
+        let current = side.surface.get_current_texture();
+        if let Some(scopes) = scopes {
+            let error_gen = side.gpu.error_gen_flag();
+            let gpu_lost = side.gpu.lost_flag();
+            let configure_gen = side.configure_gen.clone();
+            let lost = side.lost.clone();
+            let proxy = side.proxy.clone();
+            scopes.pop(move |err| {
+                let Some(err) = err else { return };
+                if configure_gen.get() != cur_gen {
+                    return;
+                }
+                error_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+                if !gpu_lost.load(std::sync::atomic::Ordering::Acquire)
+                    && lost.borrow().is_none()
+                {
+                    *lost.borrow_mut() = Some(super::Loss::SwapchainError(err));
+                    proxy.send_event(Wake::App).ok();
+                }
+            });
+        }
+        let (frame, status) = match current {
+            rune_gpu::CurrentSurfaceTexture::Success(frame)
+            | rune_gpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 (Some(frame), WebAcquireStatus::Ready)
             }
-            wgpu::CurrentSurfaceTexture::Timeout => (None, WebAcquireStatus::Timeout),
-            wgpu::CurrentSurfaceTexture::Occluded => (None, WebAcquireStatus::Occluded),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            rune_gpu::CurrentSurfaceTexture::Timeout => (None, WebAcquireStatus::Timeout),
+            rune_gpu::CurrentSurfaceTexture::Occluded => (None, WebAcquireStatus::Occluded),
+            rune_gpu::CurrentSurfaceTexture::Outdated | rune_gpu::CurrentSurfaceTexture::Lost => {
                 (None, WebAcquireStatus::OutdatedOrLost)
             }
-            wgpu::CurrentSurfaceTexture::Validation => (None, WebAcquireStatus::Validation),
+            rune_gpu::CurrentSurfaceTexture::Validation => (None, WebAcquireStatus::Validation),
         };
         match web_acquire_action(status, retries) {
             WebAcquireAction::UseTexture => {
@@ -261,7 +329,7 @@ pub(in crate::platform::web) fn adopt_canvas_gpu(
     }
     let surface = gpu
         .instance
-        .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
+        .create_surface(rune_gpu::SurfaceTarget::Canvas(canvas.clone()))
         .map_err(|e| format!("the provided GPU instance could not create a canvas surface: {e}"))?;
     if !gpu.adapter.is_surface_supported(&surface) {
         let info = gpu.adapter.get_info();

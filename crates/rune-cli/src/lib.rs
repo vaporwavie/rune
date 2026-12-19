@@ -5,6 +5,7 @@
 
 pub mod android;
 pub mod args;
+pub mod bundle;
 pub mod capture;
 #[cfg(test)]
 mod capture_tests;
@@ -12,18 +13,24 @@ pub mod config;
 pub mod dev;
 pub mod doctor;
 pub mod dx;
+pub mod external;
+#[cfg(test)]
+mod external_tests;
 pub mod git_rev;
 pub mod glob;
 pub mod guard;
 pub mod inspect;
 pub mod inspect_mcp;
+pub(crate) mod json;
 pub mod new;
 pub mod pins;
+pub mod pins_sync;
 pub mod preview;
 pub mod replay;
-pub mod pins_sync;
+pub mod split;
 pub mod watch;
 
+use std::ffi::OsString;
 use std::fmt;
 
 /// Default Rune git repository URL used when scaffolding new apps.
@@ -95,12 +102,51 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+/// Returns the non-zero process exit code to emit for `err`, preserving full `i32` codes.
+pub fn exit_code_for_error(err: &CliError) -> i32 {
+    if err.exit_code == 0 { 1 } else { err.exit_code }
+}
+
 /// Parses `argv` (including `argv[0]`) and executes the requested subcommand.
 pub fn run(argv: &[String]) -> Result<(), CliError> {
-    let command = args::parse(argv)?;
+    let os: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    run_os(&os)
+}
+
+/// Parses OS-native `argv` (including `argv[0]`) and executes the requested subcommand.
+pub fn run_os(argv: &[OsString]) -> Result<(), CliError> {
+    let (cmd, appimage) = args::parse_os_with_appimage(argv)?;
+    run_command(cmd, &appimage)
+}
+
+fn run_command(command: args::Command, appimage: &bundle::AppImageArgs) -> Result<(), CliError> {
     match command {
-        args::Command::Help(topic) => {
-            print!("{}", args::help_text(topic.as_deref()));
+        args::Command::Help(topic) => match topic.as_deref() {
+            None => {
+                print!("{}", args::render_help(None));
+                Ok(())
+            }
+            Some(name) if args::is_builtin_topic(name) => {
+                print!("{}", args::help_text(Some(name)));
+                Ok(())
+            }
+            Some(name) => {
+                if external::is_valid_external_name(name) {
+                    let dirs = external::search_dirs();
+                    if let Some(program) = external::find_in_dirs(name, &dirs) {
+                        return external::run(&external::ExternalArgs {
+                            name: name.to_string(),
+                            program,
+                            args: vec![OsString::from("--help")],
+                        });
+                    }
+                }
+                print!("{}", args::help_text(None));
+                Ok(())
+            }
+        },
+        args::Command::List => {
+            print!("{}", args::render_list());
             Ok(())
         }
         args::Command::Version => {
@@ -127,5 +173,8 @@ pub fn run(argv: &[String]) -> Result<(), CliError> {
         args::Command::Replay(opts) => replay::run(&opts),
         args::Command::Inspect(cmd) => inspect::run(&cmd),
         args::Command::Android(cmd) => android::run(&cmd),
+        args::Command::Bundle(opts) => bundle::run_with_appimage(&opts, appimage),
+        args::Command::Split(opts) => split::run(&opts),
+        args::Command::External(opts) => external::run(&opts),
     }
 }

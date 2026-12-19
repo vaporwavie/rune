@@ -13,21 +13,26 @@ use crate::{ColorGamut, Decoded, ImageLimits, State};
 pub(crate) enum ReloadInput {
     Encoded {
         bytes: Arc<[u8]>,
-        max_px: Option<u32>,
+        resize: Option<crate::mips::ResizeTarget>,
+        limits: ImageLimits,
+    },
+    Svg {
+        bytes: Arc<[u8]>,
+        px: u32,
         limits: ImageLimits,
     },
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     File {
         path: std::path::PathBuf,
         px: u32,
-        scaled: bool,
+        resize: Option<crate::mips::ResizeTarget>,
         limits: ImageLimits,
     },
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     Url {
         url: String,
         px: u32,
-        scaled: bool,
+        resize: Option<crate::mips::ResizeTarget>,
         limits: ImageLimits,
     },
 }
@@ -38,43 +43,67 @@ impl ReloadInput {
         match input {
             Input::EncodedLimited(bytes, limits) if limits.gpu_only() => Some(Self::Encoded {
                 bytes: Arc::clone(bytes),
-                max_px: None,
+                resize: None,
                 limits: **limits,
             }),
             Input::EncodedScaledLimited(bytes, max_px, limits) if limits.gpu_only() => {
                 Some(Self::Encoded {
                     bytes: Arc::clone(bytes),
-                    max_px: Some(*max_px),
+                    resize: Some(crate::mips::ResizeTarget::max_square(*max_px)),
                     limits: **limits,
                 })
             }
+            Input::EncodedResized(resized) if resized.2.gpu_only() => Some(Self::Encoded {
+                bytes: Arc::clone(&resized.0),
+                resize: Some(resized.1),
+                limits: resized.2,
+            }),
+            Input::SvgLimited(svg) if svg.2.gpu_only() => Some(Self::Svg {
+                bytes: Arc::clone(&svg.0),
+                px: svg.1,
+                limits: svg.2,
+            }),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileLimited(limited) if limited.2.gpu_only() => Some(Self::File {
                 path: limited.0.clone(),
                 px: limited.1,
-                scaled: false,
+                resize: None,
                 limits: limited.2,
             }),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileScaled(scaled) if scaled.2.gpu_only() => Some(Self::File {
                 path: scaled.0.clone(),
                 px: scaled.1,
-                scaled: true,
+                resize: Some(crate::mips::ResizeTarget::max_square(scaled.1)),
                 limits: scaled.2,
+            }),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Input::FileResized(resized) if resized.2.gpu_only() => Some(Self::File {
+                path: resized.0.clone(),
+                px: resized.1.max_px(),
+                resize: Some(resized.1),
+                limits: resized.2,
             }),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Input::UrlLimited(limited) if limited.2.gpu_only() => Some(Self::Url {
                 url: limited.0.clone(),
                 px: limited.1,
-                scaled: false,
+                resize: None,
                 limits: limited.2,
             }),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Input::UrlScaled(scaled) if scaled.2.gpu_only() => Some(Self::Url {
                 url: scaled.0.clone(),
                 px: scaled.1,
-                scaled: true,
+                resize: Some(crate::mips::ResizeTarget::max_square(scaled.1)),
                 limits: scaled.2,
+            }),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Input::UrlResized(resized) if resized.2.gpu_only() => Some(Self::Url {
+                url: resized.0.clone(),
+                px: resized.1.max_px(),
+                resize: Some(resized.1),
+                limits: resized.2,
             }),
             _ => None,
         }
@@ -82,27 +111,41 @@ impl ReloadInput {
 
     pub(crate) fn into_input(self) -> Input {
         match self {
-            Self::Encoded { bytes, max_px: None, limits } => {
+            Self::Encoded { bytes, resize: None, limits } => {
                 Input::EncodedLimited(bytes, Box::new(limits))
             }
-            Self::Encoded { bytes, max_px: Some(max_px), limits } => {
-                Input::EncodedScaledLimited(bytes, max_px, Box::new(limits))
+            Self::Encoded { bytes, resize: Some(target), limits } if target.preserve_intrinsic => {
+                Input::EncodedResized(Box::new((bytes, target, limits)))
+            }
+            Self::Encoded { bytes, resize: Some(target), limits } => {
+                Input::EncodedScaledLimited(bytes, target.max_px(), Box::new(limits))
+            }
+            Self::Svg { bytes, px, limits } => {
+                Input::SvgLimited(Box::new((bytes, px, limits)))
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            Self::File { path, px, scaled: false, limits } => {
+            Self::File { path, px, resize: None, limits } => {
                 Input::FileLimited(Box::new((path, px, limits)))
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            Self::File { path, px, scaled: true, limits } => {
-                Input::FileScaled(Box::new((path, px, limits)))
+            Self::File { path, resize: Some(target), limits, .. } if target.preserve_intrinsic => {
+                Input::FileResized(Box::new((path, target, limits)))
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Self::File { path, resize: Some(target), limits, .. } => {
+                Input::FileScaled(Box::new((path, target.max_px(), limits)))
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            Self::Url { url, px, scaled: false, limits } => {
+            Self::Url { url, px, resize: None, limits } => {
                 Input::UrlLimited(Box::new((url, px, limits)))
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            Self::Url { url, px, scaled: true, limits } => {
-                Input::UrlScaled(Box::new((url, px, limits)))
+            Self::Url { url, resize: Some(target), limits, .. } if target.preserve_intrinsic => {
+                Input::UrlResized(Box::new((url, target, limits)))
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Self::Url { url, resize: Some(target), limits, .. } => {
+                Input::UrlScaled(Box::new((url, target.max_px(), limits)))
             }
         }
     }
@@ -187,6 +230,8 @@ pub(crate) struct GpuOnlyImage {
 
 impl GpuOnlyImage {
     pub(crate) fn new(decoded: Arc<Decoded>, reload: ReloadSpec, state: Weak<State>) -> Arc<Self> {
+        rune_core::render_used::mark_image();
+        crate::decode::register_decode_hooks();
         let meta = GpuOnlyMeta::from_decoded(&decoded);
         Arc::new(Self {
             meta,
@@ -229,6 +274,23 @@ impl GpuOnlyImage {
         let mut extras = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
         extras.retain(|w| w.strong_count() > 0);
         !extras.is_empty()
+    }
+
+    /// Reads the maximum recency epoch across primary and follower states, pushing any upgraded
+    /// `Arc<State>` into `retired` so callers drop strong references outside mutex locks.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn request_seq_keeping(&self, retired: &mut Vec<Arc<State>>) -> u64 {
+        let mut seq = 0u64;
+        if let Some(state) = self.state.upgrade() {
+            seq = state.request_seq();
+            retired.push(state);
+        }
+        let extras = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
+        for extra in extras.iter().filter_map(Weak::upgrade) {
+            seq = seq.max(extra.request_seq());
+            retired.push(extra);
+        }
+        seq
     }
 
     /// Releases the CPU pixel buffer matching `uploaded` from both `Pixels` and `GpuOnlyImage`,
@@ -295,9 +357,12 @@ impl GpuOnlyImage {
     /// Schedules an asynchronous re-decode from `reload` when CPU pixels are currently released
     /// and no reload is already in flight.
     pub(crate) fn request_reload(self: &Arc<Self>) {
-        if self.state.strong_count() == 0 {
+        let Some(state) = self.state.upgrade() else {
             return;
-        }
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        state.touch_request_seq();
+        drop(state);
         {
             let mut st = self.current.lock().unwrap_or_else(|e| e.into_inner());
             if st.decoded.is_some() || st.reloading {
@@ -319,24 +384,52 @@ impl GpuOnlyImage {
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            let handle = Arc::clone(self);
-            wasm_bindgen_futures::spawn_local(async move {
-                let guard = ReloadGuard::new(Arc::clone(&handle));
-                let weak = handle.state.clone();
-                let alive = || crate::decode::wanted(&weak);
-                if !alive() {
-                    return;
-                }
-                let decoded = crate::cache::decode_input_web(input, &weak, &alive).await;
-                if let Some(Ok(decoded)) = decoded
-                    && decoded.motion.is_none()
-                    && decoded.is_non_empty()
-                {
-                    let wake = handle.reload.waker.clone();
-                    guard.finish(Arc::new(decoded));
-                    wake();
-                }
-            });
+            if !crate::decode::reload_gpu_only_later(Arc::clone(self), input) {
+                self.clear_reloading();
+            }
+        }
+    }
+}
+
+/// Runs a `wasm32` `with_gpu_only(true)` reload when invoked via `decode::DECODE_HOOKS` so
+/// `request_reload` never statically roots `decode_input_web` or `Input::decode`.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn run_reload_wasm(handle: Arc<GpuOnlyImage>, input: Input) {
+    #[cfg(feature = "web-browser")]
+    {
+        rune_core::web_promise::spawn_local(async move {
+            let guard = ReloadGuard::new(Arc::clone(&handle));
+            let weak = handle.state.clone();
+            let alive = || crate::decode::wanted(&weak);
+            if !alive() {
+                return;
+            }
+            let decoded = crate::cache::decode_input_web(input, &weak, &alive).await;
+            if let Some(Ok(decoded)) = decoded
+                && decoded.motion.is_none()
+                && decoded.is_non_empty()
+            {
+                let wake = handle.reload.waker.clone();
+                guard.finish(Arc::new(decoded));
+                wake();
+            }
+        });
+    }
+    #[cfg(not(feature = "web-browser"))]
+    {
+        let guard = ReloadGuard::new(Arc::clone(&handle));
+        let weak = handle.state.clone();
+        let alive = || crate::decode::wanted(&weak);
+        if !alive() {
+            return;
+        }
+        if let Some(Ok(decoded)) = input.decode(&alive)
+            && decoded.motion.is_none()
+            && decoded.is_non_empty()
+        {
+            let wake = handle.reload.waker.clone();
+            guard.finish(Arc::new(decoded));
+            wake();
         }
     }
 }

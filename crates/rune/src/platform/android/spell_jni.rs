@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use jni_sys::{
+use rune_core::android_ffi::{
     JNI_FALSE, JNIEnv, JNINativeMethod, jint, jintArray, jlong, jmethodID, jobject, jobjectArray,
     jsize, jvalue,
 };
@@ -235,7 +235,6 @@ unsafe extern "system" fn native_spell_check_result(
                 suggestions,
             });
         }
-        let delivered = crate::spell::android::deliver(req_id, &spans);
-        drop(delivered);
+        let _ = crate::spell::android::deliver(req_id, &spans);
     })
 }

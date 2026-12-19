@@ -1,13 +1,12 @@
 //! Browser `Intl.*` formatting and locale negotiation backend for `wasm32-unknown-unknown`.
 //!
-//! Replaces ICU4X (`icu_decimal`, `icu_list`, `icu_locale`, `icu_plurals`, `icu_provider`,
-//! `fixed_decimal`, `writeable`) on browser WebAssembly targets so the `.wasm` module carries zero
-//! embedded CLDR tables or `regex-automata`, delegating instead to the host browser's
-//! `Intl.PluralRules`, `Intl.NumberFormat`, `Intl.ListFormat`, and `Intl.Locale` APIs.
+//! Keeps the browser WebAssembly module at `0 B` of embedded CLDR tables by delegating to the host
+//! browser's `Intl.PluralRules`, `Intl.NumberFormat`, `Intl.ListFormat`, and `Intl.Locale` APIs.
 
 #![forbid(unsafe_code)]
 
-mod decimal;
+mod datetime;
+mod symbols;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -16,12 +15,15 @@ use std::thread::LocalKey;
 use js_sys::{Array, Function, Intl, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 
+use crate::decimal::{
+    Decimal, format_root_decimal, format_root_f64, format_root_integer, reduce_decimal_for_plural,
+};
 use crate::format::{PluralCategory, join_commas};
 use crate::locale::normalize_tag_sep;
-pub use decimal::Decimal;
-use decimal::{
-    format_root_decimal, format_root_f64, format_root_integer, reduce_decimal_for_plural,
+pub(crate) use datetime::{
+    date_locale_data, day_periods, format_date_time, format_relative, month_names, weekday_names,
 };
+pub(crate) use symbols::{date_field_format, decimal_symbols, hour_cycle};
 
 /// Maximum number of cached `Intl.*` formatter instances per thread-local cache.
 const MAX_CACHE_ENTRIES: usize = 32;
@@ -31,13 +33,13 @@ const MAX_SAFE_INT_U64: u64 = (1u64 << 53) - 1;
 const MAX_SAFE_INT_I64: i64 = (1i64 << 53) - 1;
 
 #[derive(Clone)]
-struct CachedMethod {
-    instance: JsValue,
-    method: Function,
+pub(crate) struct CachedMethod {
+    pub(crate) instance: JsValue,
+    pub(crate) method: Function,
 }
 
 impl CachedMethod {
-    fn call(&self, arg: &JsValue) -> Option<String> {
+    pub(super) fn call(&self, arg: &JsValue) -> Option<String> {
         self.method
             .call1(&self.instance, arg)
             .ok()
@@ -45,22 +47,22 @@ impl CachedMethod {
     }
 }
 
-struct SmallCache<K, V> {
+pub(crate) struct SmallCache<K, V> {
     entries: VecDeque<(K, V)>,
 }
 
 impl<K, V> SmallCache<K, V> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: VecDeque::new(),
         }
     }
 
-    fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<&V> {
+    pub(crate) fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<&V> {
         self.entries.iter().find(|(k, _)| pred(k)).map(|(_, v)| v)
     }
 
-    fn insert(&mut self, key: K, value: V) {
+    pub(crate) fn insert(&mut self, key: K, value: V) {
         if self.entries.len() >= MAX_CACHE_ENTRIES {
             self.entries.pop_front();
         }
@@ -88,7 +90,7 @@ enum ListKind {
 type MethodCache<K> = RefCell<SmallCache<(Box<str>, K), Option<CachedMethod>>>;
 
 thread_local! {
-    static PLURAL_CACHE: MethodCache<u8> = const { RefCell::new(SmallCache::new()) };
+    static PLURAL_CACHE: MethodCache<(u8, bool)> = const { RefCell::new(SmallCache::new()) };
     static NUMBER_CACHE: MethodCache<NumberFormatKind> = const { RefCell::new(SmallCache::new()) };
     static LIST_CACHE: MethodCache<ListKind> = const { RefCell::new(SmallCache::new()) };
 }
@@ -108,7 +110,7 @@ fn cached_method<K: Copy + Eq + 'static>(
     created
 }
 
-fn intl_constructor(name: &str) -> Option<Function> {
+pub(crate) fn intl_constructor(name: &str) -> Option<Function> {
     let intl = Reflect::get(&js_sys::global(), &JsValue::from_str("Intl")).ok()?;
     if !intl.is_object() {
         return None;
@@ -143,17 +145,17 @@ fn supports_locale(ctor: &Function, tag: &str) -> bool {
         .is_some_and(|arr| arr.length() > 0)
 }
 
-fn intl_ctor_for(name: &str, tag: &str) -> Option<Function> {
+pub(super) fn intl_ctor_for(name: &str, tag: &str) -> Option<Function> {
     let ctor = intl_constructor(name)?;
     supports_locale(&ctor, tag).then_some(ctor)
 }
 
-fn construct_intl(ctor: &Function, tag: &str, options: &Object) -> Option<JsValue> {
+pub(crate) fn construct_intl(ctor: &Function, tag: &str, options: &Object) -> Option<JsValue> {
     let args = Array::of2(&JsValue::from_str(tag), options.as_ref());
     Reflect::construct(ctor, &args).ok()
 }
 
-fn extract_method(instance: JsValue, name: &str) -> Option<CachedMethod> {
+pub(crate) fn extract_method(instance: JsValue, name: &str) -> Option<CachedMethod> {
     let method = Reflect::get(&instance, &JsValue::from_str(name))
         .ok()?
         .dyn_into::<Function>()
@@ -161,7 +163,7 @@ fn extract_method(instance: JsValue, name: &str) -> Option<CachedMethod> {
     Some(CachedMethod { instance, method })
 }
 
-fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
+pub(crate) fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
     Reflect::set(
         options.as_ref(),
         &JsValue::from_str(key),
@@ -171,7 +173,17 @@ fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
     .then_some(())
 }
 
-fn set_u8_opt(options: &Object, key: &str, value: u8) -> Option<()> {
+pub(super) fn set_bool_opt(options: &Object, key: &str, value: bool) -> Option<()> {
+    Reflect::set(
+        options.as_ref(),
+        &JsValue::from_str(key),
+        &JsValue::from_bool(value),
+    )
+    .is_ok()
+    .then_some(())
+}
+
+pub(super) fn set_u8_opt(options: &Object, key: &str, value: u8) -> Option<()> {
     Reflect::set(
         options.as_ref(),
         &JsValue::from_str(key),
@@ -201,9 +213,74 @@ pub(crate) fn canonical_tag(tag: &str) -> Box<str> {
 pub(crate) struct MaximizedTag {
     pub(crate) raw_language: Box<str>,
     pub(crate) raw_region: Option<Box<str>>,
+    pub(crate) variants: Box<[Box<str>]>,
     pub(crate) max_language: Box<str>,
     pub(crate) max_script: Option<Box<str>>,
     pub(crate) max_region: Option<Box<str>>,
+}
+
+fn is_script_subtag(subtag: &str) -> bool {
+    subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_region_subtag(subtag: &str) -> bool {
+    (subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_variant_subtag(subtag: &str) -> bool {
+    match subtag.len() {
+        5..=8 => subtag.bytes().all(|b| b.is_ascii_alphanumeric()),
+        4 => {
+            subtag.as_bytes()[0].is_ascii_digit()
+                && subtag.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
+}
+
+fn extension_singleton_bit(byte: u8) -> Option<u64> {
+    let shift = match byte.to_ascii_lowercase() {
+        b'0'..=b'9' => byte - b'0',
+        lower @ b'a'..=b'z' => 10 + (lower - b'a'),
+        _ => return None,
+    };
+    Some(1u64 << shift)
+}
+
+/// Extracts canonical (ASCII-lowercase, sorted, deduplicated) RFC 5646 variant subtags from a
+/// normalized BCP 47 tag, stopping at the first extension or private-use singleton (`-u-`, `-t-`,
+/// `-x-`, etc.) so extension subtags such as `-u-va-posix` are never treated as variants.
+fn extract_variants_from_tag(tag: &str) -> Box<[Box<str>]> {
+    let mut parts = tag.split('-');
+    let Some(lang) = parts.next() else {
+        return Box::default();
+    };
+    if lang.len() == 1 {
+        return Box::default();
+    }
+    let mut parts = parts.peekable();
+    if parts.peek().is_some_and(|s| is_script_subtag(s)) {
+        parts.next();
+    }
+    if parts.peek().is_some_and(|s| is_region_subtag(s)) {
+        parts.next();
+    }
+    let mut variants: Vec<Box<str>> = Vec::new();
+    for subtag in parts {
+        if subtag.len() == 1 {
+            break;
+        }
+        if is_variant_subtag(subtag) {
+            variants.push(subtag.to_ascii_lowercase().into_boxed_str());
+        }
+    }
+    if variants.is_empty() {
+        return Box::default();
+    }
+    rune_core::sort::small_sort_unstable_by(&mut variants, |a, b| a < b);
+    variants.dedup();
+    variants.into_boxed_slice()
 }
 
 /// Parses `tag` with `new Intl.Locale(tag)` and expands likely subtags with `.maximize()`.
@@ -218,6 +295,7 @@ pub(crate) fn parse_maximized_tag(tag: &str) -> Option<MaximizedTag> {
         return Some(MaximizedTag {
             raw_language: String::from(raw.language()).into_boxed_str(),
             raw_region: raw.region().map(|s| String::from(s).into_boxed_str()),
+            variants: extract_variants_from_tag(&normalized),
             max_language: String::from(max.language()).into_boxed_str(),
             max_script: max.script().map(|s| String::from(s).into_boxed_str()),
             max_region: max.region().map(|s| String::from(s).into_boxed_str()),
@@ -239,6 +317,8 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
     let language = lang.to_ascii_lowercase().into_boxed_str();
     let mut script: Option<Box<str>> = None;
     let mut region: Option<Box<str>> = None;
+    let mut variants: Vec<Box<str>> = Vec::new();
+    let mut seen_extensions: u64 = 0;
     let mut in_extension = false;
     let mut in_private_use = false;
     let mut expecting_ext_subtag = false;
@@ -252,32 +332,54 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
                 return None;
             }
             in_extension = true;
-            in_private_use = subtag.eq_ignore_ascii_case("x");
+            if subtag.eq_ignore_ascii_case("x") {
+                in_private_use = true;
+            } else {
+                let bit = extension_singleton_bit(subtag.as_bytes()[0])?;
+                if seen_extensions & bit != 0 {
+                    return None;
+                }
+                seen_extensions |= bit;
+            }
             expecting_ext_subtag = true;
             continue;
         }
         if in_extension {
+            if subtag.len() > 8 || (!in_private_use && subtag.len() < 2) {
+                return None;
+            }
             expecting_ext_subtag = false;
             continue;
         }
         if script.is_none()
             && region.is_none()
-            && subtag.len() == 4
-            && subtag.bytes().all(|b| b.is_ascii_alphabetic())
+            && variants.is_empty()
+            && is_script_subtag(subtag)
         {
             let mut s = subtag.to_ascii_lowercase();
             s[..1].make_ascii_uppercase();
             script = Some(s.into_boxed_str());
-        } else if region.is_none()
-            && ((subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
-                || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit())))
-        {
+        } else if region.is_none() && variants.is_empty() && is_region_subtag(subtag) {
             region = Some(subtag.to_ascii_uppercase().into_boxed_str());
+        } else if is_variant_subtag(subtag) {
+            let lower = subtag.to_ascii_lowercase().into_boxed_str();
+            if variants.contains(&lower) {
+                return None;
+            }
+            variants.push(lower);
+        } else {
+            return None;
         }
     }
     if expecting_ext_subtag {
         return None;
     }
+    rune_core::sort::small_sort_unstable_by(&mut variants, |a, b| a < b);
+    let variants = if variants.is_empty() {
+        Box::default()
+    } else {
+        variants.into_boxed_slice()
+    };
 
     let (max_script, max_region) = if &*language == "zh" {
         let inferred_script = script.or_else(|| {
@@ -300,16 +402,21 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
     Some(MaximizedTag {
         raw_language: language.clone(),
         raw_region: region,
+        variants,
         max_language: language,
         max_script,
         max_region,
     })
 }
 
-fn make_plural_rules(tag: &str, fraction_digits: u8) -> Option<CachedMethod> {
+fn make_plural_rules(tag: &str, fraction_digits: u8, is_ordinal: bool) -> Option<CachedMethod> {
     let ctor = intl_ctor_for("PluralRules", tag)?;
     let options = Object::new();
-    set_str_opt(&options, "type", "cardinal")?;
+    set_str_opt(
+        &options,
+        "type",
+        if is_ordinal { "ordinal" } else { "cardinal" },
+    )?;
     if fraction_digits > 0 {
         set_u8_opt(&options, "minimumFractionDigits", fraction_digits)?;
         set_u8_opt(&options, "maximumFractionDigits", fraction_digits)?;
@@ -328,9 +435,10 @@ fn parse_plural_category(name: &str) -> PluralCategory {
     }
 }
 
-fn select_plural(tag: &str, fraction_digits: u8, value: f64) -> PluralCategory {
-    let Some(rules) = cached_method(&PLURAL_CACHE, tag, fraction_digits, || {
-        make_plural_rules(tag, fraction_digits)
+fn select_plural(tag: &str, fraction_digits: u8, is_ordinal: bool, value: f64) -> PluralCategory {
+    let key = (fraction_digits, is_ordinal);
+    let Some(rules) = cached_method(&PLURAL_CACHE, tag, key, || {
+        make_plural_rules(tag, fraction_digits, is_ordinal)
     }) else {
         return PluralCategory::Other;
     };
@@ -348,7 +456,7 @@ fn reduce_u64_for_plural(count: u64) -> f64 {
 }
 
 pub(crate) fn plural(tag: &str, count: u64) -> PluralCategory {
-    select_plural(tag, 0, reduce_u64_for_plural(count))
+    select_plural(tag, 0, false, reduce_u64_for_plural(count))
 }
 
 pub(crate) fn plural_i64(tag: &str, count: i64) -> PluralCategory {
@@ -358,7 +466,15 @@ pub(crate) fn plural_i64(tag: &str, count: i64) -> PluralCategory {
 pub(crate) fn plural_decimal(tag: &str, count: &Decimal) -> PluralCategory {
     let (_, unsigned) = count.split_sign();
     let (value, fraction_digits) = reduce_decimal_for_plural(unsigned);
-    select_plural(tag, fraction_digits, value)
+    select_plural(tag, fraction_digits, false, value)
+}
+
+pub(crate) fn ordinal(tag: &str, count: u64) -> PluralCategory {
+    select_plural(tag, 0, true, reduce_u64_for_plural(count))
+}
+
+pub(crate) fn ordinal_i64(tag: &str, count: i64) -> PluralCategory {
+    ordinal(tag, count.unsigned_abs())
 }
 
 fn construct_max_fraction(ctor: &Function, tag: &str, max_fraction: u8) -> Option<JsValue> {
@@ -538,4 +654,49 @@ fn format_list<'a>(
     }
     fmt.call(array.as_ref())
         .unwrap_or_else(|| join_commas(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_variants_from_tag, parse_bcp47_fallback};
+
+    fn as_strs(variants: &[Box<str>]) -> Vec<&str> {
+        variants.iter().map(|s| &**s).collect()
+    }
+
+    #[test]
+    fn extract_variants_stops_at_extension_singletons() {
+        assert!(extract_variants_from_tag("en-US-u-va-posix").is_empty());
+        assert!(extract_variants_from_tag("en-US-t-en-valencia").is_empty());
+        assert!(extract_variants_from_tag("en-US-x-valencia").is_empty());
+        assert_eq!(
+            as_strs(&extract_variants_from_tag("ca-ES-VALENCIA-u-nu-latn")),
+            ["valencia"]
+        );
+        assert_eq!(
+            as_strs(&extract_variants_from_tag("sl-SI-rozaj-biske-1994")),
+            ["1994", "biske", "rozaj"]
+        );
+    }
+
+    #[test]
+    fn fallback_rejects_malformed_extensions_and_duplicates() {
+        assert!(parse_bcp47_fallback("en-a-foo-a-bar").is_none());
+        assert!(parse_bcp47_fallback("en-a-foo-A-bar").is_none());
+        assert!(parse_bcp47_fallback("en-u-123456789").is_none());
+        assert!(parse_bcp47_fallback("en-x-123456789").is_none());
+        assert!(parse_bcp47_fallback("en-u-a").is_none());
+        assert!(parse_bcp47_fallback("ca-valencia-ES").is_none());
+        assert!(parse_bcp47_fallback("ca-ES-valencia-valencia").is_none());
+
+        let posix_ext = parse_bcp47_fallback("en-US-u-va-posix").expect("valid extension tag");
+        assert!(posix_ext.variants.is_empty());
+
+        let priv_use = parse_bcp47_fallback("en-x-a-b").expect("valid private-use tag");
+        assert!(priv_use.variants.is_empty());
+
+        let valencia = parse_bcp47_fallback("ca-ES-VALENCIA-t-es-m0-iso")
+            .expect("valid variant with transform extension");
+        assert_eq!(as_strs(&valencia.variants), ["valencia"]);
+    }
 }

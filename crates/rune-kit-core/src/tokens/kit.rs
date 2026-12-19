@@ -241,7 +241,8 @@ pub(super) fn f32_hash_bits(x: f32) -> u32 {
 
 pub(crate) fn hash_anim<H: std::hash::Hasher>(anim: &Anim, state: &mut H) {
     use std::hash::Hash;
-    match anim.curve {
+    let Anim { curve, delay, blend, velocity, token, preserve_reduced_easing, rest_within } = *anim;
+    match curve {
         Curve::Spring(s) => (0u8, f32_hash_bits(s.duration), f32_hash_bits(s.bounce)).hash(state),
         Curve::Tween { duration, easing } => {
             (1u8, f32_hash_bits(duration)).hash(state);
@@ -273,20 +274,22 @@ pub(crate) fn hash_anim<H: std::hash::Hasher>(anim: &Anim, state: &mut H) {
             (4u8, f32_hash_bits(duration), f32_hash_bits(end_velocity)).hash(state);
         }
     }
-    let blend = match anim.blend {
+    let blend = match blend {
         rune_motion::Blend::Auto => 0u8,
         rune_motion::Blend::Merge => 1u8,
         rune_motion::Blend::Additive => 2u8,
         rune_motion::Blend::Proportional => 3u8,
     };
-    f32_hash_bits(anim.delay).hash(state);
+    f32_hash_bits(delay).hash(state);
     blend.hash(state);
-    match anim.velocity {
+    match velocity {
         rune_motion::Velocity::Inherit => 0u8.hash(state),
         rune_motion::Velocity::Zero => 1u8.hash(state),
         rune_motion::Velocity::Uniform(v) => (2u8, f32_hash_bits(v)).hash(state),
     }
-    anim.token.hash(state);
+    token.hash(state);
+    preserve_reduced_easing.hash(state);
+    rest_within.map(f32_hash_bits).hash(state);
 }
 
 pub(crate) fn hash_anim_pair<H: std::hash::Hasher>(pair: Option<(Anim, Anim)>, state: &mut H) {
@@ -488,6 +491,30 @@ impl TextRoles {
     }
 }
 
+/// Semantic design-token bundle read by every `rune-kit` component.
+///
+/// Construct a custom theme either from a three-colour seed with [`Kit::from_palette`] or by
+/// overriding selected fields via struct update syntax from [`Kit::neutral`], attaching typed
+/// third-party tokens with [`Kit::with_ext`]:
+///
+/// ```no_run
+/// use rune_kit_core::{Kit, PaletteSeed, Radius};
+///
+/// // 1. Derive an accessible palette from three seed colours:
+/// # let seed = PaletteSeed { bg: rune::Color::BLACK, fg: rune::Color::WHITE, accent: rune::Color::WHITE };
+/// let _seeded = Kit::from_palette(seed);
+///
+/// // 2. Override specific fields forward-compatibly so future `Kit` fields keep defaults:
+/// let base = Kit::neutral(true);
+/// let _custom = Kit {
+///     c: base.c,
+///     radius: Radius { md: 10.0, ..base.radius },
+///     ..Kit::neutral(true)
+/// };
+/// ```
+///
+/// Struct update from [`Kit::neutral`] (`..Kit::neutral(dark)`) stays forward-compatible as new
+/// fields are added to `Kit`, while preserving direct field construction for themes.
 #[derive(Clone, Debug)]
 pub struct Kit {
     pub dark: bool,
@@ -529,6 +556,10 @@ pub struct Kit {
     /// Optional semantic text-role colour overrides (`meta`, `link`, `code`, `added`, `removed`,
     /// `error`). `TextRoles::default()` keeps every role on its existing [`Palette`] fallback.
     pub roles: TextRoles,
+    /// Typed extension token overrides attached by themes or apps for third-party components
+    /// ([`Kit::ext`], [`Kit::with_ext`], [`Kit::set_ext`]). [`crate::KitExtensions::default`] keeps
+    /// zero heap allocation and lets every [`crate::KitExt`] derive its defaults on demand.
+    pub extensions: crate::KitExtensions,
 }
 
 #[cfg(test)]
@@ -654,5 +685,39 @@ mod tests {
         rt_cleared.frame(0.0);
         assert!(rt_cleared.presented_pose("field").unwrap().shadows().is_empty());
         assert!(!rt_cleared.instances.iter().any(|i| i.params[1] == KIND_SHADOW || i.params[1] == KIND_INSET));
+    }
+
+    #[test]
+    fn hash_anim_covers_reduced_easing_and_rest_within() {
+        use rune::AnimExt as _;
+        use std::hash::Hasher as _;
+
+        let s = RandomState::new();
+        let hash = |a: Anim| {
+            let mut h = s.build_hasher();
+            hash_anim(&a, &mut h);
+            h.finish()
+        };
+        let base = Anim::new(Curve::tween(0.18, Easing::EASE_OUT));
+        assert_eq!(hash(base), hash(base));
+        assert_ne!(hash(base), hash(base.preserve_reduced_easing()));
+        assert_ne!(hash(base), hash(base.rest_within(0.25)));
+        assert_ne!(hash(base.rest_within(0.25)), hash(base.rest_within(0.5)));
+
+        let pos_zero = Anim { rest_within: Some(0.0), ..base };
+        let neg_zero = Anim { rest_within: Some(-0.0), ..base };
+        assert_eq!(pos_zero, neg_zero);
+        assert_eq!(hash(pos_zero), hash(neg_zero));
+        assert_ne!(hash(base), hash(pos_zero));
+
+        let nan_a = Anim { rest_within: Some(f32::NAN), ..base };
+        let nan_b = Anim { rest_within: Some(f32::NAN), ..base };
+        assert_eq!(hash(nan_a), hash(nan_b));
+
+        let m_base = Motion::default().hover_motion(base, base);
+        let m_reduced = Motion::default().hover_motion(base.preserve_reduced_easing(), base);
+        let m_rest = Motion::default().hover_motion(base, base.rest_within(0.25));
+        assert_ne!(s.hash_one(m_base), s.hash_one(m_reduced));
+        assert_ne!(s.hash_one(m_base), s.hash_one(m_rest));
     }
 }

@@ -9,10 +9,15 @@ mod code;
 mod inline;
 mod source_copy;
 
+pub(crate) use blocks::WINDOW_BLOCKS_MIN;
+#[cfg(test)]
+pub(in crate::markdown) use blocks::{estimate_top_block_height, style_estimates_digest};
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::code_overflows_at;
+#[cfg(test)]
+pub(super) use code::{diff_line_builds, reset_diff_line_builds};
 pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};
 #[cfg(test)]
 pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};
@@ -28,11 +33,17 @@ pub(super) struct Renderer<'a> {
     /// The resolved style, borrowed for this draw instead of cloned into every renderer.
     pub(super) s: &'a MarkdownStyle,
     pub(super) sources: Rc<Vec<Source>>,
+    /// Document-wide index of `sources[0]` (0 for full-document renders; non-zero for isolated
+    /// windowed block builds).
+    pub(super) source_base: usize,
     /// The next of `sources`, advanced at each [`Block::Code`] in document order.
     pub(super) next_source: Cell<usize>,
     /// The next diff fence index, advanced at each [`Block::Diff`] in document order.
     pub(super) next_diff: Cell<usize>,
     pub(super) tasks: Rc<Vec<Option<(TaskState, usize)>>>,
+    /// Document-wide index of `tasks[0]` (0 for full-document renders; non-zero for isolated
+    /// windowed block builds).
+    pub(super) task_base: usize,
     /// The next of `tasks`, advanced at each list item in document order.
     pub(super) next_task: Cell<usize>,
     pub(super) current_block_key: RefCell<Rc<str>>,
@@ -57,6 +68,30 @@ pub(super) struct Renderer<'a> {
 /// A renderer reads every wire, flag and highlighter straight off the document it draws, so
 /// `r.on_link` and `r.wrap_anywhere` mean [`Markdown::on_link`] and [`Markdown::wrap_anywhere`];
 /// only per-draw state (source/task cursors, flow, the taken trailing line) lives here.
+impl Renderer<'_> {
+    #[inline]
+    pub(super) fn source_at(&self, n: usize) -> Option<&Source> {
+        self.sources.get(n.checked_sub(self.source_base)?)
+    }
+
+    #[inline]
+    pub(super) fn task_at(&self, n: usize) -> Option<Option<(TaskState, usize)>> {
+        self.tasks.get(n.checked_sub(self.task_base)?).copied()
+    }
+
+    #[inline]
+    pub(super) fn sources_slice(&self, at: usize, len: usize) -> Option<&[Source]> {
+        let rel = at.checked_sub(self.source_base)?;
+        self.sources.get(rel..rel.checked_add(len)?)
+    }
+
+    #[inline]
+    pub(super) fn tasks_slice(&self, at: usize, len: usize) -> Option<&[Option<(TaskState, usize)>]> {
+        let rel = at.checked_sub(self.task_base)?;
+        self.tasks.get(rel..rel.checked_add(len)?)
+    }
+}
+
 impl std::ops::Deref for Renderer<'_> {
     type Target = Markdown;
 
@@ -130,15 +165,15 @@ pub(super) fn rendered_keys(n: usize, keys: &[String]) -> Vec<String> {
     if keys.is_empty() {
         return (0..n).map(|i| format!("b{i}")).collect();
     }
-    let mut remaining: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::with_capacity(keys.len());
+    let mut remaining: std::collections::HashMap<&str, usize, std::hash::BuildHasherDefault<rune_motion::Fx>> =
+        std::collections::HashMap::with_capacity_and_hasher(keys.len(), std::hash::BuildHasherDefault::default());
     for k in keys {
         if !k.is_empty() {
             *remaining.entry(k.as_str()).or_insert(0) += 1;
         }
     }
-    let mut used: std::collections::HashSet<std::borrow::Cow<'_, str>> =
-        std::collections::HashSet::with_capacity(n);
+    let mut used: std::collections::HashSet<std::borrow::Cow<'_, str>, std::hash::BuildHasherDefault<rune_motion::Fx>> =
+        std::collections::HashSet::with_capacity_and_hasher(n, std::hash::BuildHasherDefault::default());
     let mut next_n = 0usize;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -167,7 +202,7 @@ pub(super) fn margins(b: &Block, s: &MarkdownStyle) -> (f32, f32) {
     match b {
         Block::Para(_) => (s.paragraph_margin[0], s.paragraph_margin[1]),
         Block::Heading(level, _) => {
-            let [top, bottom] = s.heading_margin[usize::from((*level).clamp(1, 4) - 1)];
+            let [top, bottom] = s.heading_margin[usize::from((*level).clamp(1, 6) - 1)];
             (top, bottom)
         }
         Block::Code { .. } | Block::Diff(_) | Block::Mermaid(_) => (s.code_margin[0], s.code_margin[1]),
@@ -301,9 +336,11 @@ pub(super) fn test_renderer<'a>(
         tail_para_closed: false,
         s: style,
         sources,
+        source_base: 0,
         next_source: Cell::new(0),
         next_diff: Cell::new(0),
         tasks,
+        task_base: 0,
         next_task: Cell::new(0),
         current_block_key: RefCell::new("b0".into()),
         current_top_block: Cell::new(0),

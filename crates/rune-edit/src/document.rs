@@ -3,6 +3,12 @@
 use super::*;
 
 impl TextEdit {
+    /// Construct a [`TextEdit`] taking ownership of `text` with zero reallocation.
+    ///
+    /// When loading a large non-secure document (`>= 64 KiB`) of known byte length, pre-allocate
+    /// with `String::with_capacity(TextEdit::editing_capacity(len))` before reading so the first
+    /// edit avoids reallocating. [`Drop`] wipes the full capacity including spare headroom; secure
+    /// models ([`Self::secure`]) leave allocation behavior unchanged.
     #[inline]
     pub fn new(text: impl Into<String>) -> TextEdit {
         Self::from_owned(text.into())
@@ -22,7 +28,8 @@ impl TextEdit {
             blocks: BlockStore::default(),
             soft_breaks: SharedSlice::EMPTY,
             typing: Typing::Inherited,
-            history: Arc::default(),
+            history: history::empty_history(),
+            identity: secure::ModelIdentity::default(),
             group: Group::Closed,
             secure: false,
             revealed: false,
@@ -36,7 +43,7 @@ impl TextEdit {
             edited_tag: EditedTag::default(),
             content_rev: EditRevision::default(),
             column: Column::Free,
-            affinity: parley::Affinity::Downstream,
+            affinity: Affinity::Downstream,
             dir: FieldDir::Natural,
             concealed: Vec::new(),
             replacements: Vec::new(),
@@ -45,6 +52,7 @@ impl TextEdit {
             substitutions: TextSubstitutions::NONE,
             text_replacements: None,
             quote_style: None,
+            drag_anchor: amend::DragAnchorSlot::default(),
         }
     }
 
@@ -240,6 +248,21 @@ impl TextEdit {
         self.selected_html_inner(None)
     }
 
+    /// Serialize model byte range `range` of `self` to HTML, or `""` when `range` is empty or the
+    /// field is secure.
+    pub fn selected_html_range(&self, range: std::ops::Range<usize>) -> String {
+        if self.secure {
+            return String::new();
+        }
+        let len = self.text.len();
+        let a = Self::clamp_char_boundary(&self.text, range.start.min(len));
+        let b = Self::clamp_char_boundary(&self.text, range.end.min(len));
+        if a >= b {
+            return String::new();
+        }
+        html::serialize_html_with(&self.synced(), a..b, None)
+    }
+
     /// Like [`selected_html`](Self::selected_html), mapping each wholly selected [`Mark::Pill`] to
     /// an `<img>` element via `export_image(id, label)`. Does not invoke `export_image` when the
     /// selection is empty, the field is secure, or a pill is only partially covered by the
@@ -335,7 +358,9 @@ impl TextEdit {
         self.typing = Typing::Inherited;
     }
 
-    /// Replace the whole draft and discard its history, preserving focus and password mode.
+    /// Replace the whole draft and discard its history, preserving focus, password mode, and the
+    /// incoming `String`'s existing capacity (zero-copy ownership transfer; callers loading a large
+    /// known-size document can pre-size it with [`Self::editing_capacity`] before reading).
     /// To replace the whole text as a discrete undo step, use [`Self::replace_text_recorded`]; to shape user input in place, use [`Self::amend_text`].
     #[inline]
     pub fn replace_text(&mut self, text: impl Into<String>) {
@@ -347,6 +372,7 @@ impl TextEdit {
         wipe(&mut self.text);
         self.text = text;
         self.content_rev.bump();
+        self.clear_drag_anchor();
         self.anchor = self.text.len();
         self.focus = self.anchor;
         self.secondary.clear();
@@ -359,7 +385,7 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.cancel_composition();
         self.edited_tag = EditedTag(false);
-        self.history = Arc::default();
+        self.history = history::empty_history();
         if self.group.is_open() {
             self.group = self.group_from_here();
         }
@@ -387,17 +413,17 @@ impl TextEdit {
 
     #[doc(hidden)]
     pub fn same_model(&self, other: &TextEdit) -> bool {
-        Arc::ptr_eq(&self.history, &other.history)
+        self.identity.same_model(&other.identity)
     }
 
     #[doc(hidden)]
     pub fn weak_history(&self) -> std::sync::Weak<History> {
-        Arc::downgrade(&self.history)
+        self.identity.weak_anchor()
     }
 
     #[doc(hidden)]
     pub fn matches_history(&self, weak: &std::sync::Weak<History>) -> bool {
-        weak.ptr_eq(&Arc::downgrade(&self.history))
+        self.identity.matches_anchor(weak)
     }
 
     /// Clears the draft and its history after submission, preserving keyboard focus.

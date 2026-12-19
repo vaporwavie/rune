@@ -6,9 +6,7 @@ use super::*;
 /// tone whole.
 #[doc(hidden)]
 pub fn prev_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    let prev = s[..i].grapheme_indices(true).next_back();
-    prev.map_or(0, |(j, _)| j)
+    rune_text_types::segmenter::prev_grapheme_boundary(s, i)
 }
 
 /// Where Backspace deletes back to from `i`, as Chromium's `BackspaceStateMachine` and native
@@ -17,10 +15,21 @@ pub fn prev_char(s: &str, i: usize) -> usize {
 /// cluster; but a CR LF and an emoji sequence (a variation selector, a skin tone, a keycap, a
 /// flag's pair, a tag sequence, a ZWJ sequence of emoji) go whole.
 pub fn prev_backspace(s: &str, i: usize) -> usize {
+    let i = s.floor_char_boundary(i.min(s.len()));
+    let b = s.as_bytes();
+    if i == 0 {
+        return 0;
+    }
+    // O(1) ASCII fast path: no extended grapheme cluster that deletes as a unit (CRLF or emoji
+    // sequence) ends on an ASCII byte other than `\r\n`, and `Prepend` + ASCII clusters still
+    // delete only the final scalar (`i - 1`).
+    if b[i - 1] < 0x80 && !(b[i - 1] == b'\n' && i >= 2 && b[i - 2] == b'\r') {
+        return i - 1;
+    }
     let start = prev_char(s, i);
     let cluster = &s[start..i];
     let emoji = cluster.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))
-        || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text::is_pictographic));
+        || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text_types::is_pictographic));
     if cluster == "\r\n" || emoji {
         return start;
     }
@@ -29,8 +38,7 @@ pub fn prev_backspace(s: &str, i: usize) -> usize {
 
 #[doc(hidden)]
 pub fn next_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    s[i..].graphemes(true).next().map_or(i, |g| i + g.len())
+    rune_text_types::segmenter::next_grapheme_boundary(s, i)
 }
 
 /// `\n` bytes in `s`. Counts into `u8` lanes so it vectorizes: `filter().count()` widens every
@@ -114,6 +122,31 @@ pub(crate) fn flat_offset(text: &str, runs: &[(usize, usize)], at: usize) -> usi
         .map_or(at, |&(end, total)| at.min(end - (total - before)));
     at - before
 }
+/// Sanitized input slice: borrows the caller's `&str` with zero allocation when no line-break
+/// normalization is needed, or owns a volatile-wiped [`Wiped`] buffer otherwise.
+pub(crate) enum Sanitized<'a> {
+    Borrowed(&'a str),
+    Owned(Wiped),
+}
+
+impl Sanitized<'_> {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(w) => w.as_str(),
+        }
+    }
+}
+
+impl std::ops::Deref for Sanitized<'_> {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl TextEdit {
     /// Text typed, pasted or committed into this field. Single-line fields strip only line breaks
     /// (`\n`, `\r`, U+2028, U+2029 — matching HTML `<input type=text>` / `<input type=password>`
@@ -122,31 +155,39 @@ impl TextEdit {
     /// secure fields) to LF. Sized up front so no partial copy of a secret is left behind by a
     /// reallocation.
     pub(crate) fn sanitize(&self, s: &str) -> Wiped {
+        match Self::sanitize_with(self.is_single_line(), self.secure, s) {
+            Sanitized::Borrowed(b) => Wiped(b.to_owned()),
+            Sanitized::Owned(w) => w,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sanitize_borrowed<'a>(&self, s: &'a str) -> Sanitized<'a> {
         Self::sanitize_with(self.is_single_line(), self.secure, s)
     }
 
-    pub(crate) fn sanitize_with(single_line: bool, secure: bool, s: &str) -> Wiped {
-        let mut out = Wiped(String::with_capacity(s.len()));
+    pub(crate) fn sanitize_with(single_line: bool, secure: bool, s: &str) -> Sanitized<'_> {
         if single_line {
             if !s.contains(is_line_break) {
-                out.push_str(s);
-            } else {
-                out.extend(s.chars().filter(|&c| !is_line_break(c)));
+                return Sanitized::Borrowed(s);
             }
-        } else if !s.contains('\r') {
-            // Most pastes: copied whole, not a character at a time.
-            out.push_str(s);
-        } else {
-            let mut chars = s.chars().peekable();
-            while let Some(c) = chars.next() {
-                match (c, chars.peek()) {
-                    ('\r', Some('\n')) => {}
-                    ('\r', _) if secure => out.push('\n'),
-                    _ => out.push(c),
-                }
+            let mut out = Wiped(String::with_capacity(s.len()));
+            out.extend(s.chars().filter(|&c| !is_line_break(c)));
+            return Sanitized::Owned(out);
+        }
+        if !s.contains('\r') {
+            return Sanitized::Borrowed(s);
+        }
+        let mut out = Wiped(String::with_capacity(s.len()));
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, chars.peek()) {
+                ('\r', Some('\n')) => {}
+                ('\r', _) if secure => out.push('\n'),
+                _ => out.push(c),
             }
         }
-        out
+        Sanitized::Owned(out)
     }
 
     /// Core replacement engine updating `text`, `marks`, `blocks`, and `soft_breaks` together.
@@ -160,7 +201,7 @@ impl TextEdit {
     ) {
         // Callers sync first; a second whole-text pass here would show on every keystroke.
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
         let del_len = b - a;
         let ins_len = s.len();
         if self.marks.is_empty()
@@ -268,8 +309,16 @@ impl TextEdit {
     /// Replaces `a..b` with `s`, shifting display transforms and the history group, and puts the
     /// caret after the inserted text.
     fn splice_text(&mut self, (a, b): (usize, usize), s: &str) {
-        self.text.replace_range(a..b, s);
-        self.content_rev.bump();
+        if &self.text[a..b] != s && !self.try_splice_in_burst(a, b, s) {
+            let (prev_hash, new_hash) =
+                fx_hash_splice_pair(self.text.as_bytes(), a, b, s.as_bytes());
+            secure::note_splice_fingerprint_pair();
+            if let Some(new_len) = (self.text.len() - (b - a)).checked_add(s.len()) {
+                self.reserve_for_text_len(new_len);
+            }
+            self.text.replace_range(a..b, s);
+            self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len(), self.text.len());
+        }
         self.shift_display_transforms_for_replace(a, b, s.len());
         self.record_group_shift(a, b - a, s.len());
         self.anchor = a + s.len();
@@ -351,5 +400,148 @@ impl TextEdit {
 
         self.apply_text_and_attr_replace((a, b), s, &inserted_marks, None, false);
         self.record_ranged(before, s, kind);
+    }
+}
+
+/// Computes `(hash(bytes), hash(bytes[..a] ++ s ++ bytes[b..]))` in one shared-prefix pass by
+/// cloning the streaming 4-lane `XXH64` state at `a`, while still hashing live bytes (detecting
+/// out-of-band writes to `pub TextEdit.text`). Bit-for-bit identical to independent
+/// [`secure::fx_hash_bytes`] calls.
+#[inline]
+pub(crate) fn fx_hash_splice_pair(bytes: &[u8], a: usize, b: usize, s: &[u8]) -> (u64, u64) {
+    let mut h_old = secure::TextHasher::new();
+    h_old.update(&bytes[..a]);
+    let mut h_new = h_old;
+    h_old.update(&bytes[a..]);
+    h_new.update(s);
+    h_new.update(&bytes[b..]);
+    (h_old.finish(), h_new.finish())
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    fn slow_prev_backspace(s: &str, i: usize) -> usize {
+        let start = prev_char(s, i);
+        let cluster = &s[start..i];
+        let emoji = cluster.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))
+            || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text_types::is_pictographic));
+        if cluster == "\r\n" || emoji {
+            return start;
+        }
+        s[..i].char_indices().next_back().map_or(0, |(j, _)| j)
+    }
+
+    #[test]
+    fn ascii_prev_backspace_fast_path_matches_icu_grapheme_reference() {
+        // Exhaustively test every ASCII byte (0x00..=0x7F) after plain, CR, LF, Prepend (U+0600),
+        // combining mark, ZWJ, and emoji prefixes.
+        let prefixes = [
+            "",
+            "x",
+            "\r",
+            "\n",
+            "\r\n",
+            "\u{0600}",
+            "\u{0600}\u{0601}",
+            "e\u{0301}",
+            "\u{200D}",
+            "👍",
+            "👍🏽",
+            "🇺🇸",
+            "1\u{FE0F}\u{20E3}",
+            "👨‍👩‍👧‍👦",
+            "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+            "\u{1100}\u{1161}\u{11A8}",
+            "क्ष",
+        ];
+        for pre in prefixes {
+            for b in 0u8..=0x7F {
+                let mut s = String::from(pre);
+                s.push(b as char);
+                let end = s.len();
+                assert_eq!(
+                    prev_backspace(&s, end),
+                    slow_prev_backspace(&s, end),
+                    "mismatch for prefix={pre:?} ascii=0x{b:02X}"
+                );
+            }
+        }
+        // Also verify every char boundary of rich multi-script / emoji / CRLF strings.
+        let samples = [
+            "",
+            "\r\n",
+            "a\r\nb\nc\r",
+            "hello\u{0600}world",
+            "e\u{0301} 👍🏽 🇺🇸 1\u{FE0F}\u{20E3} 👨‍👩‍👧‍👦 🏴\u{E0067}\u{E0062}\u{E007F} \u{1100}\u{1161}\u{11A8} क्ष",
+        ];
+        for s in samples {
+            for (i, _) in s.char_indices().chain(std::iter::once((s.len(), '\0'))) {
+                assert_eq!(
+                    prev_backspace(s, i),
+                    slow_prev_backspace(s, i),
+                    "boundary mismatch at {i} in {s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fx_hash_splice_pair_matches_independent_full_hashes_across_all_alignments() {
+        let base: Vec<u8> = (0u8..128)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let rep: Vec<u8> = (0u8..33)
+            .map(|i| i.wrapping_mul(53).wrapping_add(7))
+            .collect();
+        for &len in &[
+            0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 128,
+        ] {
+            let src = &base[..len];
+            let expected_old = secure::fx_hash_bytes(src);
+            for a in (0..=len).step_by(if len > 40 { 7 } else { 1 }) {
+                for b in [
+                    a,
+                    (a + 1).min(len),
+                    (a + 7).min(len),
+                    (a + 8).min(len),
+                    (a + 31).min(len),
+                    (a + 32).min(len),
+                    len,
+                ] {
+                    for &rlen in &[0usize, 1, 3, 7, 8, 9, 16, 25, 31, 32, 33] {
+                        let s = &rep[..rlen];
+                        let mut spliced = Vec::with_capacity(len - (b - a) + rlen);
+                        spliced.extend_from_slice(&src[..a]);
+                        spliced.extend_from_slice(s);
+                        spliced.extend_from_slice(&src[b..]);
+                        let expected_new = secure::fx_hash_bytes(&spliced);
+                        let (got_old, got_new) = fx_hash_splice_pair(src, a, b, s);
+                        assert_eq!(
+                            (got_old, got_new),
+                            (expected_old, expected_new),
+                            "mismatch len={len} a={a} b={b} rlen={rlen}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn splice_text_hashes_live_bytes_after_certified_same_length_direct_overwrite() {
+        let mut edit = TextEdit::new("abc");
+        let certified = edit.certify_text_hash();
+        assert_eq!(certified, TextEdit::hash_bytes(b"abc"));
+        assert_eq!(edit.certified_text_hash(), Some(certified));
+
+        // Out-of-band same-length overwrite to `pub TextEdit.text` must not reuse `certified`.
+        edit.text = String::from("xyz");
+        edit.set_caret(3);
+        edit.insert("!");
+        let le = edit.last_edit().expect("last_edit after insert");
+        assert_eq!(le.prev_hash, TextEdit::hash_bytes(b"xyz"));
+        assert_eq!(le.new_hash, TextEdit::hash_bytes(b"xyz!"));
     }
 }

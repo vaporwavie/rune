@@ -32,6 +32,7 @@ fn hot_requests_and_reads_box_nothing() {
     tx.blur();
     tx.trace_event("ignored");
     tx.trace_channel("ignored", "level", 1.0);
+    assert_eq!(tx.frame_id(), 0);
     assert!(!tx.tracing());
     assert!(!tx.text_focused());
     assert!(!tx.frame_work());
@@ -43,12 +44,14 @@ fn hot_requests_and_reads_box_nothing() {
     assert_eq!(tx.input_visual_line("field"), None);
     assert_eq!(tx.input_at_visual_edge("field", true), None);
     assert_eq!(tx.input_at_visual_edge("field", false), None);
+    assert_eq!(tx.input_caret("field"), None);
     assert_eq!(tx.press_activation(), None);
     assert!(tx.active_app_drag().is_none());
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);
     assert!(tx.take_cold(|cold| &mut cold.scroll_to).is_empty());
     assert_eq!(tx.take_cold(|cold| &mut cold.drop_op_set), None);
     assert_eq!(tx.take_cold(|cold| &mut cold.wheel_route), None);
+    assert_eq!(tx.take_cold(|cold| &mut cold.wheel_forward_event), None);
     tx.clear_commit_asks();
     assert!(tx.cold.is_none(), "hot requests and reads must not box the cold requests");
 }
@@ -56,7 +59,7 @@ fn hot_requests_and_reads_box_nothing() {
 #[test]
 fn drag_context_stays_inline() {
     let tx = Tx {
-        drop_point: Some(Box::new(PointerEvent { x: 1.0, y: 2.0, w: 3.0, h: 4.0, window_x: 1.0, window_y: 2.0, ..PointerEvent::default() })),
+        drop_point: Some(Box::new({ let mut _v = PointerEvent::default(); _v.x = 1.0; _v.y = 2.0; _v.w = 3.0; _v.h = 4.0; _v.window_x = 1.0; _v.window_y = 2.0; _v })),
         drag_mods: crate::Mods { shift: true, ..crate::Mods::default() },
         drop_operation: Some(crate::DragOperation::Copy),
         ..Tx::default()
@@ -72,7 +75,7 @@ fn drag_context_stays_inline() {
 #[test]
 fn scroll_flight_growth_appearance_and_drop_requests_box() {
     type Ask = fn(&mut Tx);
-    let frame_work: [(&str, Ask); 19] = [
+    let frame_work: [(&str, Ask); 20] = [
         ("read_highlights_after_layout", |tx| tx.read_highlights_after_layout("list", ["m0"], |_: &mut (), _, _| {})),
         ("scroll_to_bottom", |tx| tx.scroll_to_bottom("list")),
         ("scroll_into_view", |tx| tx.scroll_into_view("row")),
@@ -85,6 +88,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("scroll_to_glide", |tx| tx.scroll_to_glide("list", 0.0, 10.0, crate::ScrollGlide::new().pre_jump(false))),
         ("scroll_page", |tx| tx.scroll_page("list", 1)),
         ("stop_scroll", |tx| tx.stop_scroll("list")),
+        ("fling", |tx| tx.fling("list", [0.0, -900.0])),
         ("release_stick_bottom", |tx| tx.release_stick_bottom("list")),
         ("keep_on_screen", |tx| tx.keep_on_screen("row")),
         ("fly_text", |tx| tx.fly_text("a", "b")),
@@ -166,4 +170,132 @@ fn return_focus_respects_explicit_blur() {
     tx.return_focus("trigger", false);
     assert!(tx.cold().and_then(|cold| cold.focus_to.as_ref()).is_none());
     assert!(tx.blur);
+}
+
+#[test]
+fn fling_boxes_into_cold_and_merges_in_call_order() {
+    assert!(!ScrollFling::new().keeps_under_reduced_motion());
+    assert!(!ScrollFling::default().keeps_under_reduced_motion());
+    assert!(!ScrollFling::deceleration(1500.0).keeps_under_reduced_motion());
+    let kept_default = ScrollFling::new().keep_under_reduced_motion(true);
+    assert!(kept_default.keeps_under_reduced_motion());
+    assert_eq!(kept_default.constant_deceleration(), None);
+    assert_ne!(kept_default, ScrollFling::new());
+    assert_eq!(kept_default.keep_under_reduced_motion(false), ScrollFling::new());
+    let kept_decel = ScrollFling::deceleration(1500.0).keep_under_reduced_motion(true);
+    assert!(kept_decel.keeps_under_reduced_motion());
+    assert_eq!(kept_decel.constant_deceleration(), Some(1500.0));
+    assert_ne!(kept_decel, ScrollFling::deceleration(1500.0));
+    assert_eq!(
+        kept_decel.keep_under_reduced_motion(false),
+        ScrollFling::deceleration(1500.0)
+    );
+
+    let mut base = Tx::default();
+    base.fling("list", [120.0, -900.0]);
+    base.fling_with("feed", [0.0, -600.0], kept_default);
+    assert!(base.cold.is_some());
+    assert!(base.scroll_asked());
+    assert!(base.frame_work());
+
+    let mut later = Tx::default();
+    later.fling_with("board", [-450.0, 300.0], kept_decel);
+    base.cold_mut().merge(*later.cold.take().expect("later boxed"));
+
+    let cold = base.cold().expect("boxed");
+    assert_eq!(
+        cold.scroll_flings,
+        [
+            ("list".to_owned(), [120.0, -900.0], ScrollFling::new()),
+            ("feed".to_owned(), [0.0, -600.0], kept_default),
+            ("board".to_owned(), [-450.0, 300.0], kept_decel),
+        ]
+    );
+}
+
+#[test]
+fn touch_handle_ops_box_merge_in_order_and_drain() {
+    use crate::runtime::selection::touch_ui::TouchHandleOp;
+    use crate::TouchSelectionHandle;
+
+    let mut base = Tx::default();
+    base.touch_handle_grab(TouchSelectionHandle::End, 24.0, 12.0);
+    base.touch_handle_drag(48.0, 12.0);
+    assert!(base.cold.is_some());
+    assert!(base.frame_work());
+    assert!(!base.is_only_instant_vertical_scroll_offsets());
+    assert!(base.cold().unwrap().non_reveal_frame_work());
+
+    let mut scroll_and_handle = Tx::default();
+    scroll_and_handle.scroll_to_y("list", 10.0);
+    assert!(scroll_and_handle.is_only_instant_vertical_scroll_offsets());
+    scroll_and_handle.touch_handle_release();
+    assert!(!scroll_and_handle.is_only_instant_vertical_scroll_offsets());
+
+    let mut later = Tx::default();
+    later.touch_handle_drag(72.0, 12.0);
+    later.touch_handle_release();
+    base.cold_mut().merge(*later.cold.take().expect("later boxed"));
+
+    let ops = base.take_cold(|cold| &mut cold.touch_handle_ops);
+    assert_eq!(
+        ops,
+        [
+            TouchHandleOp::Grab(TouchSelectionHandle::End, 24.0, 12.0),
+            TouchHandleOp::Drag(48.0, 12.0),
+            TouchHandleOp::Drag(72.0, 12.0),
+            TouchHandleOp::Release,
+        ]
+    );
+    assert!(base.take_cold(|cold| &mut cold.touch_handle_ops).is_empty());
+    assert!(!base.frame_work());
+}
+
+#[test]
+fn wheel_forward_event_is_tx_owned_and_cleared_on_override_or_drop() {
+    use crate::WheelEvent;
+
+    // Dropped transactions must never leak pending events to subsequent allocations.
+    for _ in 0..8 {
+        let mut dropped = Tx::default();
+        dropped.forward_wheel_event_to("vp", WheelEvent::new(9.0, -4.0));
+        assert!(!dropped.is_clean_for_text_coalesce());
+    }
+    let mut fresh = Tx::default();
+    assert!(fresh.is_clean_for_text_coalesce());
+    assert_eq!(fresh.take_cold(|c| &mut c.wheel_forward_event), None);
+
+    // Concurrent/nested transactions keep independent pending events.
+    let mut outer = Tx::default();
+    let mut inner = Tx::default();
+    outer.forward_wheel_event_to("a", WheelEvent::new(1.0, 2.0));
+    inner.forward_wheel_event_to("b", WheelEvent::new(3.0, 4.0));
+    assert_eq!(
+        inner.take_cold(|c| &mut c.wheel_forward_event).map(|e| (e.dx, e.dy)),
+        Some((3.0, 4.0))
+    );
+    assert_eq!(
+        outer.take_cold(|c| &mut c.wheel_forward_event).map(|e| (e.dx, e.dy)),
+        Some((1.0, 2.0))
+    );
+    drop(outer.take_cold(|c| &mut c.wheel_route));
+    assert!(outer.is_clean_for_text_coalesce());
+
+    // forward_wheel_to and release_wheel_owner clear any pending transformed event.
+    let mut tx = Tx::default();
+    tx.forward_wheel_event_to("vp", WheelEvent::new(5.0, 6.0));
+    tx.forward_wheel_to("vp2");
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_event), None);
+
+    tx.forward_wheel_event_to("vp", WheelEvent::new(7.0, 8.0));
+    tx.release_wheel_owner();
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_event), None);
+
+    // Merging drops the local field without leaking into the target transaction.
+    let mut dst = Tx::default();
+    let mut src = Tx::default();
+    src.forward_wheel_event_to("vp", WheelEvent::new(11.0, 12.0));
+    crate::runtime::input::action::merge(&mut dst, src);
+    assert_eq!(dst.take_cold(|c| &mut c.wheel_forward_event), None);
+    assert!(dst.is_clean_for_text_coalesce());
 }

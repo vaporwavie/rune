@@ -677,6 +677,17 @@ export function replaceUrl(url) {
     return updateHistory(url, true);
 }
 
+// Steps back one entry in browser history via `history.back()`.
+export function historyBack() {
+    const hist = globalThis.window?.history ?? globalThis.history;
+    if (!hist || typeof hist.back !== 'function') return;
+    try {
+        hist.back();
+    } catch {
+        // Ignore sandboxed or unavailable history rejections cleanly.
+    }
+}
+
 // Synchronizes active `watchLocation` deduplication state with the current `window.location.href`
 // (e.g. after `App::same_tab_router` mutated `history` directly) and returns it.
 export function syncLocation() {
@@ -685,30 +696,38 @@ export function syncLocation() {
     return href;
 }
 
-// Subscribes to `popstate` and `hashchange` on `window`, deduplicating consecutive identical URLs
-// (such as a browser firing both `popstate` and `hashchange` for one hash navigation). Returns a
-// dispose callback that removes both listeners.
+// Subscribes to `popstate` and `hashchange` on `window`. Every non-empty `popstate` is forwarded
+// with `isPopstate = true` even when the URL string is unchanged (for same-URL modal Back-guards),
+// while `hashchange` is deduplicated against `lastHref` (so a `popstate` + `hashchange` pair for
+// one hash navigation delivers once). Returns a dispose callback that removes both listeners.
 export function watchLocation(callback) {
     let disposed = false;
     let lastHref = currentUrl();
     const sync = href => { lastHref = href; };
     locationWatchers.add(sync);
-    const notify = () => {
+    const onPopstate = () => {
+        if (disposed) return;
+        const href = currentUrl();
+        if (!href) return;
+        lastHref = href;
+        callback(href, true);
+    };
+    const onHashchange = () => {
         if (disposed) return;
         const href = currentUrl();
         if (!href || href === lastHref) return;
         lastHref = href;
-        callback(href);
+        callback(href, false);
     };
     const target = globalThis.window ?? globalThis;
-    target.addEventListener('popstate', notify);
-    target.addEventListener('hashchange', notify);
+    target.addEventListener('popstate', onPopstate);
+    target.addEventListener('hashchange', onHashchange);
     return () => {
         if (disposed) return;
         disposed = true;
         locationWatchers.delete(sync);
-        target.removeEventListener('popstate', notify);
-        target.removeEventListener('hashchange', notify);
+        target.removeEventListener('popstate', onPopstate);
+        target.removeEventListener('hashchange', onHashchange);
     };
 }
 
@@ -741,7 +760,83 @@ export function nextIdle(timeout) {
     return new Promise((resolve) => globalThis.requestIdleCallback ? requestIdleCallback(() => resolve(), { timeout }) : setTimeout(resolve, timeout));
 }
 
-// Matches `MAX_FONT_BYTES` in `rune-text` (`crates/rune-text/src/fonts/full_faces.rs`).
+const activeIdleTaskCancels = new Set();
+
+// Cancels every pending one-shot idle task registered via `scheduleIdleTask`.
+export function disposeAllIdleTasks() {
+    for (const cancel of Array.from(activeIdleTaskCancels)) {
+        try { cancel(); } catch {}
+    }
+    activeIdleTaskCancels.clear();
+}
+
+// Schedules a one-shot idle callback. When `requestIdleCallback` is available, pairs it with a
+// `timeout + 50` ms `setTimeout` backstop (250 ms for the default 200 ms timeout) so throttled
+// idle queues cannot stall warmup; whichever fires first cancels its twin before invoking `cb`.
+// When `requestIdleCallback` is unavailable (e.g. Safari), falls back to `setTimeout(due, fallbackMs)`.
+export function scheduleIdleTask(cb, timeoutMs = 200, fallbackMs = 50) {
+    const timeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : 200;
+    const fallback = typeof fallbackMs === 'number' && Number.isFinite(fallbackMs) && fallbackMs >= 0 ? fallbackMs : 50;
+    let done = false;
+    let idleId = null;
+    let timerId = null;
+
+    const clearTimers = () => {
+        if (idleId !== null) {
+            const id = idleId;
+            idleId = null;
+            if (typeof globalThis.cancelIdleCallback === 'function') {
+                try { globalThis.cancelIdleCallback(id); } catch {}
+            }
+        }
+        if (timerId !== null) {
+            const id = timerId;
+            timerId = null;
+            try { clearTimeout(id); } catch {}
+        }
+    };
+
+    const cancel = () => {
+        if (done) return;
+        done = true;
+        activeIdleTaskCancels.delete(cancel);
+        clearTimers();
+    };
+
+    const finish = () => {
+        if (done) return;
+        done = true;
+        activeIdleTaskCancels.delete(cancel);
+        clearTimers();
+        if (typeof cb === 'function') cb();
+    };
+
+    const onIdle = () => {
+        idleId = null;
+        finish();
+    };
+
+    const onTimer = () => {
+        timerId = null;
+        finish();
+    };
+
+    activeIdleTaskCancels.add(cancel);
+    if (typeof globalThis.requestIdleCallback === 'function') {
+        try {
+            idleId = globalThis.requestIdleCallback(onIdle, { timeout });
+            timerId = setTimeout(onTimer, timeout + 50);
+        } catch {
+            idleId = null;
+            timerId = setTimeout(onTimer, fallback);
+        }
+    } else {
+        timerId = setTimeout(onTimer, fallback);
+    }
+    return cancel;
+}
+
+// Matches `MAX_FONT_BYTES` in `rune-text-fonts` (`crates/rune-text-fonts/src/fonts/full_faces.rs`).
 export const DEFAULT_MAX_FETCH_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
@@ -963,6 +1058,11 @@ export function systemHourCycle() {
 
 const activeViewportDisposers = new Set();
 
+export function visualViewportScale() {
+    const s = globalThis.window?.visualViewport?.scale;
+    return typeof s === 'number' && Number.isFinite(s) && s > 0 ? s : 1;
+}
+
 export function disposeAllViewports() {
     for (const dispose of Array.from(activeViewportDisposers)) {
         try {
@@ -1019,15 +1119,17 @@ export function viewport(canvas, callback, embedded) {
         const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
         let visual = null;
         if (!embedded && v && layoutH > 0) {
-            const top = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
+            const rawTop = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? v.offsetTop : 0;
             const vh = typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : layoutH;
             if (scale > 1.01) {
                 // Report unclamped `top + vh` so `(bottom - top) * scale == vh * scale` stays exact
                 // even during iOS bottom rubber-band overscroll where `top + vh > layoutH`.
+                const top = Math.max(0, rawTop);
                 visual = [top, top + vh, layoutH, scale];
-            } else {
-                const bottom = Math.min(layoutH, top + vh);
-                if (bottom > top) visual = [top, bottom, layoutH];
+            } else if (vh > 0) {
+                // Emit signed `rawTop` and unclamped `rawTop + vh` so Rust reads exact
+                // `vh = bottom - top` and distinguishes stuck closed-keyboard pan from an open keyboard.
+                visual = [rawTop, rawTop + vh, layoutH];
             }
         }
         return {
@@ -1132,7 +1234,21 @@ export function viewport(canvas, callback, embedded) {
         lastTextScale = next;
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
-    const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+    let focusRetry = false;
+    const focus = () => {
+        if (disposed) return;
+        if (callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() })) !== false) {
+            focusRetry = false;
+            return;
+        }
+        if (disposed || focusRetry) return;
+        focusRetry = true;
+        queueMicrotask(() => {
+            if (!focusRetry || disposed) return;
+            focusRetry = false;
+            callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+        });
+    };
     let lastHourCycle = null;
     const languageChange = () => {
         if (disposed) return;
@@ -1301,6 +1417,7 @@ export function viewport(canvas, callback, embedded) {
     const dispose = () => {
         if (disposed) return;
         disposed = true;
+        focusRetry = false;
         cancelVisualRaf();
         activeViewportDisposers.delete(dispose);
         dprMedia?.removeEventListener('change', onDpr);
@@ -1352,6 +1469,8 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
         ['outline', 'none'],
         ['user-select', 'none'],
         ['-webkit-user-select', 'none'],
+        ['-webkit-touch-callout', 'none'],
+        ['-webkit-tap-highlight-color', 'transparent'],
     ];
     for (const [name, value] of props) style.setProperty(name, value);
     if (fitHeight || !Number.isFinite(specHeight) || specHeight <= 0) return;
@@ -1733,5 +1852,22 @@ export function readStaticSnapshot(key) {
 export function clearStaticSnapshot(key) {
     try {
         globalThis.localStorage?.removeItem(key);
+    } catch {}
+}
+
+export function keyboardLockSupported() {
+    const kb = globalThis.navigator?.keyboard;
+    return !!(kb && typeof kb.lock === 'function');
+}
+
+export function lockKeyboard() {
+    const kb = globalThis.navigator?.keyboard;
+    if (!kb || typeof kb.lock !== 'function') return Promise.reject(new Error('unsupported'));
+    return Promise.resolve(kb.lock());
+}
+
+export function unlockKeyboard() {
+    try {
+        globalThis.navigator?.keyboard?.unlock?.();
     } catch {}
 }

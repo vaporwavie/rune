@@ -3,9 +3,12 @@
 
 use std::sync::Arc;
 
+use rune_core::{FxHashMap, FxHashSet};
+
 mod lifecycle;
 
 use super::{Backing, Held, ImageAtlas, ImagePage, Placed};
+use crate::animated::clock::AnimClock;
 use crate::blocks::BlockGpuOnlyMeta;
 use crate::pixels::{FrameData, Pixels};
 use crate::place::ImageFilter;
@@ -14,7 +17,62 @@ use crate::residency::{
 };
 use crate::{ColorGamut, Decoded, GpuOnlyImage};
 
+impl Default for ImageAtlas {
+    fn default() -> Self {
+        Self {
+            pages: Vec::new(),
+            slots: crate::slots::Slots::default(),
+            starts: FxHashMap::default(),
+            anim_clock: AnimClock::default(),
+            frame: 0,
+            next_upload_rev: 0,
+            deferred_this_frame: Vec::new(),
+            deferred_prev_frame: Vec::new(),
+            backing: Backing::default(),
+            gpu_device_key: None,
+            atlas_id: crate::residency::next_atlas_id(),
+            layout_gen: 0,
+            dirty_pages: Vec::new(),
+            dirty_whole: false,
+            dirty_epoch: 0,
+            full_sync_epoch: 0,
+            free_pages: Vec::new(),
+            has_cpu_page_data: false,
+            touched_slots: Vec::new(),
+            shown_slots: Vec::new(),
+            touched_pages: Vec::new(),
+            shown_pages: Vec::new(),
+            head_slots_by_source: FxHashMap::default(),
+            tail_slots_by_source: FxHashMap::default(),
+            shared_tail_pages: FxHashMap::default(),
+            residency_event_cursor: if rune_core::render_used::image_used() {
+                crate::residency::current_event_seq()
+            } else {
+                0
+            },
+            unmanaged_slots: FxHashSet::default(),
+            unmanaged_pages: FxHashSet::default(),
+            budget_pages_dirty: false,
+            budget_indices_dirty: false,
+            gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
+            copies: 0,
+            #[cfg(test)]
+            last_lock_hold: std::time::Duration::ZERO,
+            #[cfg(test)]
+            frame_locks: 0,
+            #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+            test_gpu_epoch: crate::gpu_upload::test_scope::current_thread_epoch(),
+        }
+    }
+}
+
 impl ImageAtlas {
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_gpu_budget_active(&self) -> bool {
+        self.gpu_budget_active()
+    }
+
     #[inline]
     pub(super) fn budget_scope(&self) -> u64 {
         self.gpu_device_key
@@ -95,7 +153,7 @@ impl ImageAtlas {
         for level in levels {
             let key = (source_id, level);
             if let Some(s) = self.slots.remove(&mut self.pages, &key) {
-                if s.touched {
+                if s.exposure.is_touched() {
                     self.deferred_this_frame.push((s.page, s.x, s.y, s.w));
                 } else {
                     self.pages[s.page].free_rect(s.x, s.y, s.w);
@@ -368,7 +426,7 @@ impl ImageAtlas {
                     && let Some(gpu) = pixels.gpu_slot()
                     && !pre_uploaded
                 {
-                    gpu.evict_device(dev_key);
+                    gpu.evict_device_if_idle(dev_key, generation);
                 }
             }
         }
@@ -481,11 +539,10 @@ impl ImageAtlas {
             let base = dec.size()?;
             let (lv, mw, mh) = dec.mips.pick_level(drawn, filter, limit);
             (base, dec.mip_count(), dec.gamut, dec.opaque, lv, mw, mh)
-        } else if let Some(handle) = gpu_only {
+        } else {
+            let handle = gpu_only?;
             let (lv, mw, mh) = handle.meta.pick_level(drawn, filter, limit);
             (handle.meta.size, handle.meta.mip_count(), handle.meta.gamut, handle.meta.opaque, lv, mw, mh)
-        } else {
-            return None;
         };
         if mw == 0 || mh == 0 || mw > limit || mh > limit || level >= mip_count {
             return None;
@@ -586,7 +643,7 @@ impl ImageAtlas {
                     && let Some(gpu) = pixels.gpu_slot()
                     && !pre_uploaded
                 {
-                    gpu.evict_device(dev_key);
+                    gpu.evict_device_if_idle(dev_key, generation);
                 }
             }
         }

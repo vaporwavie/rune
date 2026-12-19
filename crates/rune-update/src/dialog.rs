@@ -24,8 +24,18 @@ fn is_headless() -> bool {
     }
     #[cfg(not(feature = "in-app"))]
     {
-        false
+        env_truthy("RUNE_HEADLESS") || env_truthy("CI")
     }
+}
+
+#[cfg(not(feature = "in-app"))]
+fn env_truthy(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|v| {
+        !v.is_empty()
+            && !v
+                .to_str()
+                .is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("false"))
+    })
 }
 
 /// Shows a single-button native alert box (`OK`). No-op in headless or non-desktop builds.
@@ -70,12 +80,12 @@ fn status(bin: &std::path::Path, args: &[&str]) -> Option<std::process::ExitStat
 
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::S_OK;
-    use windows_sys::Win32::UI::Controls::{
+    use rune_win32::Win32::Foundation::S_OK;
+    use rune_win32::Win32::UI::Controls::{
         TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TD_ERROR_ICON, TD_INFORMATION_ICON, TDCBF_OK_BUTTON,
         TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::IDCANCEL;
+    use rune_win32::Win32::UI::WindowsAndMessaging::IDCANCEL;
 
     use super::Kind;
 

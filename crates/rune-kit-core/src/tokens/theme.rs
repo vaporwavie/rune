@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use rune::{Color, Cx, HourCycle, Provided};
 
+use super::ext::KitExtensions;
 use super::kit::Kit;
 use super::text_scale::sanitize_env_scale;
 
@@ -32,6 +33,9 @@ pub struct KitEnv {
     /// [`rune::Cx::system_hour_cycle`]: the window's system 12/24-hour clock preference
     /// ([`HourCycle::H24`] by default in [`Self::new`]).
     pub hour_cycle: HourCycle,
+    /// [`rune::Cx::touch_controls`]: whether the window is using coarse touch targets (`false` by
+    /// default in [`Self::new`]).
+    pub touch_controls: bool,
 }
 
 impl KitEnv {
@@ -45,6 +49,7 @@ impl KitEnv {
             accent: rune::SystemAccent::default().accent(dark),
             text_scale: 1.0,
             hour_cycle: HourCycle::H24,
+            touch_controls: false,
         }
     }
 
@@ -57,6 +62,7 @@ impl KitEnv {
             accent: cx.accent(),
             text_scale: sanitize_env_scale(cx.system_text_scale()),
             hour_cycle: cx.system_hour_cycle(),
+            touch_controls: cx.touch_controls(),
         }
     }
 
@@ -94,12 +100,22 @@ impl KitEnv {
         self.hour_cycle = cycle;
         self
     }
+
+    /// Sets [`Self::touch_controls`].
+    #[inline]
+    pub fn touch_controls(mut self, on: bool) -> Self {
+        self.touch_controls = on;
+        self
+    }
 }
 
-type Build = Box<dyn Fn(&KitEnv) -> Rc<Kit>>;
+type Build = Rc<dyn Fn(&KitEnv) -> Rc<Kit>>;
 
 struct Source {
     build: Build,
+    text_scale: Option<f32>,
+    touch_controls: Option<bool>,
+    extensions: KitExtensions,
     built: RefCell<Vec<(KitEnv, Rc<Kit>)>>,
 }
 
@@ -129,24 +145,40 @@ impl KitTheme {
     /// Builds a kit on demand for each [`KitEnv`]. `build` runs inside [`rune::theme::with_blend`]
     /// for `env.srgb_blend`.
     pub fn new(build: impl Fn(&KitEnv) -> Kit + 'static) -> Self {
-        Self::from_source(Box::new(move |env| {
-            let mut kit = build(env);
-            if kit.metrics.hour_cycle.is_none() {
-                kit.metrics.hour_cycle = Some(env.hour_cycle);
-            }
-            Rc::new(kit)
-        }))
+        Self::from_source(
+            Rc::new(move |env| {
+                let mut kit = build(env);
+                if kit.metrics.hour_cycle.is_none() {
+                    kit.metrics.hour_cycle = Some(env.hour_cycle);
+                }
+                if kit.metrics.touch_controls.is_none() {
+                    kit.metrics.touch_controls = Some(env.touch_controls);
+                }
+                Rc::new(kit)
+            }),
+            None,
+            None,
+            KitExtensions::new(),
+        )
     }
 
     /// Returns the exact same `Kit` in every environment.
     pub fn fixed(kit: Kit) -> Self {
         let kit = Rc::new(kit);
-        Self::from_source(Box::new(move |_| kit.clone()))
+        Self::from_source(Rc::new(move |_| kit.clone()), None, None, KitExtensions::new())
     }
 
-    fn from_source(build: Build) -> Self {
+    fn from_source(
+        build: Build,
+        text_scale: Option<f32>,
+        touch_controls: Option<bool>,
+        extensions: KitExtensions,
+    ) -> Self {
         Self(Provided::new(Source {
             build,
+            text_scale,
+            touch_controls,
+            extensions,
             built: RefCell::new(Vec::with_capacity(BUILT)),
         }))
     }
@@ -163,8 +195,31 @@ impl KitTheme {
     /// Returns a new `KitTheme` (with a fresh identity for memo invalidation) that applies
     /// [`Kit::with_text_scale`] with `scale` to every kit built by `self`.
     pub fn with_text_scale(&self, scale: f32) -> Self {
-        let base = self.clone();
-        Self::new(move |env| base.kit(env).with_text_scale(scale))
+        Self::from_source(
+            Rc::clone(&self.0.build),
+            Some(scale),
+            self.0.touch_controls,
+            self.0.extensions.clone(),
+        )
+    }
+
+    /// Returns a new `KitTheme` (with a fresh identity for memo invalidation) that applies
+    /// [`Kit::with_touch_controls`] with `touch` to every kit built by `self`.
+    pub fn with_touch_controls(&self, touch: bool) -> Self {
+        Self::from_source(
+            Rc::clone(&self.0.build),
+            self.0.text_scale,
+            Some(touch),
+            self.0.extensions.clone(),
+        )
+    }
+
+    /// Returns a new `KitTheme` (with a fresh identity for memo invalidation) that attaches
+    /// `value` via [`Kit::with_ext`] to every kit built by `self`.
+    pub fn with_ext<T: Send + Sync + 'static>(&self, value: T) -> Self {
+        let mut extensions = self.0.extensions.clone();
+        extensions.insert(value);
+        Self::from_source(Rc::clone(&self.0.build), self.0.text_scale, self.0.touch_controls, extensions)
     }
 
     /// Unique, never-reused identity backing memo and virtual-row invalidation.
@@ -184,7 +239,26 @@ impl KitTheme {
             return built[0].1.clone();
         }
         drop(built);
-        let kit = rune::theme::with_blend(env.srgb_blend, || (self.0.build)(env));
+        let kit = rune::theme::with_blend(env.srgb_blend, || {
+            let base = (self.0.build)(env);
+            if self.0.text_scale.is_none()
+                && self.0.touch_controls.is_none()
+                && self.0.extensions.is_empty()
+            {
+                return base;
+            }
+            let mut kit = match self.0.text_scale {
+                Some(scale) => base.with_text_scale(scale),
+                None => Kit::clone(&base),
+            };
+            if let Some(touch) = self.0.touch_controls {
+                kit.metrics.touch_controls = Some(touch);
+            }
+            if !self.0.extensions.is_empty() {
+                kit.extensions.merge(&self.0.extensions);
+            }
+            Rc::new(kit)
+        });
         let mut built = self.0.built.borrow_mut();
         if let Some(i) = built.iter().position(|(e, _)| e == env) {
             built[i] = (*env, kit.clone());

@@ -5,8 +5,6 @@ use std::cell::Cell;
 
 use super::*;
 
-// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
-use ::image;
 use rune_core::color::{srgb_decode, srgb_encode};
 
 struct Counting;
@@ -206,12 +204,9 @@ fn downsample_rgb_to_rgba_and_decode_scaled_avoid_full_size_rgba_allocation() {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        use image::ImageEncoder;
         // Encode a 1024x1024 opaque RGB8 JPEG (3 MiB RGB8; expanding to RGBA8 alongside it would
         // spike peak live heap past 7 MiB).
-        let mut jpeg = Vec::new();
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85);
-        enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+        let jpeg = crate::test_fixtures::encode_jpeg_rgb(w, h, &rgb, 85, None);
 
         let (dec, scaled_peak) = peak(|| decode_scaled(&jpeg, 64).unwrap());
         assert_eq!((dec.mips[0].width, dec.mips[0].height), (64, 64));
@@ -226,14 +221,8 @@ fn downsample_rgb_to_rgba_and_decode_scaled_avoid_full_size_rgba_allocation() {
         let (pw, ph) = (64u32, 48u32);
         let small_rgb = synthetic_rgb(pw, ph);
         let small_rgba: Vec<u8> = small_rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
-        let mut rgb_png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut rgb_png)
-            .write_image(&small_rgb, pw, ph, image::ExtendedColorType::Rgb8)
-            .unwrap();
-        let mut rgba_png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut rgba_png)
-            .write_image(&small_rgba, pw, ph, image::ExtendedColorType::Rgba8)
-            .unwrap();
+        let rgb_png = crate::test_fixtures::encode_png_rgb(pw, ph, &small_rgb, None);
+        let rgba_png = crate::test_fixtures::encode_png_rgba(pw, ph, &small_rgba, None);
         let from_rgb = decode_scaled(&rgb_png, 20).unwrap();
         let from_rgba = decode_scaled(&rgba_png, 20).unwrap();
         assert_eq!((from_rgb.mips[0].width, from_rgb.mips[0].height), (from_rgba.mips[0].width, from_rgba.mips[0].height));
@@ -521,10 +510,7 @@ fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
 
     // Display P3 cICP PNG: with_mip preserves raw P3 primaries, mip_to_rgba converts to clamped sRGB.
     let p3_pixel = [200u8, 120, 60, 255];
-    let mut png = Vec::new();
-    ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba(p3_pixel))
-        .write_to(&mut std::io::Cursor::new(&mut png), ::image::ImageFormat::Png)
-        .unwrap();
+    let png = crate::test_fixtures::encode_png_solid(4, 4, p3_pixel);
     let ihdr_len = u32::from_be_bytes(png[8..12].try_into().unwrap()) as usize;
     let split = 8 + 12 + ihdr_len;
     let cicp = [12u8, 13, 0, 1];
@@ -566,19 +552,12 @@ fn image_mip_accessors_zero_copy_selection_gamut_and_lifecycle() {
     }
 
     // Animated GIF: mip accessors inspect frame 0's mip chain.
-    let mut gif = Vec::new();
-    {
-        let mut enc = ::image::codecs::gif::GifEncoder::new(&mut gif);
-        let delay = ::image::Delay::from_numer_denom_ms(100, 1);
-        enc.encode_frame(::image::Frame::from_parts(
-            ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([255, 0, 0, 255])),
-            0, 0, delay,
-        )).unwrap();
-        enc.encode_frame(::image::Frame::from_parts(
-            ::image::RgbaImage::from_pixel(4, 4, ::image::Rgba([0, 0, 255, 255])),
-            0, 0, delay,
-        )).unwrap();
-    }
+    let gif = crate::test_fixtures::encode_gif_solid_frames(
+        4,
+        4,
+        &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 100)],
+        false,
+    );
     let anim = cache.load(gif);
     assert_eq!(anim.wait(), Ok([4, 4]));
     assert!(anim.is_animated());
@@ -693,3 +672,281 @@ fn lazy_sub_mips_save_ram_at_unit_scale_and_sync_image_caches_gauge() {
     }
 }
 
+/// Reference scalar `f64` linear-premultiplied area downsampler for validating the 15-bit
+/// fixed-point + strip dyadic `2×` resampler within `<= 1` LSB.
+fn reference_f64_area_downsample(w: u32, h: u32, src: &[u8], nw: u32, nh: u32, opaque: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
+    let wf = f64::from(w);
+    let hf = f64::from(h);
+    let nwf = f64::from(nw);
+    let nhf = f64::from(nh);
+    let src_px = src.as_chunks::<4>().0;
+    let dec = mips::srgb_decode_lut();
+    for y in 0..nh {
+        let y0 = (f64::from(y) * hf / nhf).min(hf);
+        let y1 = if y + 1 == nh { hf } else { (f64::from(y + 1) * hf / nhf).min(hf) };
+        let sy_start = y0.floor() as u32;
+        let sy_end = (y1.ceil() as u32).min(h);
+        for x in 0..nw {
+            let x0 = (f64::from(x) * wf / nwf).min(wf);
+            let x1 = if x + 1 == nw { wf } else { (f64::from(x + 1) * wf / nwf).min(wf) };
+            let sx_start = x0.floor() as u32;
+            let sx_end = (x1.ceil() as u32).min(w);
+            let mut sum = [0.0f64; 4];
+            for sy in sy_start..sy_end {
+                let wy = (f64::from(sy + 1).min(y1) - f64::from(sy).max(y0)).max(0.0);
+                for sx in sx_start..sx_end {
+                    let wx = (f64::from(sx + 1).min(x1) - f64::from(sx).max(x0)).max(0.0);
+                    let wt = wx * wy;
+                    let p = src_px[(sy * w + sx) as usize];
+                    let aw = if opaque { wt } else { (f64::from(p[3]) / 255.0) * wt };
+                    sum[0] += f64::from(dec[p[0] as usize]) * aw;
+                    sum[1] += f64::from(dec[p[1] as usize]) * aw;
+                    sum[2] += f64::from(dec[p[2] as usize]) * aw;
+                    sum[3] += aw;
+                }
+            }
+            if opaque {
+                let inv = if sum[3] > 0.0 { 1.0 / sum[3] } else { 0.0 };
+                out.extend_from_slice(&[
+                    mips::srgb_encode_straight((sum[0] * inv) as f32),
+                    mips::srgb_encode_straight((sum[1] * inv) as f32),
+                    mips::srgb_encode_straight((sum[2] * inv) as f32),
+                    255,
+                ]);
+            } else {
+                let area = (x1 - x0).max(f64::EPSILON) * (y1 - y0).max(f64::EPSILON);
+                let a = byte((sum[3] / area) as f32);
+                if a == 0 || sum[3] <= 0.0 {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let inv = 1.0 / sum[3];
+                    out.extend_from_slice(&[
+                        mips::srgb_encode_straight((sum[0] * inv) as f32),
+                        mips::srgb_encode_straight((sum[1] * inv) as f32),
+                        mips::srgb_encode_straight((sum[2] * inv) as f32),
+                        a,
+                    ]);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn fixed_point_and_dyadic_downsample_matches_f64_reference_within_one_lsb() {
+    let cases = [
+        // Odd dimensions & arbitrary aspect ratios.
+        ((37u32, 23u32), (11u32, 7u32)),
+        ((257, 131), (48, 24)),
+        ((99, 71), (19, 13)),
+        ((300, 1), (32, 1)),
+        // >4x exact dyadic and mixed dyadic+fractional downscales.
+        ((256, 256), (16, 16)),
+        ((512, 256), (64, 32)),
+        ((192, 108), (32, 18)),
+        ((300, 200), (37, 25)),
+    ];
+    let mut seed = 0x1234_5678u32;
+    let mut next_byte = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    };
+
+    for ((w, h), (nw, nh)) in cases {
+        let mut opaque_rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        let mut opaque_rgb = Vec::with_capacity(w as usize * h as usize * 3);
+        let mut trans_rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = (next_byte(), next_byte(), next_byte());
+                let a = if (x + y) % 5 == 0 {
+                    0
+                } else if x % 7 == 0 {
+                    1
+                } else {
+                    next_byte()
+                };
+                opaque_rgba.extend_from_slice(&[r, g, b, 255]);
+                opaque_rgb.extend_from_slice(&[r, g, b]);
+                trans_rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+
+        // Opaque RGBA + RGB vs reference f64.
+        let ref_op = reference_f64_area_downsample(w, h, &opaque_rgba, nw, nh, true);
+        let (_, _, got_op_rgba) = mips::downsample_rgba_to(w, h, opaque_rgba.clone(), nw, nh).unwrap();
+        let (_, _, got_op_rgb) = mips::downsample_rgb_to_rgba(w, h, &opaque_rgb, nw, nh).unwrap();
+        assert_eq!(got_op_rgba, got_op_rgb, "{w}x{h}->{nw}x{nh}: opaque RGBA and RGB must match byte-for-byte");
+        let max_op = ref_op.iter().zip(&got_op_rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_op <= 1, "{w}x{h}->{nw}x{nh}: opaque max LSB diff {max_op} > 1");
+
+        // Semi-transparent premultiplied RGBA vs reference f64.
+        let ref_tr = reference_f64_area_downsample(w, h, &trans_rgba, nw, nh, false);
+        let (_, _, got_tr) = mips::downsample_rgba_to(w, h, trans_rgba.clone(), nw, nh).unwrap();
+        let max_tr = ref_tr.iter().zip(&got_tr).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_tr <= 1, "{w}x{h}->{nw}x{nh}: translucent max LSB diff {max_tr} > 1");
+
+        // RowDownsampler (RGB & RGBA) vs reference f64.
+        let mut row_rgb = crate::scaled::RowDownsampler::new(w, h, nw, nh, true).unwrap();
+        for y in 0..h as usize {
+            row_rgb.push_rgb_row(&opaque_rgb[y * w as usize * 3..(y + 1) * w as usize * 3]).unwrap();
+        }
+        let (_, _, got_row_rgb) = row_rgb.finish().unwrap();
+        let max_row_rgb = ref_op.iter().zip(&got_row_rgb).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_row_rgb <= 1, "{w}x{h}->{nw}x{nh}: RowDownsampler RGB max LSB diff {max_row_rgb} > 1");
+
+        let mut row_rgba = crate::scaled::RowDownsampler::new(w, h, nw, nh, false).unwrap();
+        for y in 0..h as usize {
+            row_rgba.push_rgba_row(&trans_rgba[y * w as usize * 4..(y + 1) * w as usize * 4]).unwrap();
+        }
+        let (_, _, got_row_rgba) = row_rgba.finish().unwrap();
+        let max_row_rgba = ref_tr.iter().zip(&got_row_rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_row_rgba <= 1, "{w}x{h}->{nw}x{nh}: RowDownsampler RGBA max LSB diff {max_row_rgba} > 1");
+    }
+}
+
+#[test]
+fn mid_decode_alive_cancellation_aborts_downsample_area_and_mip_chain() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Non-dyadic translucent downsample aborts after a few rows when alive flips false.
+    let (w, h, nw, nh) = (257u32, 193u32, 96u32, 96u32);
+    let trans = vec![120u8; w as usize * h as usize * 4];
+    let polls = AtomicUsize::new(0);
+    let aborted = mips::downsample_rgba_to_with_max_source_alive(w, h, trans, nw, nh, MAX_SIDE, &|| {
+        polls.fetch_add(1, Ordering::SeqCst) < 2
+    });
+    assert!(aborted.is_none(), "downsample_rgba_to_with_max_source_alive must abort mid-resample");
+    assert_eq!(polls.load(Ordering::SeqCst), 3);
+
+    // 2. Dyadic opaque RGB downsample aborts mid-strip when alive flips false.
+    let rgb = vec![180u8; 256 * 256 * 3];
+    let dyadic_polls = AtomicUsize::new(0);
+    let dyadic_aborted = mips::downsample_rgb_to_rgba_with_max_source_alive(
+        256,
+        256,
+        &rgb,
+        64,
+        64,
+        MAX_SIDE,
+        &|| dyadic_polls.fetch_add(1, Ordering::SeqCst) < 3,
+    );
+    assert!(dyadic_aborted.is_none(), "dyadic RGB downsample must abort cleanly");
+    assert_eq!(dyadic_polls.load(Ordering::SeqCst), 4);
+
+    // 3. Large eager mip_chain_with_options_alive (>512x512) aborts mid-build cleanly.
+    let big = vec![200u8; 600 * 600 * 4];
+    let mip_polls = AtomicUsize::new(0);
+    let mip_aborted = mips::mip_chain_with_options_alive(
+        600,
+        600,
+        &big,
+        None,
+        ColorGamut::Srgb,
+        true,
+        &|| mip_polls.fetch_add(1, Ordering::SeqCst) < 3,
+    );
+    assert!(mip_aborted.is_none(), "mip_chain_with_options_alive must abort mid-build");
+    assert!(mip_polls.load(Ordering::SeqCst) <= 5);
+}
+
+#[test]
+fn fixed_point_high_ratio_and_dyadic_linear_u16_avoid_periodic_and_srgb_rounding_bias() {
+    // 1. High-ratio 6144x1 repeating [0, 255, 0] -> 1x1: exact linear mean is 1/3 -> sRGB 156.
+    // Lower-precision 15-bit weights beat with period 3 (producing 165); 24-bit weights stay exact.
+    let mut wide_rgba = Vec::with_capacity(6144 * 4);
+    let mut wide_rgb = Vec::with_capacity(6144 * 3);
+    let mut wide_trans = Vec::with_capacity(6144 * 4);
+    for x in 0..6144u32 {
+        let v = if x % 3 == 1 { 255 } else { 0 };
+        let a = if x % 3 == 1 { 1 } else { 255 };
+        wide_rgba.extend_from_slice(&[v, v, v, 255]);
+        wide_rgb.extend_from_slice(&[v, v, v]);
+        wide_trans.extend_from_slice(&[v, v, v, a]);
+    }
+    let ref_wide = reference_f64_area_downsample(6144, 1, &wide_rgba, 1, 1, true);
+    assert_eq!(ref_wide, vec![156, 156, 156, 255]);
+    let (_, _, got_wide_rgba) = mips::downsample_rgba_to(6144, 1, wide_rgba, 1, 1).unwrap();
+    let (_, _, got_wide_rgb) = mips::downsample_rgb_to_rgba(6144, 1, &wide_rgb, 1, 1).unwrap();
+    assert_eq!(got_wide_rgba, got_wide_rgb);
+    assert!(
+        got_wide_rgba.iter().zip(&ref_wide).all(|(a, b)| a.abs_diff(*b) <= 1),
+        "6144x1 repeating [0,255,0] -> 1x1 drifted: got {got_wide_rgba:?}, ref {ref_wide:?}",
+    );
+    let mut row_wide = crate::scaled::RowDownsampler::new(6144, 1, 1, 1, true).unwrap();
+    row_wide.push_rgb_row(&wide_rgb).unwrap();
+    let (_, _, got_row_wide) = row_wide.finish().unwrap();
+    assert_eq!(got_row_wide, got_wide_rgb);
+
+    let ref_wide_tr = reference_f64_area_downsample(6144, 1, &wide_trans, 1, 1, false);
+    let (_, _, got_wide_tr) = mips::downsample_rgba_to(6144, 1, wide_trans, 1, 1).unwrap();
+    assert!(
+        got_wide_tr.iter().zip(&ref_wide_tr).all(|(a, b)| a.abs_diff(*b) <= 1),
+        "6144x1 translucent -> 1x1 drifted: got {got_wide_tr:?}, ref {ref_wide_tr:?}",
+    );
+
+    // 2. 16x16 dark popcount(x) -> 1x1 (4 dyadic halving steps): exact linear mean -> sRGB 2.
+    // Re-encoding intermediate dyadic levels to sRGB8 compounds rounding to 4; linear u16 stays exact.
+    let mut pop_rgba = Vec::with_capacity(16 * 16 * 4);
+    let mut pop_rgb = Vec::with_capacity(16 * 16 * 3);
+    for _y in 0..16u32 {
+        for x in 0..16u32 {
+            let v = x.count_ones() as u8;
+            pop_rgba.extend_from_slice(&[v, v, v, 255]);
+            pop_rgb.extend_from_slice(&[v, v, v]);
+        }
+    }
+    let ref_pop = reference_f64_area_downsample(16, 16, &pop_rgba, 1, 1, true);
+    assert_eq!(ref_pop, vec![2, 2, 2, 255]);
+    let (_, _, got_pop_rgba) = mips::downsample_rgba_to(16, 16, pop_rgba, 1, 1).unwrap();
+    let (_, _, got_pop_rgb) = mips::downsample_rgb_to_rgba(16, 16, &pop_rgb, 1, 1).unwrap();
+    assert_eq!(got_pop_rgba, got_pop_rgb);
+    assert!(
+        got_pop_rgba.iter().zip(&ref_pop).all(|(a, b)| a.abs_diff(*b) <= 1),
+        "16x16 popcount(x) -> 1x1 drifted: got {got_pop_rgba:?}, ref {ref_pop:?}",
+    );
+}
+
+#[test]
+fn mip_chain_bytes_public_edge_cases() {
+    assert_eq!(crate::mip_chain_bytes(0, 64), 0);
+    assert_eq!(crate::mip_chain_bytes(64, 0), 0);
+    assert_eq!(crate::mip_chain_bytes(0, 0), 0);
+    assert_eq!(crate::mip_chain_bytes(1, 1), 4);
+    assert_eq!(crate::mip_chain_bytes(4, 2), (4 * 2 + 2 + 1) * 4);
+    assert_eq!(crate::mip_chain_bytes(5, 3), (5 * 3 + 2 + 1) * 4);
+    assert_eq!(crate::mip_chain_bytes(128, 128), mips::mip_chain_bytes(128, 128));
+    assert_eq!(crate::mip_chain_bytes(u32::MAX, u32::MAX), usize::MAX);
+}
+
+#[test]
+fn mip_chain_from_owned_and_premul_readback_match_borrowed_paths() {
+    let (w, h) = (32u32, 32u32);
+    let mut src = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let a = if (x + y) % 5 == 0 { 0 } else if (x + y) % 3 == 0 { 255 } else { ((x * 7 + y * 5) % 253 + 1) as u8 };
+            src.extend_from_slice(&[((x * 8) & 255) as u8, ((y * 8) & 255) as u8, 180, a]);
+        }
+    }
+    let borrowed = mips::mip_chain_with_options_alive(
+        w, h, &src, Some([16.0, 16.0]), crate::ColorGamut::Srgb, true, &|| true,
+    ).unwrap().unwrap();
+    let owned = mips::mip_chain_from_owned_alive(
+        w, h, src.clone(), Some([16.0, 16.0]), crate::ColorGamut::Srgb, true, &|| true,
+    ).unwrap().unwrap();
+    assert_eq!(borrowed.opaque, owned.opaque);
+    assert_eq!(borrowed.mips.first().unwrap().pixels, owned.mips.first().unwrap().pixels);
+
+    // Direct linear-premul readback downsampling matches the replaced straight-alpha round-trip
+    // (mip0 -> straight_rgba_for_gamut -> downsample_rgba_to) within ±2 LSB without a full-res copy.
+    let (rw, rh, direct) = crate::readback::decoded_to_rgba(&owned).expect("readback");
+    assert_eq!((rw, rh), (16, 16));
+    let straight_mip0 = mips::straight_rgba_for_gamut(&owned.mips.first().unwrap().pixels, crate::ColorGamut::Srgb);
+    let (_, _, reference) = mips::downsample_rgba_to(w, h, straight_mip0, 16, 16).unwrap();
+    for (i, (a, b)) in direct.iter().zip(&reference).enumerate() {
+        assert!(a.abs_diff(*b) <= 2, "channel {i}: direct={a}, ref={b}");
+    }
+}

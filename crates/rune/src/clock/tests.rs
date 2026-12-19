@@ -8,7 +8,13 @@ use super::*;
 fn unix_ns_and_system_time_round_trip_positive_and_negative() {
     let post = UNIX_EPOCH + Duration::new(1_768_435_200, 123_456_789);
     let post_ns = system_time_to_unix_ns(post);
-    assert_eq!(post_ns, 1_768_435_200_123_456_789);
+    // Windows `SystemTime` uses 100 ns `FILETIME` ticks and truncates sub-100 ns nanoseconds.
+    let expected_post_ns = if cfg!(target_os = "windows") {
+        1_768_435_200_123_456_700
+    } else {
+        1_768_435_200_123_456_789
+    };
+    assert_eq!(post_ns, expected_post_ns);
     assert_eq!(unix_ns_to_system_time(post_ns), post);
     assert_eq!(unix_ns_to_unix_ms(post_ns), 1_768_435_200_123);
 
@@ -103,49 +109,49 @@ fn linux_android_and_web_clock_classifiers() {
 fn mac_clock_watch_observes_and_removes_on_drop() {
     use std::sync::{Arc, Mutex};
 
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::msg_send;
-    use objc2_foundation::NSString;
+    use rune_objc::foundation::NSNotificationCenter;
+    use rune_objc::{NSString, autoreleasepool};
 
-    let cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
-    let default_center: Retained<AnyObject> = unsafe { msg_send![cls, new] };
-    let workspace_center: Retained<AnyObject> = unsafe { msg_send![cls, new] };
+    autoreleasepool(|| {
+        let default_center = NSNotificationCenter::new();
+        let workspace_center = NSNotificationCenter::new();
 
-    let events: Arc<Mutex<Vec<ClockChangeKind>>> = Arc::new(Mutex::new(Vec::new()));
-    let emit_events = events.clone();
-    let watch = macos::MacClockWatch::from_centers(
-        Some(default_center.clone()),
-        Some(workspace_center.clone()),
-        Arc::new(move |kind| emit_events.lock().unwrap().push(kind)),
-    )
-    .expect("MacClockWatch registers observers");
+        let events: Arc<Mutex<Vec<ClockChangeKind>>> = Arc::new(Mutex::new(Vec::new()));
+        let emit_events = events.clone();
+        let watch = macos::MacClockWatch::from_centers(
+            Some(default_center.clone()),
+            Some(workspace_center.clone()),
+            Arc::new(move |kind| emit_events.lock().unwrap().push(kind)),
+        )
+        .expect("MacClockWatch registers observers");
 
-    let post = |center: &AnyObject, name: &str| unsafe {
-        let ns_name = NSString::from_str(name);
-        let () = msg_send![
-            center,
-            postNotificationName: &*ns_name,
-            object: std::ptr::null::<AnyObject>()
-        ];
-    };
+        let post = |center: &NSNotificationCenter, name: &str| {
+            let ns_name = NSString::from_str(name);
+            // SAFETY: Posting on a private `NSNotificationCenter` with no `object` or `userInfo`.
+            unsafe { center.post_notification_name(&ns_name, None, None) };
+        };
 
-    post(&default_center, APPLE_TIME_ZONE_DID_CHANGE);
-    post(&default_center, APPLE_SYSTEM_CLOCK_DID_CHANGE);
-    post(&workspace_center, MAC_WORKSPACE_DID_WAKE);
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec![
-            ClockChangeKind::TimeZoneChanged,
-            ClockChangeKind::SystemClockAdjusted,
-            ClockChangeKind::SignificantTimeChange,
-        ],
-    );
+        post(&default_center, APPLE_TIME_ZONE_DID_CHANGE);
+        post(&default_center, APPLE_SYSTEM_CLOCK_DID_CHANGE);
+        post(&workspace_center, MAC_WORKSPACE_DID_WAKE);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ClockChangeKind::TimeZoneChanged,
+                ClockChangeKind::SystemClockAdjusted,
+                ClockChangeKind::SignificantTimeChange,
+            ],
+        );
 
-    drop(watch);
-    post(&default_center, APPLE_TIME_ZONE_DID_CHANGE);
-    post(&workspace_center, MAC_WORKSPACE_DID_WAKE);
-    assert_eq!(events.lock().unwrap().len(), 3, "observers must be removed on drop");
+        drop(watch);
+        post(&default_center, APPLE_TIME_ZONE_DID_CHANGE);
+        post(&workspace_center, MAC_WORKSPACE_DID_WAKE);
+        assert_eq!(
+            events.lock().unwrap().len(),
+            3,
+            "observers must be removed on drop"
+        );
+    });
 }
 
 #[cfg(target_os = "windows")]
@@ -154,7 +160,7 @@ fn mac_clock_watch_observes_and_removes_on_drop() {
 fn win32_clock_watch_receives_time_tz_and_resume_messages() {
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicI32, Ordering};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    use rune_win32::Win32::UI::WindowsAndMessaging::SendMessageW;
 
     static TEST_TZ_OFFSET: AtomicI32 = AtomicI32::new(0);
     fn test_tz_probe() -> (i32, i32) {
@@ -221,7 +227,7 @@ fn linux_clock_watch_detects_localtime_delete_and_move_away() {
     let tx = Mutex::new(tx);
     let watch = linux::LinuxClockWatch::new_in_dir(
         Arc::new(move |kind| {
-            drop(tx.lock().unwrap().send(kind));
+            let _ = tx.lock().unwrap().send(kind).ok();
         }),
         etc_dir.clone(),
         false,
@@ -263,4 +269,207 @@ fn linux_clock_watch_detects_localtime_delete_and_move_away() {
 
     drop(watch);
     drop(std::fs::remove_dir_all(&root));
+}
+#[cfg(not(target_arch = "wasm32"))]
+struct MockClockHost {
+    finished: std::rc::Rc<std::cell::Cell<bool>>,
+    wants: std::rc::Rc<std::cell::Cell<bool>>,
+    invalidations: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::window::AnyHost for MockClockHost {
+    fn resumed(&mut self, _: &winit::event_loop::ActiveEventLoop) {}
+    fn user_event(&mut self, _: &winit::event_loop::ActiveEventLoop, _: crate::window::WakeEvent) {}
+    fn owns(&self, _: winit::window::WindowId) -> bool {
+        false
+    }
+    fn window_event(
+        &mut self,
+        _: &winit::event_loop::ActiveEventLoop,
+        _: winit::window::WindowId,
+        _: winit::event::WindowEvent,
+    ) {
+    }
+    fn finished(&self) -> bool {
+        self.finished.get()
+    }
+    fn wants_clock_watch(&self) -> bool {
+        self.wants.get()
+    }
+    fn invalidate_dormant_clock_memos(&mut self) {
+        self.invalidations.set(self.invalidations.get() + 1);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn clock_watch_sync_is_lazy_retries_failed_start_and_invalidates_dormant_on_stop() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut watch = ClockWatch::default();
+    let mut starts = 0usize;
+
+    // Empty host list never starts the watcher.
+    let mut empty: Vec<Option<Box<dyn crate::window::AnyHost>>> = Vec::new();
+    watch.sync_with(&mut empty, |_| {
+        starts += 1;
+        true
+    });
+    assert!(!watch.started);
+    assert_eq!(starts, 0);
+
+    let finished_a = Rc::new(Cell::new(false));
+    let wants_a = Rc::new(Cell::new(false));
+    let invalidations_a = Rc::new(Cell::new(0));
+    let finished_b = Rc::new(Cell::new(true));
+    let wants_b = Rc::new(Cell::new(true));
+    let invalidations_b = Rc::new(Cell::new(0));
+    let mut hosts: Vec<Option<Box<dyn crate::window::AnyHost>>> = vec![
+        None,
+        Some(Box::new(MockClockHost {
+            finished: Rc::clone(&finished_a),
+            wants: Rc::clone(&wants_a),
+            invalidations: Rc::clone(&invalidations_a),
+        })),
+        Some(Box::new(MockClockHost {
+            finished: Rc::clone(&finished_b),
+            wants: Rc::clone(&wants_b),
+            invalidations: Rc::clone(&invalidations_b),
+        })),
+    ];
+
+    // Live host without clock interest + finished host with interest -> stays stopped and notifies
+    // only live hosts to invalidate any dormant clock-generation memos.
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert!(!watch.started);
+    assert_eq!(starts, 0);
+    assert_eq!(invalidations_a.get(), 1);
+    assert_eq!(invalidations_b.get(), 0, "finished host must not be invalidated");
+
+    // Failed platform startup must NOT latch `started = true`, so demand retries next sync.
+    wants_a.set(true);
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        false
+    });
+    assert!(!watch.started, "failed platform startup must leave started = false");
+    assert_eq!(starts, 1);
+
+    // Retry succeeds and starts once; subsequent syncs are idempotent.
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert!(watch.started);
+    assert_eq!(starts, 2);
+
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert!(watch.started);
+    assert_eq!(starts, 2);
+
+    // Clearing interest shuts down cleanly and invalidates dormant clock memos on live hosts.
+    wants_a.set(false);
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert!(!watch.started);
+    assert!(matches!(watch.platform, PlatformClockWatch::None));
+    assert_eq!(invalidations_a.get(), 2);
+
+    // Re-enabling interest starts cleanly again.
+    wants_a.set(true);
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert!(watch.started);
+    assert_eq!(starts, 3);
+
+    // Host finishing shuts down cleanly even while its wants flag still reads true.
+    finished_a.set(true);
+    watch.sync_with(&mut hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert!(!watch.started);
+    assert!(matches!(watch.platform, PlatformClockWatch::None));
+    assert_eq!(invalidations_a.get(), 2, "finished host must not be invalidated");
+
+    // Shutdown is idempotent.
+    watch.shutdown();
+    assert!(!watch.started);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_clock_watch_drop_and_sync_join_worker_thread_synchronously() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    // Direct Drop must signal eventfd and join `rune-clock-watch` before returning.
+    let direct = linux::LinuxClockWatch::new(Arc::new(|_| {}))
+        .expect("LinuxClockWatch initializes timerfd + eventfd cleanly");
+    assert!(direct.has_thread());
+    let direct_stop = direct.stop_fd_weak();
+    assert_eq!(direct_stop.strong_count(), 2, "watcher and worker thread both hold stop_fd");
+    drop(direct);
+    assert!(
+        direct_stop.upgrade().is_none(),
+        "dropping LinuxClockWatch must join the worker thread before returning",
+    );
+
+    // ClockWatch::sync_with starts LinuxClockWatch lazily and joins it on shutdown.
+    let finished = Rc::new(Cell::new(false));
+    let wants = Rc::new(Cell::new(false));
+    let invalidations = Rc::new(Cell::new(0));
+    let mut hosts: Vec<Option<Box<dyn crate::window::AnyHost>>> = vec![Some(Box::new(
+        MockClockHost {
+            finished: Rc::clone(&finished),
+            wants: Rc::clone(&wants),
+            invalidations: Rc::clone(&invalidations),
+        },
+    ))];
+
+    let mut watch = ClockWatch::default();
+    let mut synced_stop = None;
+    watch.sync_with(&mut hosts, |this| {
+        let lw = linux::LinuxClockWatch::new(Arc::new(|_| {}))
+            .expect("LinuxClockWatch initializes cleanly");
+        synced_stop = Some(lw.stop_fd_weak());
+        this.platform = PlatformClockWatch::Linux(lw);
+        true
+    });
+    assert!(!watch.started);
+    assert!(synced_stop.is_none());
+
+    wants.set(true);
+    watch.sync_with(&mut hosts, |this| {
+        let lw = linux::LinuxClockWatch::new(Arc::new(|_| {}))
+            .expect("LinuxClockWatch initializes cleanly");
+        synced_stop = Some(lw.stop_fd_weak());
+        this.platform = PlatformClockWatch::Linux(lw);
+        true
+    });
+    assert!(watch.started);
+    let stop_weak = synced_stop.expect("watcher started");
+    assert_eq!(stop_weak.strong_count(), 2);
+
+    wants.set(false);
+    watch.sync_with(&mut hosts, |_| panic!("must shut down rather than restart"));
+    assert!(!watch.started);
+    assert!(matches!(watch.platform, PlatformClockWatch::None));
+    assert!(
+        stop_weak.upgrade().is_none(),
+        "ClockWatch::sync shutdown must join rune-clock-watch synchronously",
+    );
 }

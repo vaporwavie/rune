@@ -3,30 +3,309 @@
 
 use super::*;
 
+mod burst;
+pub(crate) use burst::note_splice_fingerprint_pair;
+
 /// Fixed mask shown by a hidden multi-line secure field when non-empty, hiding both byte length
 /// and line count.
 #[doc(hidden)]
 pub const MULTILINE_SECURE_MASK: &str = "••••••••••••";
 
+/// Minimum existing capacity of a cleared non-secure snapshot buffer eligible to grow via
+/// `String::reserve_exact` after a full-capacity volatile wipe instead of allocating a fresh buffer.
+pub(crate) const SNAPSHOT_GROW_MIN_CAP: usize = 1024 * 1024;
+/// Maximum byte shortfall (`new_len - old_cap`) allowed for growing a wiped snapshot buffer via
+/// `String::reserve_exact` (larger jumps keep the fresh-allocation replace path).
+pub(crate) const SNAPSHOT_GROW_MAX_SHORTFALL: usize = 256 * 1024;
+
+/// Whether a growing non-secure snapshot refresh may call `String::reserve_exact` on its wiped,
+/// empty destination buffer (letting the allocator grow it in place when possible) rather than
+/// allocating a brand-new `String` and dropping the old one.
+///
+/// Checks the raw shortfall `new_len - old_cap` before `non_secure_snapshot_capacity` adds bounded
+/// slack (which already exceeds `256 KiB` once 4 KiB page rounding applies at `>= 4 MiB`).
+#[inline]
+pub(crate) const fn can_grow_wiped_snapshot(
+    should_grow: bool,
+    was_empty: bool,
+    old_cap: usize,
+    new_len: usize,
+) -> bool {
+    if !should_grow || !was_empty || old_cap < SNAPSHOT_GROW_MIN_CAP {
+        return false;
+    }
+    match new_len.checked_sub(old_cap) {
+        Some(shortfall) => shortfall > 0 && shortfall <= SNAPSHOT_GROW_MAX_SHORTFALL,
+        None => false,
+    }
+}
+
+pub(crate) use rune_text_types::edit::hints::{TextHasher, fx_hash_bytes};
+
+/// Hashes an 8-byte-aligned prefix slice into a streaming [`TextHasher`] state so splice and
+/// preedit paths compute paired full-document fingerprints while scanning the shared prefix once.
+#[inline]
+pub(crate) fn fx_hash_aligned_prefix(bytes: &[u8]) -> TextHasher {
+    debug_assert_eq!(bytes.len() % 8, 0);
+    let mut h = TextHasher::new();
+    h.update(bytes);
+    h
+}
+
+/// Finishes two 64-bit `XXH64` fingerprints from a shared prefix [`TextHasher`] state `h`.
+/// Bit-for-bit identical to calling [`fx_hash_bytes`] independently on each full slice.
+#[inline]
+pub(crate) fn fx_hash_pair_from_prefix(
+    h: TextHasher,
+    tail_a: &[u8],
+    _total_len_a: usize,
+    tail_b: &[u8],
+    _total_len_b: usize,
+) -> (u64, u64) {
+    let mut ha = h;
+    let mut hb = h;
+    ha.update(tail_a);
+    hb.update(tail_b);
+    (ha.finish(), hb.finish())
+}
+
+/// Stable per-[`TextEdit`] model identity decoupled from `Arc<History>` so detached
+/// [`TextEdit::view_snapshot`] values preserve focus routing (`same_model` / `weak_history` /
+/// `matches_history`) without sharing or bumping strong/weak counts on the mutable undo stack.
+#[derive(Clone)]
+pub(super) struct ModelIdentity {
+    id: u64,
+    anchor: Arc<History>,
+}
+
+impl Default for ModelIdentity {
+    fn default() -> Self {
+        static NEXT_MODEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { id, anchor: Arc::default() }
+    }
+}
+
+impl PartialEq for ModelIdentity {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl ModelIdentity {
+    #[inline]
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline]
+    pub(super) fn same_model(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    #[inline]
+    pub(super) fn clone_from_identity(&mut self, other: &Self) {
+        if self.id == other.id && Arc::ptr_eq(&self.anchor, &other.anchor) {
+            return;
+        }
+        self.id = other.id;
+        self.anchor = Arc::clone(&other.anchor);
+    }
+
+    #[inline]
+    pub(super) fn weak_anchor(&self) -> std::sync::Weak<History> {
+        Arc::downgrade(&self.anchor)
+    }
+
+    #[inline]
+    pub(super) fn matches_anchor(&self, weak: &std::sync::Weak<History>) -> bool {
+        weak.ptr_eq(&Arc::downgrade(&self.anchor))
+    }
+}
+
+/// Byte-level splice coordinates and pre/post content hashes of the most recent single-range text
+/// edit on a [`TextEdit`], allowing downstream paragraph layout caches to verify document identity
+/// and locate the dirty range in O(1) without keeping a duplicate copy of the document string.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastEdit {
+    pub prev_rev: u64,
+    pub new_rev: u64,
+    pub prev_hash: u64,
+    pub new_hash: u64,
+    pub at: u32,
+    pub removed: u32,
+    pub inserted: u32,
+}
+
 /// Monotonic counter bumped when text bytes or secure/revealed masking change; excluded from
 /// `PartialEq` so logical equality reflects text and formatting, matching [`EditedTag`].
 #[derive(Clone, Copy, Default)]
-pub(super) struct EditRevision(u64);
+pub(super) struct EditRevision {
+    rev: u64,
+    prev_edit: Option<LastEdit>,
+    last_edit: Option<LastEdit>,
+    /// Last computed `(byte_len, hash)` for `TextEdit::text` at `rev`.
+    cached_hash: Option<(usize, u64)>,
+    /// `(ptr_addr, capacity)` of `TextEdit::text` when `cached_hash` was freshly certified on a
+    /// detached snapshot; cleared on detach, edit, reset, or any buffer reallocation/reassignment
+    /// so cloned or replaced strings never inherit a stale certified tag.
+    certified_buf: Option<(std::num::NonZeroUsize, usize)>,
+    /// True when this revision came from a direct splice edit (rather than `amend_text`), so
+    /// large `view_snapshot` allocations reserve bounded typing headroom.
+    reserve_slack: bool,
+}
 
 impl EditRevision {
     #[inline]
     pub(super) fn get(self) -> u64 {
-        self.0
+        self.rev
+    }
+
+    #[inline]
+    pub(super) fn prev_edit(self) -> Option<LastEdit> {
+        self.prev_edit
+    }
+
+    #[inline]
+    pub(super) fn last_edit(self) -> Option<LastEdit> {
+        self.last_edit
+    }
+
+    #[inline]
+    pub(super) fn reserve_slack(self) -> bool {
+        self.reserve_slack
+    }
+
+    #[inline]
+    pub(super) fn cached_hash(self, len: usize) -> Option<u64> {
+        self.cached_hash.and_then(|(l, h)| (l == len).then_some(h))
+    }
+
+    #[inline]
+    pub(super) fn certified_hash(self, ptr: usize, cap: usize, len: usize) -> Option<u64> {
+        let (cert_ptr, cert_cap) = self.certified_buf?;
+        (cert_ptr.get() == ptr && cert_cap == cap)
+            .then(|| self.cached_hash(len))
+            .flatten()
+    }
+
+    #[inline]
+    pub(super) fn set_certified_hash(&mut self, ptr: usize, cap: usize, len: usize, hash: u64) {
+        self.cached_hash = Some((len, hash));
+        self.certified_buf = std::num::NonZeroUsize::new(ptr).map(|nz| (nz, cap));
+    }
+
+    #[inline]
+    pub(super) fn clear_certified(&mut self) {
+        self.certified_buf = None;
+    }
+
+    #[inline]
+    pub(super) fn detached(self) -> Self {
+        Self {
+            certified_buf: None,
+            ..self
+        }
     }
 
     #[inline]
     pub(super) fn bump(&mut self) {
-        self.0 = self.0.saturating_add(1);
+        self.rev = self.rev.saturating_add(1);
+        self.prev_edit = None;
+        self.last_edit = None;
+        self.cached_hash = None;
+        self.certified_buf = None;
+        self.reserve_slack = false;
+    }
+
+    #[inline]
+    fn bump_splice_inner(
+        &mut self,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+        reserve_slack: bool,
+    ) {
+        let prev_rev = self.rev;
+        let new_rev = prev_rev.saturating_add(1);
+        self.rev = new_rev;
+        self.cached_hash = Some((new_len, new_hash));
+        self.certified_buf = None;
+        let next = match (u32::try_from(at), u32::try_from(removed), u32::try_from(inserted)) {
+            (Ok(at), Ok(removed), Ok(inserted)) if new_rev != prev_rev => {
+                Some(LastEdit { prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted })
+            }
+            _ => None,
+        };
+        self.prev_edit = next.and_then(|_| {
+            self.last_edit.filter(|p| p.new_rev == prev_rev && p.new_hash == prev_hash)
+        });
+        self.last_edit = next;
+        self.reserve_slack = reserve_slack && self.last_edit.is_some();
+    }
+
+    #[inline]
+    pub(super) fn bump_splice(
+        &mut self,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+    ) {
+        self.bump_splice_inner(prev_hash, new_hash, at, removed, inserted, new_len, true);
+    }
+
+    #[inline]
+    pub(super) fn bump_amend(
+        &mut self,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+    ) {
+        self.bump_splice_inner(prev_hash, new_hash, at, removed, inserted, new_len, false);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn set_burst_splice(
+        &mut self,
+        prev_rev: u64,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+    ) {
+        let new_rev = self.rev;
+        self.cached_hash = Some((new_len, new_hash));
+        self.certified_buf = None;
+        self.last_edit = match (u32::try_from(at), u32::try_from(removed), u32::try_from(inserted)) {
+            (Ok(at), Ok(removed), Ok(inserted)) if new_rev != prev_rev => {
+                Some(LastEdit { prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted })
+            }
+            _ => None,
+        };
+        self.reserve_slack = self.last_edit.is_some();
     }
 
     #[inline]
     pub(super) fn reset(&mut self) {
-        self.0 = 0;
+        self.rev = 0;
+        self.prev_edit = None;
+        self.last_edit = None;
+        self.cached_hash = None;
+        self.certified_buf = None;
+        self.reserve_slack = false;
     }
 }
 
@@ -61,6 +340,98 @@ pub enum Masking {
 }
 
 impl TextEdit {
+    /// Monotonic revision counter bumped whenever the field's text bytes or secure/revealed
+    /// masking change.
+    #[inline]
+    pub fn content_revision(&self) -> u64 {
+        self.content_rev.get()
+    }
+
+    /// Byte-level splice coordinates of the most recent single-range text edit, when available.
+    #[doc(hidden)]
+    #[inline]
+    pub fn last_edit(&self) -> Option<LastEdit> {
+        self.content_rev.last_edit()
+    }
+
+    /// Byte-level splice coordinates of the edit immediately preceding [`Self::last_edit`], when
+    /// two chained single-range edits occurred consecutively.
+    #[doc(hidden)]
+    #[inline]
+    pub fn prev_edit(&self) -> Option<LastEdit> {
+        self.content_rev.prev_edit()
+    }
+
+    /// Stable per-model identifier preserved across `clone()` and `view_snapshot()`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.identity.id()
+    }
+
+    /// Zero-allocation `(byte_len, fx_hash)` fingerprint of `self.text` for exact text-change
+    /// detection without cloning or wiping the buffer. Always hashes live bytes so out-of-band
+    /// writes to `pub TextEdit.text` are detected immediately.
+    #[doc(hidden)]
+    #[inline]
+    pub fn text_fingerprint(&self) -> (usize, u64) {
+        (self.text.len(), fx_hash_bytes(self.text.as_bytes()))
+    }
+
+    /// Raw 64-bit FxHash matching [`Self::text_fingerprint`] for debug verification.
+    #[doc(hidden)]
+    #[inline]
+    pub fn hash_bytes(bytes: &[u8]) -> u64 {
+        fx_hash_bytes(bytes)
+    }
+
+
+    /// Returns the last cached `fx_hash` when `self.text.len()` still matches its recorded length.
+    #[doc(hidden)]
+    #[inline]
+    pub fn cached_text_hash(&self) -> Option<u64> {
+        self.content_rev.cached_hash(self.text.len())
+    }
+
+    /// Computes `fx_hash_bytes(&self.text)` over live bytes and marks this detached snapshot's
+    /// hash certified for downstream shape-keying, layout hint verification, and caret-follow
+    /// checks.
+    #[doc(hidden)]
+    #[inline]
+    pub fn certify_text_hash(&mut self) -> u64 {
+        let len = self.text.len();
+        let hash = fx_hash_bytes(self.text.as_bytes());
+        self.content_rev.set_certified_hash(
+            self.text.as_ptr().addr(),
+            self.text.capacity(),
+            len,
+            hash,
+        );
+        hash
+    }
+
+    /// Returns the certified hash stamped by [`Self::certify_text_hash`],
+    /// [`Self::certified_preedit_display`], [`Self::view_snapshot_certified`], or
+    /// [`Self::refresh_view_snapshot_certified_into`] while `self.text`'s `(ptr, capacity, len)`
+    /// and revision remain unchanged.
+    #[doc(hidden)]
+    #[inline]
+    pub fn certified_text_hash(&self) -> Option<u64> {
+        self.content_rev.certified_hash(
+            self.text.as_ptr().addr(),
+            self.text.capacity(),
+            self.text.len(),
+        )
+    }
+
+    /// Clears any certified-hash tag on `self` without modifying `content_revision` or
+    /// `last_edit`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_certified_text_hash(&mut self) {
+        self.content_rev.clear_certified();
+    }
+
     #[doc(hidden)]
     pub fn masking(&self) -> Masking {
         match (self.secure, self.revealed) {
@@ -85,10 +456,11 @@ impl TextEdit {
     pub fn set_secure(&mut self, secure: bool) {
         if self.secure != secure {
             self.content_rev.bump();
+            self.clear_drag_anchor();
         }
         self.secure = secure;
         if secure {
-            self.history = Arc::default();
+            self.history = history::empty_history();
             if self.group.is_open() {
                 self.group = Group::Unrecorded;
             }
@@ -181,10 +553,11 @@ impl TextEdit {
                 chars * '•'.len_utf8()
             }
             Masking::Plain | Masking::Shown => {
-                if self.has_display_transforms() {
-                    self.transform_model_to_display(byte)
+                let byte = Self::clamp_char_boundary(&self.text, byte);
+                if !self.secure && (self.has_display_transforms() || self.preedit().is_some()) {
+                    self.display_map_cow().model_to_display(byte)
                 } else {
-                    byte.min(self.text.len())
+                    byte
                 }
             }
         }
@@ -203,25 +576,31 @@ impl TextEdit {
                 }
             }
             Masking::Plain | Masking::Shown => {
-                if self.has_display_transforms() {
-                    self.transform_display_to_model(byte)
+                let raw = if !self.secure && (self.has_display_transforms() || self.preedit().is_some()) {
+                    self.display_map_cow().display_to_model(byte)
                 } else {
                     byte.min(self.text.len())
-                }
+                };
+                Self::clamp_char_boundary(&self.text, raw)
             }
         }
     }
 
     #[doc(hidden)]
     pub fn display_selection_range(&self, a: usize, b: usize) -> (usize, usize) {
+        let a = Self::clamp_char_boundary(&self.text, a);
+        let b = Self::clamp_char_boundary(&self.text, b);
         if self.is_hidden_multiline() {
             if a == b || self.text.is_empty() { (0, 0) } else { (0, MULTILINE_SECURE_MASK.len()) }
         } else if a == b || !self.has_replacements() {
             (self.display_index(a), self.display_index(b))
-        } else if a < b {
-            (self.transform_model_to_display(a), self.transform_model_to_display_end(b))
         } else {
-            (self.transform_model_to_display_end(a), self.transform_model_to_display(b))
+            let map = self.display_map_cow();
+            if a < b {
+                (map.model_to_display(a), map.model_to_display_end(b))
+            } else {
+                (map.model_to_display_end(a), map.model_to_display(b))
+            }
         }
     }
 

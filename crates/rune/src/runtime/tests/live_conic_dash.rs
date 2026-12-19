@@ -2,6 +2,8 @@
 //! cleanly via `Live<f32>` bindings (`El::live_conic_angle`, `El::live_dash_phase`) and animation
 //! loops (`LoopSpec::conic_angle`, `LoopSpec::dash_phase`) with zero `view()` rebuilds.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::Duration;
@@ -45,7 +47,7 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 #[cfg(target_pointer_width = "64")]
 fn el_and_node_sizes_remain_pinned() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
 }
 
 #[test]
@@ -263,13 +265,14 @@ fn live_conic_angle_and_live_dash_phase_update_immediately_without_view_rebuilds
     assert!((conic_angle_of(&rt) - 1.25).abs() < 1e-4);
     assert!((dash_phase_of(&rt) - 9.0).abs() < 1e-4);
 
-    // Non-finite values sanitize to 0.0 without view rebuilds.
-    rt.state.angle.set(f32::NAN);
-    rt.state.phase.set(f32::INFINITY);
+    // Non-finite values never propagate NaN/inf or trigger view rebuilds: `Live<f32>::set(NaN)`
+    // rejects and preserves the last valid angle, while `+inf` clamps to finite `f32::MAX`.
+    assert!(!rt.state.angle.set(f32::NAN));
+    assert!(rt.state.phase.set(f32::INFINITY));
     rt.frame(1.0 / 120.0);
     assert_eq!((rt.state.views.get(), rt.stats.commits), (views, commits));
-    assert_eq!(conic_angle_of(&rt), 0.0);
-    assert_eq!(dash_phase_of(&rt), 0.0);
+    assert!((conic_angle_of(&rt) - 1.25).abs() < 1e-4);
+    assert_eq!(dash_phase_of(&rt), f32::MAX);
 
     // Unrelated rebuild keeps the last latched live values.
     rt.state.angle.set(2.1);
@@ -447,7 +450,7 @@ fn cached_layer_invalidates_when_live_conic_angle_or_dash_phase_changes() {
         .expect("missing cached node")
         .id;
     let cache_state = |rt: &Runtime<State>| -> (u64, u64, [u32; 4]) {
-        let entry = rt.paint.node_caches.get(&cache_id).expect("cached layer entry");
+        let entry = rt.paint.node_caches.or_init().get(&cache_id).expect("cached layer entry");
         let paint_hash = match entry.phase {
             RasterPhase::Raster { paint_hash } => paint_hash,
             RasterPhase::Live => panic!("expected RasterPhase::Raster, found Live"),

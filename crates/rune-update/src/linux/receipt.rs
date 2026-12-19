@@ -11,8 +11,6 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
 use crate::store::{InstalledRelease, UpdateStore};
 
 use super::LinuxUpdateConfig;
@@ -32,17 +30,15 @@ pub struct StagedMeta {
     pub ctime_nsec: i64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StagedKind {
     #[default]
     AppImage,
     Unpacked,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedLinux {
-    #[serde(default)]
     pub kind: StagedKind,
     pub version: String,
     pub sha256: String,
@@ -50,17 +46,25 @@ pub struct StagedLinux {
     pub payload: String,
     /// Optional target-volume staging root (e.g. `<dest_parent>/.<stage_root_prefix>.updates-<uid>`)
     /// when `updates` is on a different volume or mounted `noexec`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    pub channel: Option<String>,
     pub dev: u64,
     pub ino: u64,
     pub size: u64,
     pub ctime_nsec: i64,
-    #[serde(default)]
     pub needs_extract_and_run: bool,
 }
 
 impl StagedLinux {
+    /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
+    /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
+    pub fn matches_channel(&self, active_channel: &str) -> bool {
+        match self.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(ch) => ch == active_channel.trim(),
+        }
+    }
+
     pub fn meta(&self) -> StagedMeta {
         StagedMeta {
             dev: self.dev,
@@ -83,7 +87,7 @@ impl StagedLinux {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledLinux {
     pub version: String,
     pub sha256: String,
@@ -91,10 +95,13 @@ pub struct InstalledLinux {
     pub ino: u64,
 }
 
-#[derive(Deserialize, Serialize)]
-struct ApplyError {
-    version: String,
-    message: String,
+/// Persisted `apply-error.json` receipt (`v1 <-> v2` backward-compatible).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplyFailure {
+    pub version: String,
+    pub digest: Option<String>,
+    pub kind: crate::store::ApplyFailureKind,
+    pub message: String,
 }
 
 pub fn file_id(path: &Path) -> Option<(u64, u64)> {
@@ -371,7 +378,7 @@ fn is_valid_ready_dir_name(name: &str, sha256: &str) -> bool {
         && !name.contains("..")
 }
 
-fn parse_pid_prefix(rest: &str) -> Option<u32> {
+pub(super) fn parse_pid_prefix(rest: &str) -> Option<u32> {
     rest.split_once('-')?.0.parse().ok()
 }
 
@@ -418,7 +425,7 @@ fn write_json_atomic(
 
 pub fn read_staged_receipt(updates: &Path) -> Option<StagedLinux> {
     let text = fs::read_to_string(updates.join(STAGED_RECEIPT)).ok()?;
-    let r: StagedLinux = serde_json::from_str(&text).ok()?;
+    let r: StagedLinux = crate::json::from_str(&text).ok()?;
     let valid_payload = !r.payload.is_empty()
         && !r.payload.contains(['/', '\\', '\0'])
         && r.payload != "."
@@ -428,7 +435,7 @@ pub fn read_staged_receipt(updates: &Path) -> Option<StagedLinux> {
 }
 
 pub fn write_staged_receipt(updates: &Path, receipt: &StagedLinux) -> Result<(), String> {
-    let json = serde_json::to_vec(receipt)
+    let json = crate::json::to_vec(receipt)
         .map_err(|e| format!("could not encode {STAGED_RECEIPT}: {e}"))?;
     write_json_atomic(updates, STAGED_RECEIPT, "staged-linux.tmp", &json)
 }
@@ -442,7 +449,7 @@ pub fn read_installed_receipt(updates: &Path) -> Option<InstalledLinux> {
         let Ok(text) = fs::read_to_string(updates.join(name)) else {
             continue;
         };
-        if let Ok(r) = serde_json::from_str::<InstalledLinux>(&text)
+        if let Ok(r) = crate::json::from_str::<InstalledLinux>(&text)
             && r.sha256.len() == 64
         {
             return Some(r);
@@ -455,7 +462,7 @@ pub fn write_installed_receipt(updates: &Path, placed: &Path, version: &str, sha
     let Some((dev, ino)) = file_id(placed) else {
         return;
     };
-    let Ok(json) = serde_json::to_vec(&InstalledLinux {
+    let Ok(json) = crate::json::to_vec(&InstalledLinux {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         dev,
@@ -468,48 +475,91 @@ pub fn write_installed_receipt(updates: &Path, placed: &Path, version: &str, sha
 }
 
 /// Promotes a matching `installed-linux.json` (or legacy `installed-appimage.json`) receipt into
-/// `store` when `placed`'s `(dev, ino)` still matches, or clears stale receipts and matching
-/// `store.installed_release` if the binary was externally replaced.
+/// `store` when `placed`'s `(dev, ino)` still matches, and clears stale receipts or mismatched
+/// `store.installed_release` entries (`r.version != running_version`) after external upgrades or
+/// downgrades.
 pub fn sync_installed_receipt(
     updates: &Path,
     placed: &Path,
     running_version: &str,
     store: &dyn UpdateStore,
 ) {
-    let Some(r) = read_installed_receipt(updates) else {
-        return;
-    };
-    if file_id(placed) == Some((r.dev, r.ino)) {
-        if r.version == running_version
-            && let Ok(mut data) = store.load()
-        {
-            data.installed_release = Some(InstalledRelease {
-                version: r.version,
-                sha256: r.sha256,
-                sequence: data
-                    .installed_release
-                    .as_ref()
-                    .and_then(|prev| prev.sequence),
-            });
-            store.save(&data).ok();
-        }
-    } else {
-        fs::remove_file(updates.join(INSTALLED_RECEIPT)).ok();
-        fs::remove_file(updates.join(LEGACY_INSTALLED_RECEIPT)).ok();
-        if let Ok(mut data) = store.load()
-            && data.installed_release.as_ref().is_some_and(|cur| {
-                cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
-            })
-        {
-            data.installed_release = None;
-            store.save(&data).ok();
+    let mut cleared_receipt: Option<InstalledLinux> = None;
+    if let Some(r) = read_installed_receipt(updates) {
+        if file_id(placed) == Some((r.dev, r.ino)) {
+            if r.version == running_version {
+                let ver = r.version.clone();
+                let sha = r.sha256.clone();
+                store
+                    .modify(&mut |data| {
+                        let already_matches = data.installed_release.as_ref().is_some_and(|cur| {
+                            cur.version == ver && cur.sha256.eq_ignore_ascii_case(&sha)
+                        });
+                        let cleared = if !already_matches {
+                            data.installed_release = Some(InstalledRelease {
+                                version: ver.clone(),
+                                sha256: sha.clone(),
+                                sequence: data
+                                    .installed_release
+                                    .as_ref()
+                                    .and_then(|prev| prev.sequence),
+                            });
+                            data.clear_failed_apply_on_install();
+                            true
+                        } else {
+                            data.clear_failed_apply_if_succeeded(running_version)
+                        };
+                        !already_matches || cleared
+                    })
+                    .ok();
+                return;
+            }
+        } else {
+            fs::remove_file(updates.join(INSTALLED_RECEIPT)).ok();
+            fs::remove_file(updates.join(LEGACY_INSTALLED_RECEIPT)).ok();
+            cleared_receipt = Some(r);
         }
     }
+    store
+        .modify(&mut |data| {
+            let stale = data.installed_release.as_ref().is_some_and(|cur| {
+                cur.version != running_version
+                    || cleared_receipt.as_ref().is_some_and(|r| {
+                        cur.version == r.version && cur.sha256.eq_ignore_ascii_case(&r.sha256)
+                    })
+            });
+            if stale {
+                data.installed_release = None;
+            }
+            stale
+        })
+        .ok();
 }
 
 pub fn record_apply_failure(updates: &Path, version: &str, message: &str) {
-    let Ok(json) = serde_json::to_vec(&ApplyError {
+    record_apply_failure_classified(
+        updates,
+        version,
+        None,
+        crate::store::ApplyFailureKind::MechanismBlocked,
+        message,
+    );
+}
+
+pub fn record_apply_failure_classified(
+    updates: &Path,
+    version: &str,
+    digest: Option<&str>,
+    kind: crate::store::ApplyFailureKind,
+    message: &str,
+) {
+    let Ok(json) = crate::json::to_vec(&ApplyFailure {
         version: version.to_owned(),
+        digest: digest
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        kind,
         message: message.to_owned(),
     }) else {
         return;
@@ -521,12 +571,32 @@ pub fn clear_apply_failure(updates: &Path) {
     fs::remove_file(updates.join(APPLY_ERROR_RECEIPT)).ok();
 }
 
-pub fn take_apply_failure(updates: &Path) -> Option<String> {
+pub fn peek_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
+    let text = fs::read_to_string(updates.join(APPLY_ERROR_RECEIPT)).ok()?;
+    let r: ApplyFailure = crate::json::from_str(&text).ok()?;
+    Some(crate::platform::LastApplyFailure {
+        message: format!("Could not install {}: {}", r.version, r.message),
+        version: r.version,
+        digest: r.digest.filter(|d| !d.is_empty()),
+        kind: r.kind,
+    })
+}
+
+pub fn take_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
     let path = updates.join(APPLY_ERROR_RECEIPT);
     let text = fs::read_to_string(&path).ok()?;
     fs::remove_file(&path).ok();
-    let r: ApplyError = serde_json::from_str(&text).ok()?;
-    Some(format!("Could not install {}: {}", r.version, r.message))
+    let r: ApplyFailure = crate::json::from_str(&text).ok()?;
+    Some(crate::platform::LastApplyFailure {
+        message: format!("Could not install {}: {}", r.version, r.message),
+        version: r.version,
+        digest: r.digest.filter(|d| !d.is_empty()),
+        kind: r.kind,
+    })
+}
+
+pub fn take_apply_failure(updates: &Path) -> Option<String> {
+    take_apply_failure_info(updates).map(|f| f.message)
 }
 
 /// Removes dead-PID `stage-*` and orphaned `ready-*` directories inside `stage_root` while
@@ -549,10 +619,17 @@ pub fn sweep_old_stages(stage_root: &Path, updates_dir: &Path) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !entry
-            .file_type()
-            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
-        {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            super::env::sweep_staged_helper_if_dead(&entry.path(), name_str);
+            continue;
+        }
+        if !ft.is_dir() {
             continue;
         }
         let sweep = if let Some(rest) = name_str.strip_prefix("stage-") {
@@ -626,6 +703,7 @@ pub(super) enum PersistedLookup {
     ExactMatch(super::Staged),
     DeltaBase {
         sha256: String,
+        version: String,
         path: PathBuf,
         ready_dir: PathBuf,
     },
@@ -634,19 +712,21 @@ pub(super) enum PersistedLookup {
 
 /// Inspects persisted `staged-linux.json` for `kind`, verifying integrity through pinned dirfds
 /// and discarding corrupt or tampered entries.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inspect_persisted_stage(
     updates: &Path,
     kind: StagedKind,
     package_name: &str,
     want_version: &str,
     want_sha: &str,
+    active_channel: &str,
     skip_dir: Option<&Path>,
     uid: u32,
 ) -> PersistedLookup {
     let Some(r) = read_staged_receipt(updates) else {
         return PersistedLookup::None;
     };
-    if r.kind != kind {
+    if r.kind != kind || !r.matches_channel(active_channel) {
         return PersistedLookup::None;
     }
     let Some(ready_dir) = r.ready_dir(updates) else {
@@ -673,14 +753,20 @@ pub(super) fn inspect_persisted_stage(
                 sha256: r.sha256,
                 meta,
                 needs_extract_and_run: kind == StagedKind::AppImage && r.needs_extract_and_run,
+                channel: r.channel,
             })
         }
         Ok(()) => PersistedLookup::DeltaBase {
             sha256: r.sha256,
+            version: r.version,
             path: ready_dir.join(&r.payload),
             ready_dir,
         },
-        Err(_) => {
+        Err(err) => {
+            eprintln!(
+                "updater: discarding invalid staged update {}: {err}",
+                ready_dir.display()
+            );
             clear_staged_receipt(updates);
             fs::remove_dir_all(&ready_dir).ok();
             PersistedLookup::None
