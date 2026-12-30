@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 use super::bindings::PageBindings;
 use super::fx_ext::{
     LayersAffineFxExt as _, LayersBindingsRebindFxExt as _, LayersCutoutFxExt as _,
-    LayersDropShadowGpuFxExt as _, LayersEncodeFxExt as _, LayersFxExt as _, LayersMaskFxExt as _,
+    LayersDropShadowGpuFxExt as _, LayersEncodeFxExt as _, LayersFilterFxExt as _, LayersFxExt as _, LayersMaskFxExt as _,
     LayersMotionBlurGpuFxExt as _, LayersPrepareFxExt as _, LayersRestFxExt as _,
     LayersRestSpare2FxExt as _, LayersRestSpareFxExt as _, LayersScrollFadeBlurGpuFxExt as _,
 };
@@ -92,6 +92,7 @@ pub(crate) struct LayerEffectsHooks {
     pub(crate) sync_layers_cpu_gauge: fn(&mut Layers, usize),
     pub(crate) bump_image_page_content_targets: fn(&mut Layers, usize),
     pub(crate) invalidate_caches_for_image_page: fn(&mut Layers, usize),
+    pub(crate) invalidate_caches_for_image_rect: fn(&mut Layers, usize, [u32; 4]),
     pub(crate) prune_stale_image_bindings: fn(&mut Layers, &mut PageBindings),
     pub(crate) prune_stale_glyph_bindings: fn(&mut Layers, &mut PageBindings),
     pub(crate) clear_images_targets: fn(&mut Layers),
@@ -211,6 +212,7 @@ fn register_layer_isolation_cold() {
             sync_layers_cpu_gauge: Layers::sync_cpu_gauge_impl,
             bump_image_page_content_targets: Layers::bump_image_page_content_targets_impl,
             invalidate_caches_for_image_page: Layers::invalidate_caches_for_image_page_impl,
+            invalidate_caches_for_image_rect: Layers::invalidate_caches_for_image_rect_impl,
             prune_stale_image_bindings: Layers::prune_stale_image_bindings_impl,
             prune_stale_glyph_bindings: Layers::prune_stale_glyph_bindings_impl,
             clear_images_targets: Layers::clear_images_targets_impl,
@@ -477,6 +479,9 @@ fn ensure_shader_layer_pipelines_impl(
     device: &rune_gpu::Device,
     plus_lighter: bool,
 ) {
+    if !renderer.ensure_filtered_layer_pipelines(device, plus_lighter) {
+        renderer.ensure_blend_mode_pipelines(device);
+    }
     renderer.ensure_affine_layer_pipelines(device, plus_lighter);
     renderer.ensure_mask_layer_pipelines(device, plus_lighter);
     renderer.ensure_motion_blur_layer_pipelines(device, plus_lighter);
@@ -492,6 +497,9 @@ fn ensure_shader_layer_formats_impl(
     if let Some(fx) = renderer.layers.fx.layers_mut() {
         if let Some(a) = &mut fx.affine {
             a.ensure_for_format(device, format);
+        }
+        if let Some(f) = &mut fx.filtered_affine {
+            f.ensure_for_format(device, format);
         }
         if let Some(m) = &mut fx.mask {
             m.ensure_for_format(device, format);
@@ -619,7 +627,10 @@ pub(crate) fn ensure_shader_layer_pipelines(
                     ) || l.mask.is_some()
                         || l.motion_blur.is_some()
                         || l.scroll_fade_blur.is_some()
-                        || l.drop_shadow.is_some())
+                        || l.drop_shadow.is_some()
+                        || l.render_effect.is_some()
+                        || !l.filter.is_linear()
+                        || l.mips)
             }),
             "shader-backed layer prepared without LAYER_SHADER_EFFECTS_HOOK registered"
         );
@@ -630,6 +641,10 @@ pub(crate) fn ensure_shader_layer_pipelines(
             l.scroll_fade_blur = None;
             l.drop_shadow = None;
             l.drop_shadow_reach = [0.0; 4];
+            l.render_effect = None;
+            l.render_effect_reach = [0.0; 4];
+            l.filter = crate::LayerFilter::Linear;
+            l.mips = false;
         }
     }
 }

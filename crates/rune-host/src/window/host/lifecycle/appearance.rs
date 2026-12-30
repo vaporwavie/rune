@@ -14,9 +14,29 @@ impl Host {
         let rt = self.app.rt_mut();
         let changed = rt.env.system_dark != dark;
         rt.set_system_dark(dark);
-        if changed && let Some(w) = &self.win {
+        #[cfg(target_os = "macos")]
+        let accent_changed = {
+            let accent = crate::platform::accent::current_for_scheme(self.color_scheme, dark);
+            let prev = rt.system_accent();
+            rt.set_system_accent(accent);
+            accent != prev
+        };
+        #[cfg(not(target_os = "macos"))]
+        let accent_changed = false;
+        if (changed || accent_changed) && let Some(w) = &self.win {
             w.request_redraw();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_macos_scheme_accent(&mut self) -> bool {
+        let scheme = self.color_scheme;
+        let rt = self.app.rt_mut();
+        let dark = rt.env.system_dark;
+        let accent = crate::platform::accent::current_for_scheme(scheme, dark);
+        let prev = rt.system_accent();
+        rt.set_system_accent(accent);
+        accent != prev
     }
 
     #[doc(hidden)] pub fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
@@ -25,7 +45,11 @@ impl Host {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.sync_os_system_dark();
         self.apply_window_color_scheme();
-        if caption_dirty && !self.gpu_loss_failed() && let Some(w) = &self.win {
+        #[cfg(target_os = "macos")]
+        let accent_dirty = self.ensure_macos_scheme_accent();
+        #[cfg(not(target_os = "macos"))]
+        let accent_dirty = false;
+        if (caption_dirty || accent_dirty) && !self.gpu_loss_failed() && let Some(w) = &self.win {
             w.request_redraw();
         }
     }
@@ -157,11 +181,13 @@ impl Host {
                 let rt = self.app.rt_mut();
                 rt.clear_window_backdrop();
                 rt.set_backdrop_opaque_fallback(false);
+                rt.set_native_view_under_supported(false);
                 return;
             };
             let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else {
                 let rt = self.app.rt_mut();
                 rt.clear_window_backdrop();
+                rt.set_native_view_under_supported(false);
                 rt.set_backdrop_opaque_fallback(
                     crate::platform::win32::backdrop::needs_opaque_fallback(
                         false,
@@ -204,6 +230,11 @@ impl Host {
             rt.set_window_backdrop(outcome.active);
             rt.set_window_backdrop_supported_mask(supported);
             rt.set_backdrop_opaque_fallback(outcome.opaque_fallback);
+            rt.set_native_view_under_supported(
+                cfg!(feature = "desktop-shell")
+                    && w.native.mode.handover().is_some()
+                    && !w.native.under_alpha.is_refused(),
+            );
             if rt.stale() {
                 w.request_redraw();
             }
@@ -221,9 +252,10 @@ impl Host {
                 let rt = self.app.rt_mut();
                 rt.clear_wayland_backdrop();
                 rt.set_backdrop_opaque_fallback(false);
+                rt.set_native_view_under_supported(false);
                 return;
             };
-            // X11/XWayland sessions never bind Wayland blur globals.
+            // X11/XWayland sessions never bind Wayland blur globals or under-host native views.
             if !wayland {
                 let fallback = crate::platform::wayland::backdrop::policy::needs_opaque_fallback(
                     false,
@@ -234,6 +266,7 @@ impl Host {
                 let rt = self.app.rt_mut();
                 rt.clear_wayland_backdrop();
                 rt.set_backdrop_opaque_fallback(fallback);
+                rt.set_native_view_under_supported(false);
                 if rt.stale() {
                     w.request_redraw();
                 }
@@ -258,6 +291,22 @@ impl Host {
             } else {
                 false
             };
+            #[cfg(target_os = "linux")]
+            let cpu_has_alpha = match &w.native.mode {
+                crate::window::linux::handover::SurfaceMode::Cpu { cpu, .. } => cpu.frames.has_alpha(),
+                _ => false,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let cpu_has_alpha = false;
+            let under_supported = {
+                use winit::platform::wayland::WindowExtWayland;
+                cfg!(feature = "desktop-shell")
+                    && !w.is_panel()
+                    && w.window.wayland_has_subcompositor()
+                    && (surface_can_translucent || (cpu_painter && cpu_has_alpha))
+                    && !w.native.wayland_under_alpha.is_unsupported()
+            };
+            self.app.rt_mut().set_native_view_under_supported(under_supported);
             // When WindowBackdrop::Blur is requested at creation or runtime, bind immediately so
             // capability is known (and the first presented frame of a transparent window is
             // blurred); when WindowBackdrop::None is active before frame 1, defer binding until
@@ -318,7 +367,17 @@ impl Host {
         )))]
         {
             let _ = force_reapply;
-            self.app.rt_mut().set_window_backdrop(crate::WindowBackdrop::None);
+            #[cfg(target_os = "macos")]
+            let under_supported = cfg!(feature = "desktop-shell")
+                && self.win.as_ref().is_some_and(|w| {
+                    self.options.transparent
+                        || w.native.metal_alpha != crate::window::MetalAlpha::Unsupported
+                });
+            #[cfg(not(target_os = "macos"))]
+            let under_supported = false;
+            let rt = self.app.rt_mut();
+            rt.set_window_backdrop(crate::WindowBackdrop::None);
+            rt.set_native_view_under_supported(under_supported);
         }
     }
 
@@ -381,7 +440,7 @@ impl Host {
             runtime_transparent: rt.transparent(),
             is_panel: w.is_panel(),
             has_native_materials: w.native.materials.native() || rt.paint.native_materials(),
-            has_root: rt.tree.nodes.get(rt.tree.app_root()).is_some(),
+            has_root: rt.tree.get_node(rt.tree.app_root()).is_some(),
             clear_color: rt.clear_color(),
             srgb_blend: rt.srgb_blend(),
             color_space: self.macos_window.color_space,
@@ -406,6 +465,9 @@ impl Host {
         {
             crate::platform::macos::appearance::set_app_appearance(scheme);
             self.sync_os_system_dark();
+            if self.ensure_macos_scheme_accent() && !self.gpu_loss_failed() && let Some(w) = &self.win {
+                w.request_redraw();
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -414,5 +476,62 @@ impl Host {
             self.apply_window_color_scheme();
             self.native_handle.send(|_| crate::window::WakeEvent::AppColorScheme);
         }
+    }
+
+    #[doc(hidden)] pub fn report_click_through_unavailable(&self, error: &dyn std::fmt::Display) {
+        let key = self.native_handle.key();
+        eprintln!("click-through unavailable for {key}: {error}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+            Some(key),
+            format!("click-through unavailable: {error}"),
+        );
+    }
+
+    /// Keeps an adopted macOS non-activating panel's `PointerState` input mode aligned with the
+    /// window's current hit-test state so `Panel::show` does not undo `click_through(true)`.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn sync_macos_panel_input(&self) {
+        let Some(panel) = self.win.as_ref().and_then(|w| w.native.panel.as_ref()) else { return };
+        let click_through = self.native_handle.resolve_click_through(self.options.click_through);
+        let hittest = self.native_handle.accepts_pointer_hittest_now(click_through);
+        panel.set_input(crate::window::spec::options::adopted_panel_input(hittest));
+    }
+
+    #[doc(hidden)] pub fn set_click_through(&mut self, click_through: bool) {
+        let Some(w) = &self.win else {
+            self.options.click_through = self.native_handle.resolve_click_through(click_through);
+            return;
+        };
+        match self.native_handle.sync_click_through_to_window(&w.window, click_through) {
+            Ok(applied) => self.options.click_through = applied,
+            Err(error) => {
+                self.options.click_through = self.native_handle.resolve_click_through(click_through);
+                self.report_click_through_unavailable(&error);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_macos_panel_input();
+    }
+
+    #[doc(hidden)] pub fn set_collection_behavior(&mut self, behavior: Option<usize>) {
+        #[cfg(target_os = "macos")]
+        {
+            let target = self.native_handle.collection_behavior_override().unwrap_or(behavior);
+            self.macos_window.collection_behavior = target;
+            let Some(w) = &self.win else { return };
+            if let Some(panel) = &w.native.panel {
+                crate::platform::macos::collection_behavior::apply_panel(
+                    panel,
+                    self.macos_window.panel_collection_behavior(),
+                );
+            } else {
+                crate::platform::macos::collection_behavior::apply_window(&w.window, target);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = behavior;
     }
 }

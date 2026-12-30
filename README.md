@@ -2,13 +2,13 @@
 
 ## About this fork (`whodunit`)
 
-This fork of [anomalyco/rune](https://github.com/anomalyco/rune) lives on the `whodunit` branch and tracks upstream `dev` (merged through `de479da5d`). It exists because upstream does not accept outside pull requests.
+This fork of [anomalyco/rune](https://github.com/anomalyco/rune) lives on the `whodunit` branch and tracks upstream `dev` (merged through [`5f6a44beb`](https://github.com/anomalyco/rune/commit/5f6a44bebfe71ff04f8e9eadd8fa63f0735800f2)). It exists because upstream does not accept outside pull requests.
 
 ### Active changes over upstream
 
-- **`SplitView::sidebar_title`** (`crates/rune-kit-core/src/shell/split.rs`). Places an app mark or title in the sidebar's title bar row, clear of the macOS traffic lights and before an in-header toggle. Upstream’s `titlebar(false)` omits the entire row, including this title.
+- **`SplitView::sidebar_title`** (`crates/rune-kit-core/src/shell/split.rs`). Places an app mark or title in the sidebar's title bar row, clear of the macOS traffic lights and before an in-header toggle. `titlebar(false)` omits the row, while `window_drag(false)` keeps it visible without dragging the window.
 - **`Toolbar::height` and `Toolbar::divider`** (`crates/rune-kit-core/src/shell/toolbar.rs`, `split.rs`). `height` sets the toolbar band height and matches the sidebar title bar row and toggle centering to it. `divider` draws a 1 pt bottom hairline inside the band without taking layout space.
-- **`Sidebar` layout and color options** (`crates/rune-kit-core/src/shell/mod.rs`, `sidebar.rs`). Exports `INSET` so titles can align with sidebar rows, adds `SidebarHeader::height` and `SidebarHeader::count_trailing` (forwarded by `SidebarSection::header_height` and `SidebarSection::count_trailing`) for centered custom-height headers and right-aligned tabular counts, and adds `SidebarRow::title_color` for unselected rows.
+- **`Sidebar` layout and color options** (`crates/rune-kit-core/src/shell/mod.rs`, `sidebar.rs`). Upstream [centers header titles](https://github.com/anomalyco/rune/pull/12508) at the default height. The fork exports `INSET` for row alignment, adds `SidebarHeader::height` and `SidebarHeader::count_trailing` (forwarded by `SidebarSection::header_height` and `SidebarSection::count_trailing`) for custom heights and trailing tabular counts, and adds `SidebarRow::title_color` for unselected rows.
 - **`Dialog` title clamping and header gap** (`crates/rune-kit-core/src/overlays/dialog.rs`). Upstream wraps dialog titles with `.wrap()`. This fork uses `.wrap_anywhere().max_lines(3)` so unbroken strings like file paths or tokens do not overflow, and adds a 12 pt gap before a lone close button. Headers with actions retain upstream’s 8 pt gap.
 
 ### Dropped changes
@@ -64,7 +64,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
 ## Use it with your agent
 
-Give your coding agent this repo. Have it start from [`examples/hello`](examples/hello), the [examples index](examples/README.md), and [`crates/rune/README.md`](crates/rune/README.md), then check its own work headlessly by rendering PNGs and inspecting the element tree.
+Give your coding agent this repo (or load [`skills/rune/SKILL.md`](skills/rune/SKILL.md)). Have it start from [`examples/hello`](examples/hello), the [examples index](examples/README.md), and [`crates/rune/README.md`](crates/rune/README.md), then check its own work headlessly by rendering PNGs and inspecting the element tree.
 
 > Build me a <thing> with Rune (github.com/anomalyco/rune). Start from examples/hello and check your work headlessly.
 
@@ -94,11 +94,12 @@ Install [MSYS2](https://www.msys2.org), run `pacman -S mingw-w64-ucrt-x86_64-bin
 ### Development builds on crates.io
 
 Pinning a `dev` git revision above remains the supported way to use Rune. Maintainers stage, verify,
-and publish 30-crate `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
-eighteen `rune-ui-*` internal crates, five vendored forks, and six public companion crates:
+and publish 74-crate `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
+65 `rune-ui-*` internal crates, zero vendored forks, and 8 public companion crates:
 `rune-ui-register` / `rune_register`, `rune-ui-highlights` / `rune_highlights`,
 `rune-ui-headless` / `rune_headless`, `rune-ui-mermaid` / `rune_mermaid`,
-`rune-ui-kit-core` / `rune_kit_core`, and `rune-ui-kit` / `rune_kit`) using
+`rune-ui-kit-core` / `rune_kit_core`, `rune-ui-kit` / `rune_kit`,
+`rune-ui-i18n` / `rune_i18n`, and `rune-ui-notify` / `rune_notify`) using
 `scripts/publish-crates.sh --version <ver> --rev <rev>` (dry run by default; `--publish --wait`
 uploads in dependency order without modifying committed manifests). Consumers of `rune-ui` and its companion crates need no `[patch.crates-io]` entries.
 
@@ -116,7 +117,7 @@ rune bundle
 
 See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune bundle`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.*]` options.
 
-[Docs](crates/rune/README.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
+[Docs](crates/rune/README.md) · [API Index](docs/api-index.md) · [Architecture](ARCHITECTURE.md) · [Components](crates/rune-kit/README.md) · [Component Gallery](examples/kit-gallery) · [CLI](crates/rune-cli/README.md) · [Web](WEB.md) · [iOS](IOS.md) · [Android](ANDROID.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [Examples](examples) · [Changelog](CHANGELOG.md)
 
 ## Contributing
 

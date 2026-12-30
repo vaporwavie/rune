@@ -5,7 +5,29 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
+use super::glyphs::cold::FlatByteMap;
 use super::*;
+
+/// Pre-indexes non-empty secondary (multi-caret) selection display ranges of `n` once per node.
+#[inline]
+pub(crate) fn index_secondary_selected_ink(n: &Node) -> FlatByteMap<()> {
+    let Some(inp) = n.input.as_deref() else { return FlatByteMap::Empty };
+    let e = &inp.edit;
+    if !e.has_extra_carets() || e.preedit().is_some() {
+        return FlatByteMap::Empty;
+    }
+    FlatByteMap::from_last_wins(e.secondary_carets().filter_map(|(sa, sf, _)| {
+        if sa == sf { return None; }
+        let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
+        (da < db).then_some((da, db, ()))
+    }))
+}
+
+/// Whether `cbyte` falls in primary selection `(a, b)` or pre-indexed `secondary` selections.
+#[inline]
+pub(crate) fn byte_in_selected_ink_indexed((a, b): (usize, usize), secondary: &FlatByteMap<()>, cbyte: usize) -> bool {
+    (a..b).contains(&cbyte) || secondary.contains(cbyte)
+}
 
 impl PaintContentTextFieldCoreExt for RuntimeCore {
     fn field_shown_bytes(flow: crate::text::TextFlow<'_>, shown: [f32; 2], origin_y: f32, tk: f32) -> Option<(usize, usize)> {
@@ -22,7 +44,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
     }
 
     fn field_departing(&self, i: usize, now: f64) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         self.motion.flights().iter().any(|f| f.departs(&n.path, n.key.as_deref()) && f.alphas(f.destination, now, self.reduced_motion).0 > 0.0)
     }
 
@@ -68,7 +90,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         let bb = flow.caret(byte, affinity, width_pt * s);
         let line_h = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
         let glide_x = gliding.then(|| pixel_snap::text_glide(r0));
-        helpers::caret_pixel_rect(origin[0], origin[1], bb.x0, bb.y0, line_h, tk, s, glide_x, style)
+        super::caret_shape::shaped_caret_rect(flow, spec.content_str(), byte, spec.style.size, origin[0], origin[1], bb.x0, bb.y0, line_h, tk, s, glide_x, style)
     }
 
     /// Walks focused field primary/secondary selections and secondary carets for node `n`, invoking
@@ -111,7 +133,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                     }
                 } else if input_caret.is_some() {
                     let byte = e.display_index(sf).min(spec.display_str(Some(inp)).len());
-                    extra_carets.push(Self::caret_rect_for_flow(flow, spec, byte, aff, inp.caret_style, origin, r0, tk, s, gliding));
+                    extra_carets.push(super::caret_shape::caret_rect_for_content(flow, spec, spec.display_str(Some(inp)), byte, aff, inp.caret_style, origin, r0, tk, s, gliding));
                 }
             }
         }
@@ -142,7 +164,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         &mut self, i: usize, read_only: bool, departing: bool, shown_bytes: Option<(usize, usize)>,
     ) -> Option<(std::rc::Rc<[(usize, usize)]>, Option<usize>, usize, usize)> {
         let (shown_a, shown_b) = shown_bytes?;
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let inp = n.input.as_ref()?;
         let e = &inp.edit;
         if !inp.spellcheck || e.is_secure() || self.tree.node_is_secure(i) || read_only || e.preedit().is_some() || departing { return None; }
@@ -198,13 +220,13 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         i: usize,
         color: Color,
     ) -> Option<(Color, f32, Option<crate::CaretStyle>)> {
-        if self.edit.text_drag.drop_caret_for(&self.tree.nodes[i].path).is_some() {
-            let inp = self.tree.nodes[i].input.as_ref()?;
+        if self.edit.text_drag.drop_caret_for(&self.tree.node(i).path).is_some() {
+            let inp = self.tree.node(i).input.as_ref()?;
             let c = if inp.caret_inked { inp.caret } else { color };
             return Some((c, 1.0, inp.caret_style));
         }
         let (c, target, allow_blink, style) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let spec = n.text()?;
             match &n.input {
                 Some(inp) => (
@@ -226,7 +248,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         };
         // A launched message can pass through its empty editor. Fade the
         // caret back with the hint, without delaying typing, IME or a drop.
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let c = if n.input.as_ref().is_some_and(|inp| inp.edit.text.is_empty() && !inp.edit.is_composing()) {
             c.alpha(c.a * self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion))
         } else {
@@ -252,7 +274,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
             i, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, ins, x0, x1, y0, y1, origin, rest_origin, glide, off, clip, fade, shown, input_caret, ..
         } = *leaf;
         let (node_id, need_placeholder, focused, need_sel_shown, may_spellcheck) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(_), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input) else {
                 return;
             };
@@ -282,7 +304,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         if need_placeholder {
             let pl_alpha = self.motion.launches().placeholder_alpha(node_id, self.t, self.reduced_motion);
             if pl_alpha > 0.001 {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let (Some(spec), Some(inp)) = (&n.text(), &n.input) else {
                     return;
                 };
@@ -352,7 +374,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         }
         if draw_selection {
             let window_focused = focused && self.caret_window_focused();
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(laid), Some(inp)) = (&n.text_layout(), &n.input) else {
                 return;
             };
@@ -401,26 +423,27 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
             }
         }
         if has_drop_caret {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let Some((byte, side)) = self.edit.text_drag.drop_caret_for(&n.path)
                 && let (Some(spec), Some(laid), Some(inp)) = (&n.text(), &n.text_layout(), &n.input)
             {
                 let flow = laid.view();
                 let e = &inp.edit;
-                let display_byte = e.display_index(byte).min(spec.display_str(Some(inp)).len());
-                leaf.caret = Some(Self::caret_rect_for_flow(
-                    flow, spec, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+                let content = spec.display_str(Some(inp));
+                let display_byte = e.display_index(byte).min(content.len());
+                leaf.caret = Some(super::caret_shape::caret_rect_for_content(
+                    flow, spec, content, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
                 ));
             }
         }
         // Misspelled words (`El::spellcheck`), but the one the caret is typing.
         if may_spellcheck && !self.tree.node_is_secure(i) && !self.is_node_read_only(i) {
             let shown_bytes = *shown_bytes_cache.get_or_insert_with(|| {
-                let flow = self.tree.nodes[i].text_layout().expect("checked above").view();
+                let flow = self.tree.node(i).text_layout().expect("checked above").view();
                 Self::field_shown_bytes(flow, shown, origin[1], tk)
             });
             if let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, false, false, shown_bytes) {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let (Some(laid), Some(inp)) = (&n.text_layout(), &n.input) else { return };
                 let (flow, e) = (laid.view(), &inp.edit);
                 let color = premul(SPELLING, o, srgb);
@@ -443,70 +466,8 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         }
     }
 
-    fn paint_selectable_text_impl(
-        &mut self,
-        leaf: &mut TextLeaf,
-        sel_ranges: &[(usize, usize, usize)],
-        mark_ranges: &[(usize, usize, usize)],
-    ) {
-        let TextLeaf { i, text_start, s, srgb, r, o, tk, gliding, origin: base_origin, clip, fade, text_fades, .. } = *leaf;
-        let browse = if sel_ranges.is_empty() { self.caret_browse_collapsed_on(i) } else { None };
-        let n = &self.tree.nodes[i];
-        let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
-        if !spec.selectable || n.input.is_some() {
-            return;
-        }
-        let flow = laid.view();
-        // A mark keeps the active selection's highlight, whatever the window's focus, and
-        // the glyphs their own ink, as a custom highlight's background does.
-        let highlight = spec.cold.selection_style.map_or(spec.cold.selection, |st| st.pick(true).0);
-        let fill = premul(highlight, o, srgb);
-        for &(_, a, b) in mark_ranges.iter().filter(|m| m.0 == i) {
-            let map = |a, b| n.elided.map_or((a, b), |e| e.range(a, b));
-            text_marks::push_mark(
-                &mut self.instances,
-                &mut self.paint.selection_rect_indices,
-                flow,
-                spec.display_str(n.input.as_deref()),
-                (a, b),
-                map,
-                base_origin,
-                tk,
-                fill,
-                clip,
-                fade,
-            );
-        }
-        if let Some((a, b)) = selectable::range_in(sel_ranges, i) {
-            let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
-            // `::selection` with a colour recolours the selected glyphs, as a field's does.
-            let (highlight, ink) = spec
-                .cold
-                .selection_style
-                .map_or((spec.cold.selection, None), |st| st.pick(self.caret_window_focused()));
-            selectable::push_selection(
-                &mut self.instances,
-                &mut self.paint.selection_rect_indices,
-                flow,
-                a,
-                b,
-                base_origin,
-                tk,
-                premul(highlight, o, srgb),
-                s,
-                clip,
-                fade,
-                if text_fades { text_start } else { 0 },
-            );
-            if let Some(c) = ink {
-                leaf.selected_ink = Some((a, b, premul(c, o, srgb)));
-            }
-        } else if let Some((byte, affinity)) = browse {
-            let drawn_byte = n.elided.map_or(byte, |e| e.range(byte, byte).0);
-            leaf.caret = Some(Self::caret_rect_for_flow(
-                flow, spec, drawn_byte, affinity, spec.cold.caret_style, base_origin, r[0], tk, s, gliding,
-            ));
-        }
+    fn paint_selectable_text_impl(&mut self, leaf: &mut TextLeaf, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)]) {
+        self.paint_selectable_text_inner(leaf, super::super::SelRanges::Unsorted(sel_ranges), mark_ranges);
     }
 
     fn paint_highlight_carets(&mut self, leaf: &TextLeaf) {
@@ -514,7 +475,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         if o <= 0.0 {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
             return;
         };
@@ -533,9 +494,10 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 continue;
             };
             let style = helpers::highlight_caret_style(h);
-            let rect = Self::caret_rect_for_flow(
+            let rect = super::caret_shape::caret_rect_for_content(
                 flow,
                 spec,
+                content,
                 drawn_byte,
                 h.caret_affinity(),
                 Some(style),
@@ -557,7 +519,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
 
     fn paint_text_carets(&mut self, leaf: &TextLeaf) {
         self.paint_highlight_carets(leaf);
-        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, .. } = leaf;
+        let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, ca_caret_eligible, caret_mark, .. } = leaf;
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;
         };
@@ -565,6 +527,64 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
             self.paint.extra_carets_scratch.clear();
             return;
         }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        if ca_caret_eligible
+            && !self.paint.spatial.has_open()
+            && loop_vis
+            && self.edit.text_drag.drop_caret().is_none()
+            && c.a.is_finite()
+            && c.a * o > 0.0
+            && let Some((target, started)) = self.edit.caret_blink.hard_state()
+            && let Some(timing) = self.host.system_caret_blink
+        {
+            let (on_secs, off_secs) = timing.as_secs_pair();
+            let node_ok = {
+                let n = self.tree.node(i);
+                n.id == target.node
+                    && n.input.as_ref().is_some_and(|inp| !inp.edit.is_composing() && inp.edit.anchor == inp.edit.focus)
+                    && self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) >= 1.0 - 1e-4
+            };
+            if node_ok
+                && on_secs.is_finite()
+                && off_secs.is_finite()
+                && on_secs > 0.0
+                && off_secs > 0.0
+                && (on_secs + off_secs).is_finite()
+                && started.is_finite()
+                && self.clock.is_finite()
+                && self.clock < started + crate::runtime::selection::blink::idle_timeout_secs()
+            {
+                let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
+                let clip_vp = intersect(clip, vp);
+                let after_instance = self.instances.len();
+                let mut ordinal = 0u16;
+                let mut pushed = false;
+                let ca_seq = self.paint.next_ca_seq();
+                let mut push_ca = |cands: &mut Vec<crate::runtime::paint::state::CaCaretCandidate>, rect: [f32; 4]| {
+                    if !Self::caret_rect_in_clip(rect, clip) { return; }
+                    let vis = intersect([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]], clip_vp);
+                    if vis[2] <= vis[0] || vis[3] <= vis[1] { return; }
+                    let radius = helpers::caret_radius_px(rect, tk, s, style);
+                    cands.push(crate::runtime::paint::state::CaCaretCandidate {
+                        node: i, id: target.node, ca_seq, ordinal, after_instance,
+                        rect, visible_edges: vis, clip, fade, color: c, opacity: o, radius,
+                        srgb, mark: caret_mark, blink_alpha, started, on_secs, off_secs,
+                        target, timing, loop_vis,
+                    });
+                    ordinal = ordinal.saturating_add(1);
+                    pushed = true;
+                };
+                if let Some(rect) = caret { push_ca(&mut self.paint.ca_caret_candidates, rect); }
+                for idx in 0..self.paint.extra_carets_scratch.len() {
+                    let rect = self.paint.extra_carets_scratch[idx];
+                    push_ca(&mut self.paint.ca_caret_candidates, rect);
+                }
+                self.paint.extra_carets_scratch.clear();
+                if pushed { return; }
+            }
+        }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        let _ = (ca_caret_eligible, caret_mark);
         let cc = if blink_alpha <= 0.0 {
             [0.0; 4]
         } else {
@@ -585,6 +605,11 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         }
         self.paint.extra_carets_scratch.clear();
         let emitted_end = self.instances.len();
+        if emitted_end > emitted_start
+            && (self.edit.caret_blink.hard_state().is_some() || self.edit.caret_blink.is_pulsing())
+        {
+            self.paint.gpu_caret_blink = true;
+        }
         if loop_vis && emitted_end > emitted_start {
             let slot = if let Some((target, started, period)) = self.edit.caret_blink.pulsing_state() {
                 Some((
@@ -627,7 +652,6 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         srgb: bool,
     ) {
         if self.paint.is_snapshot()
-            || self.paint.is_capturing_retained()
             || self.edit.text_drag.drop_caret().is_some()
             || self.paint.keep.or_init().cycles.open.is_some()
             || self.paint.keep.or_init().cycles.has_open_cycle()
@@ -636,7 +660,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.id != target.node {
             return;
         }
@@ -673,6 +697,73 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
             rects,
             invalidated_keep: false,
         });
+    }
+}
+
+pub(crate) fn paint_selectable_text_sorted_impl(core: &mut RuntimeCore, leaf: &mut TextLeaf, sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>, mark_ranges: &[(usize, usize, usize)]) {
+    core.paint_selectable_text_inner(leaf, super::super::SelRanges::Sorted(sel_ranges), mark_ranges);
+}
+trait PaintSelectableTextInner { fn paint_selectable_text_inner(&mut self, leaf: &mut TextLeaf, sel_ranges: super::super::SelRanges<'_>, mark_ranges: &[(usize, usize, usize)]); }
+impl PaintSelectableTextInner for RuntimeCore {
+    fn paint_selectable_text_inner(&mut self, leaf: &mut TextLeaf, sel_ranges: super::super::SelRanges<'_>, mark_ranges: &[(usize, usize, usize)]) {
+        let TextLeaf { i, text_start, s, srgb, r, o, tk, gliding, origin: base_origin, clip, fade, text_fades, .. } = *leaf;
+        let browse = if sel_ranges.is_empty() { self.caret_browse_collapsed_on(i) } else { None };
+        let n = self.tree.node(i);
+        let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
+        if !spec.selectable || n.input.is_some() {
+            return;
+        }
+        let flow = laid.view();
+        // A mark keeps the active selection's highlight, whatever the window's focus, and
+        // the glyphs their own ink, as a custom highlight's background does.
+        let highlight = spec.cold.selection_style.map_or(spec.cold.selection, |st| st.pick(true).0);
+        let fill = premul(highlight, o, srgb);
+        for &(_, a, b) in mark_ranges.iter().filter(|m| m.0 == i) {
+            let map = |a, b| n.elided.map_or((a, b), |e| e.range(a, b));
+            text_marks::push_mark(
+                &mut self.instances,
+                &mut self.paint.selection_rect_indices,
+                flow,
+                spec.display_str(n.input.as_deref()),
+                (a, b),
+                map,
+                base_origin,
+                tk,
+                fill,
+                clip,
+                fade,
+            );
+        }
+        if let Some((a, b)) = sel_ranges.range_in(i) {
+            let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
+            // `::selection` with a colour recolours the selected glyphs, as a field's does.
+            let (highlight, ink) = spec
+                .cold
+                .selection_style
+                .map_or((spec.cold.selection, None), |st| st.pick(self.caret_window_focused()));
+            selectable::push_selection(
+                &mut self.instances,
+                &mut self.paint.selection_rect_indices,
+                flow,
+                a,
+                b,
+                base_origin,
+                tk,
+                premul(highlight, o, srgb),
+                s,
+                clip,
+                fade,
+                if text_fades { text_start } else { 0 },
+            );
+            if let Some(c) = ink {
+                leaf.selected_ink = Some((a, b, premul(c, o, srgb)));
+            }
+        } else if let Some((byte, affinity)) = browse {
+            let drawn_byte = n.elided.map_or(byte, |e| e.range(byte, byte).0);
+            leaf.caret = Some(Self::caret_rect_for_flow(
+                flow, spec, drawn_byte, affinity, spec.cold.caret_style, base_origin, r[0], tk, s, gliding,
+            ));
+        }
     }
 }
 

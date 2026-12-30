@@ -10,7 +10,7 @@ use crate::{Env, Family, Ime, Key, KeyEvent, LineLayout, Mods, TextEdit, TextSty
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -133,11 +133,34 @@ fn text_input_paint_caret_hit_test_and_a11y_match_per_line_offsets() {
 
     // 5. Accessibility text runs reflect exact per-line x-origins (outdent, hanging continuation, blank).
     let tree = rt.accessibility_tree();
+    let mut by_id = std::collections::HashMap::new();
+    let mut parent = std::collections::HashMap::new();
+    for (id, n) in &tree.nodes {
+        by_id.insert(*id, n);
+        for &child in n.children() {
+            parent.insert(child, *id);
+        }
+    }
     let runs: Vec<_> = tree
         .nodes
         .iter()
         .filter(|(_, n)| n.role() == rune_a11y::Role::TextRun)
-        .map(|(_, n)| (n.value().unwrap_or_default().to_owned(), n.bounds().unwrap()))
+        .map(|(id, n)| {
+            let mut b = n.bounds().unwrap();
+            let mut cur = *id;
+            while let Some(anc) = by_id.get(&cur) {
+                if let Some(t) = anc.transform() {
+                    let c = t.as_coeffs();
+                    b.x0 += c[4];
+                    b.x1 += c[4];
+                    b.y0 += c[5];
+                    b.y1 += c[5];
+                }
+                let Some(&p) = parent.get(&cur) else { break };
+                cur = p;
+            }
+            (n.value().unwrap_or_default().to_owned(), b)
+        })
         .collect();
     let heading_run = runs.iter().find(|(v, _)| v.starts_with("##")).expect("heading run");
     assert!(
@@ -235,7 +258,7 @@ fn mixed_wrapped_and_wide_nowrap_line_scrolls_horizontally_paints_and_hits() {
     );
     rt.frame(0.0);
 
-    let vp_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let vp_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
     let max_x = rt.scroll.scrolls[&vp_id].x.max;
     assert!(max_x > 250.0, "wide nowrap line must expand scroll_xy horizontal max (got {max_x})");
 
@@ -319,17 +342,17 @@ fn dynamic_update_memo_invalidation_secure_clear_and_dir_by_paragraph() {
     rt.frame(0.0);
 
     // Secure field wipes line_layouts.
-    let sec = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
+    let sec = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("sec")).unwrap();
     assert!(sec.text().unwrap().cold.line_layouts.is_empty(), "secure field must clear line_layouts");
 
     // dir_by_paragraph splits line_layouts per paragraph.
-    let p0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p0")).unwrap();
-    let p1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p1")).unwrap();
+    let p0 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("p0")).unwrap();
+    let p1 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("p1")).unwrap();
     assert_eq!(p0.text().unwrap().cold.line_layouts, vec![LineLayout { first_line_x: 10.0, wrap_x: 0.0, nowrap: false }]);
     assert_eq!(p1.text().unwrap().cold.line_layouts, vec![LineLayout { first_line_x: 0.0, wrap_x: 25.0, nowrap: true }]);
 
     let cont_x = |rt: &Runtime<S>| {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-t")).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("memo-t")).unwrap();
         let l = n.text_layout().unwrap().single().unwrap();
         let line1 = l.get(1).unwrap();
         let m = line1.metrics();

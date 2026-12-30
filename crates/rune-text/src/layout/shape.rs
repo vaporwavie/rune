@@ -21,7 +21,7 @@ use crate::{
 
 use super::shape_styles::ShapeScratch;
 use super::span_map::SpanMap;
-use super::{hash, inline_fit, justify, line_break};
+use super::{hash, inline_fit, justify, line_break, line_metrics};
 
 /// How strictly Japanese and Chinese lines break, one switch (`Strict` matches JIS X 4051).
 const LINE_BREAK_CONFIG: LineBreakConfig = LineBreakConfig {
@@ -30,8 +30,28 @@ const LINE_BREAK_CONFIG: LineBreakConfig = LineBreakConfig {
     is_cj: false,
 };
 
+#[inline]
+const fn line_break_config(word_break: crate::WordBreak) -> LineBreakConfig {
+    match word_break {
+        crate::WordBreak::Normal => LINE_BREAK_CONFIG,
+        crate::WordBreak::KeepHangul => LineBreakConfig {
+            strictness: LineBreakStrictness::Strict,
+            word_break: crate::engine::WordBreakMode::KeepHangul,
+            is_cj: false,
+        },
+    }
+}
+
 /// Cache key discriminator mixed in when `text-wrap: pretty` is active.
 const PRETTY_KEY_MASK: u64 = 0x7072_6574_7479_0001;
+/// Cache key discriminator mixed in when `text-wrap: balance` is active.
+const BALANCE_KEY_MASK: u64 = 0x6261_6c61_6e63_0001;
+
+/// Indices of the sans and mono `Route::Emoji` stacks in [`ShapeScratch::stacks`].
+const ROUTE_EMOJI_SANS_STACK: usize = 2;
+const ROUTE_EMOJI_MONO_STACK: usize = ROUTE_EMOJI_SANS_STACK + 1;
+/// Index of the sans `Route::TextEmoji` stack in [`ShapeScratch::stacks`] (mono is `+ 1`).
+const ROUTE_TEXT_EMOJI_SANS_STACK: usize = 6;
 
 /// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
@@ -51,8 +71,37 @@ pub(super) fn is_zero_width_format_control(c: char) -> bool {
 }
 
 /// Coalesced UTF-8 byte ranges of invisible zero-width formatting controls in `text`.
-fn zero_spacing_ranges_into(text: &str, ranges: &mut Vec<Range<usize>>) {
+///
+/// When `is_ascii_or_ext_punct` is `true`, only the three 3-byte `PUNCT_CHARS` controls
+/// (`U+200B`, `U+2066`, `U+2069`) can match, so scan bytes directly without `char_indices()`.
+fn zero_spacing_ranges_into(
+    text: &str,
+    is_ascii_or_ext_punct: bool,
+    ranges: &mut Vec<Range<usize>>,
+) {
     ranges.clear();
+    if is_ascii_or_ext_punct {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            if bytes[i] == 0xE2 && i + 2 < len {
+                if matches!((bytes[i + 1], bytes[i + 2]), (0x80, 0x8B) | (0x81, 0xA6 | 0xA9)) {
+                    let end = i + 3;
+                    match ranges.last_mut() {
+                        Some(last) if last.end == i => last.end = end,
+                        _ => ranges.push(i..end),
+                    }
+                    i = end;
+                } else {
+                    i += 3;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
     if text.is_ascii() {
         return;
     }
@@ -67,89 +116,6 @@ fn zero_spacing_ranges_into(text: &str, ranges: &mut Vec<Range<usize>>) {
     }
 }
 
-#[inline]
-fn inline_quantized(ascent: f32, descent: f32, line: f32) -> (f32, f32) {
-    let (a, d) = (ascent.round(), descent.round());
-    let over = a + ((line - a - d) / 2.0).floor();
-    (over, line - over)
-}
-
-fn inline_fit_height(a: f32, d: f32, own: f32, over: f32, under: f32) -> Option<f32> {
-    let (o, u) = inline_quantized(a, d, own);
-    if o <= over && u <= under {
-        return None;
-    }
-    let mut k = ((own - a - d) / 2.0).floor();
-    for _ in 0..64 {
-        let low = a + d + 2.0 * k;
-        let h = own.min(under + a + k).min(low + 2.0 - 1.0 / 64.0);
-        if a + k <= over && h >= low + 1e-3 && h > 0.0 {
-            return Some(h);
-        }
-        k -= 1.0;
-    }
-    Some(0.0)
-}
-
-fn predict_mono_fits(
-    text: &str,
-    spans: &[Span],
-    flat_styles: &[crate::SpanStyle],
-    pills: &[super::shape_styles::ShapedPill],
-    style: TextStyle,
-    scale: f32,
-    strut: (f32, f32),
-) -> Vec<(Range<usize>, f32)> {
-    if !spans.iter().any(|s| s.mono) || style.size <= 0.0 || scale <= 0.0 {
-        return Vec::new();
-    }
-    let is_pad_char = |c: char| c.is_whitespace() || is_zero_width_format_control(c);
-    let room = |s: &Span| {
-        !s.mono
-            && s.size.is_some_and(|z| z < style.size)
-            && text
-                .get(s.start as usize..s.end as usize)
-                .is_some_and(|t| !t.is_empty() && t.chars().all(is_pad_char))
-    };
-    let rooms = SpanMap::new(spans.iter().filter(|s| room(s)).map(|s| {
-        ((s.start as usize).min(text.len())..(s.end as usize).min(text.len()), s.size.unwrap())
-    }));
-    if rooms.is_empty() {
-        return Vec::new();
-    }
-    let (ascent, descent) = (strut.0 * style.size * scale, strut.1 * style.size * scale);
-    let line = style.line_px() * scale;
-    let (over, under) = inline_quantized(ascent, descent, line);
-    let mut out: Vec<(Range<usize>, f32)> = Vec::new();
-    rooms.for_each_in(0..text.len(), |r, sz_opt| {
-        let Some(sz_pt) = sz_opt else { return };
-        if pills.iter().any(|p| p.stands.is_some() && p.range.start < r.end && r.start < p.range.end) {
-            return;
-        }
-        let size = sz_pt * scale;
-        if size > style.size * scale + 1e-3 {
-            return;
-        }
-        let own = line / (style.size * scale) * size;
-        let Some(fit_px) = inline_fit_height((strut.0 * size).round(), (strut.1 * size).round(), own, over, under) else {
-            return;
-        };
-        let lh = fit_px / scale;
-        match out.last_mut() {
-            Some((last, v)) if last.end == r.start && *v == lh => last.end = r.end,
-            _ => out.push((r, lh)),
-        }
-    });
-    out.retain(|(r, _)| {
-        !flat_styles.iter().any(|s| {
-            s.span_line_height_mode().is_some_and(|m| m != LineHeightMode::Relative)
-                && (s.start() as usize) < r.end
-                && r.start < (s.end() as usize)
-        })
-    });
-    out
-}
-
 fn dw_nearest_weight(wanted: f32, weights: impl Iterator<Item = f32>) -> Option<f32> {
     let lean = |w: f32| (w - 400.0) * (wanted - 400.0);
     weights.min_by(|a, b| {
@@ -160,6 +126,7 @@ fn dw_nearest_weight(wanted: f32, weights: impl Iterator<Item = f32>) -> Option<
     })
 }
 
+/// `sys_ids` must be sorted in ascending `FamilyId` order.
 fn predict_stack_dw_face(
     fonts: &Collection,
     sys_ids: &[FamilyId],
@@ -173,7 +140,7 @@ fn predict_stack_dw_face(
         let Some(fid) = fonts.family_id(name.as_ref()) else { continue };
         let Some(family) = fonts.family(fid) else { continue };
         if family.fonts().is_empty() { continue; }
-        if !sys_ids.contains(&fid) || family.fonts().iter().any(|f| f.has_weight_axis()) {
+        if sys_ids.binary_search(&fid).is_err() || family.fonts().iter().any(|f| f.has_weight_axis()) {
             return (None, false);
         }
         let has_italic = italic
@@ -203,46 +170,51 @@ fn predict_stack_dw_face(
     (None, false)
 }
 
+/// `sys_ids` must be sorted in ascending `FamilyId` order.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn predict_windows_weights_and_bold(
     fonts: &Collection,
-    font_files: &crate::fonts::system_fonts::LoadedFiles,
+    sys_ids: &[FamilyId],
     text: &str,
     spans: &[Span],
     weight_map: &SpanMap<f32>,
-    resolved_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
-    resolved_scripts: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
+    resolved_families: &[(Range<usize>, super::shape_styles::FamilyStack)],
+    resolved_scripts: &[(Range<usize>, super::shape_styles::FamilyStack)],
     routed: &[(Range<usize>, usize)],
+    extra_emoji_routed: &[(Range<usize>, usize)],
     pua_routed: &[(Range<usize>, usize)],
     style: TextStyle,
     sans: &[FontFamilyName<'static>],
     mono: &[FontFamilyName<'static>],
     cuts: &mut Vec<usize>,
-) -> (Vec<(Range<usize>, f32)>, Vec<Range<usize>>) {
-    if text.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let sys_ids = font_files.family_ids();
-    if sys_ids.is_empty() {
-        return (Vec::new(), Vec::new());
+    pre_bold_ranges: &mut Vec<Range<usize>>,
+) -> Vec<(Range<usize>, f32)> {
+    pre_bold_ranges.clear();
+    if text.is_empty() || sys_ids.is_empty() {
+        return Vec::new();
     }
     let mut pre_weights: Vec<(Range<usize>, f32)> = Vec::new();
-    let mut pre_bold_ranges: Vec<Range<usize>> = Vec::new();
     let simple = spans
         .iter()
         .all(|s| !(s.start < s.end && (s.mono || s.italic || s.weight.is_some())))
         && resolved_families.is_empty()
         && resolved_scripts.is_empty()
         && routed.is_empty()
+        && extra_emoji_routed.is_empty()
         && pua_routed.is_empty();
     if simple {
-        let (w_ov, needs_bold) = predict_stack_dw_face(fonts, &sys_ids, sans, style.weight, style.italic);
+        let (w_ov, needs_bold) = predict_stack_dw_face(fonts, sys_ids, sans, style.weight, style.italic);
         if let Some(w) = w_ov { pre_weights.push((0..text.len(), w)); }
         if needs_bold { pre_bold_ranges.push(0..text.len()); }
     } else {
         let len = text.len();
         let routed_map = SpanMap::new(
-            routed.iter().chain(pua_routed.iter()).map(|(r, _)| (r.start.min(len)..r.end.min(len), ())),
+            routed
+                .iter()
+                .chain(extra_emoji_routed.iter())
+                .chain(pua_routed.iter())
+                .map(|(r, _)| (r.start.min(len)..r.end.min(len), ())),
         );
         let script_map = SpanMap::new(resolved_scripts.iter().enumerate().map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)));
         let family_map = SpanMap::new(resolved_families.iter().enumerate().map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)));
@@ -264,7 +236,10 @@ fn predict_windows_weights_and_bold(
         }
         for (r, _) in resolved_families { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in resolved_scripts { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
-        for (r, _) in routed.iter().chain(pua_routed.iter()) { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
+        for (r, _) in routed.iter().chain(extra_emoji_routed.iter()).chain(pua_routed.iter()) {
+            cuts.push(r.start.min(len));
+            cuts.push(r.end.min(len));
+        }
         rune_core::sort::sort_usize(cuts);
         cuts.dedup();
         for win in cuts.windows(2) {
@@ -277,7 +252,7 @@ fn predict_windows_weights_and_bold(
                 .unwrap_or_else(|| if mono_map.get(a).is_some() { mono } else { sans });
             let wanted = weight_map.get(a).unwrap_or(style.weight);
             let italic = style.italic || italic_map.get(a).is_some();
-            let (w_ov, needs_bold) = predict_stack_dw_face(fonts, &sys_ids, stack, wanted, italic);
+            let (w_ov, needs_bold) = predict_stack_dw_face(fonts, sys_ids, stack, wanted, italic);
             if let Some(w) = w_ov {
                 match pre_weights.last_mut() {
                     Some((last, prev)) if last.end == a && *prev == w => last.end = b,
@@ -292,7 +267,7 @@ fn predict_windows_weights_and_bold(
             }
         }
     }
-    (pre_weights, pre_bold_ranges)
+    pre_weights
 }
 
 impl TextSystem {
@@ -362,12 +337,20 @@ impl TextSystem {
     ) -> (bool, bool, bool) {
         let has_indented_blocks = spec.blocks.iter().any(|&b| b != crate::Block::Paragraph);
         let fit = spec.total_fit
+            && !spec.wrap_trailing_spaces
             && align == Alignment::Justify
             && justify::eligible(spec.content, spec.blocks, spec.style, spec.base());
         let pretty = spec.pretty
+            && spec.word_break == crate::WordBreak::Normal
+            && !spec.wrap_trailing_spaces
             && max_width.is_some()
             && !matches!(spec.style.family, Family::Mono | Family::SystemMono);
         (has_indented_blocks, fit, pretty)
+    }
+
+    #[inline]
+    pub(super) fn balance_active(spec: &TextInput<'_>, max_width: Option<f32>, align: Alignment) -> bool {
+        spec.balance && !spec.pretty && align != Alignment::Justify && max_width.is_some_and(|w| w.is_finite() && w > 0.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -392,6 +375,10 @@ impl TextSystem {
             let k = hash::mix_element_features(k, spec.element_features);
             let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
             let k = hash::mix_line_height_mode(k, spec.line_height_mode);
+            let k = hash::mix_word_break(k, spec.word_break);
+            let k = hash::mix_wrap_trailing_spaces(k, spec.wrap_trailing_spaces);
+            let k = hash::mix_text_box_trim(k, spec.text_box_trim, spec.text_box_edge);
+            let k = hash::mix_font_extras(k, spec.word_spacing, spec.font_width, spec.font_synthesis);
             let k = hash::mix_language(k, spec.language);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });
@@ -411,7 +398,8 @@ impl TextSystem {
                 has_indented_blocks.then_some(spec.blocks),
             ),
             spec.line_layouts,
-        ) ^ if pretty { PRETTY_KEY_MASK } else { 0 };
+        ) ^ if pretty { PRETTY_KEY_MASK } else { 0 }
+            ^ if Self::balance_active(spec, max_width, align) { BALANCE_KEY_MASK } else { 0 };
         (sk, k)
     }
 
@@ -528,6 +516,7 @@ impl TextSystem {
         l
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn try_rebreak_cached(
         &mut self,
@@ -552,14 +541,25 @@ impl TextSystem {
             Pooled(bool, usize, usize),
         }
         // 1. Check plain single-line width-widening reuse and existing Stage-1 `Arc<ShapedParagraph>` via `shape_index`.
+        let balance = Self::balance_active(spec, max_width, align);
         let mut removed = None;
         let (shaped, mut l, source) = if let Some(&prev) = self.shape_index.get(&shape_key)
-            && let Some(entry) = self.layouts.get_mut(&prev)
+            && let Some((entry, intervals)) = self.layouts.get_mut_with_intervals(&prev)
         {
             if spec.redacted {
                 entry.value.redacted.set(true);
             }
-            if plain_single && entry.fits_single_line(max_width) {
+            if plain_single
+                && (entry.fits_single_line(max_width)
+                    || (!pretty
+                        && !balance
+                        && entry.value.alignment == Alignment::Start
+                        && max_width.is_some_and(|mw| {
+                            mw.is_finite()
+                                && mw > 0.0
+                                && intervals.is_some_and(|iv| iv.contains(prev, mw))
+                        })))
+            {
                 let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
                 entry.touch(g);
                 if max_width.is_some() {
@@ -581,7 +581,7 @@ impl TextSystem {
                     && spec.hanging_indent == crate::HangingIndent::None
                     && {
                         let min_key = hash::break_key(shape_key, Some(0.0), align, None, 0.0, crate::HangingIndent::None);
-                        prev == min_key || prev == (min_key ^ PRETTY_KEY_MASK)
+                        prev == min_key || prev == (min_key ^ PRETTY_KEY_MASK) || prev == (min_key ^ BALANCE_KEY_MASK)
                     }
             });
             let promoted_prev = entry.is_promoted() || entry.used != g;
@@ -659,8 +659,16 @@ impl TextSystem {
         if spec.redacted {
             target.redacted.set(true);
         }
+        // `split_moved_stage1` checked `old.cost >= l_base + s_cost` against pre-drop `l_base`;
+        // in-place re-break drops `Box<InlineGlyphStorage>` via `invalidate_inline_glyphs`, so
+        // exclude its bytes from `stage2_floor` to prevent a `+k * I` ratchet across resize+paint.
+        if let Source::Moved(_, _, stage2_floor, _, _) = &mut source {
+            *stage2_floor = stage2_floor.saturating_sub(target.inline_glyphs_heap_bytes());
+        }
         let eligible_for_rebreak = !fit
             && !pretty
+            && !balance
+            && spec.text_box_trim == crate::TextBoxTrim::None
             && !indented
             && !has_indented_blocks
             && spec.line_layouts.is_empty()
@@ -670,11 +678,18 @@ impl TextSystem {
             self.try_rebreak_incremental_same_commit(
                 g, shape_key, spec, scale, max_width, align, &shaped, target,
             )
+            .map(|r| (false, r))
+            .or_else(|| {
+                self.try_rebreak_append_same_commit(
+                    g, shape_key, spec, scale, max_width, align, &shaped, target,
+                )
+                .map(|r| (true, r))
+            })
         } else {
             None
         };
         if same_commit_rebreak.is_none() {
-            line_break::break_new(
+            line_break::break_new_with_trailing(
                 &mut self.engine_scratch,
                 target,
                 shaped,
@@ -689,17 +704,28 @@ impl TextSystem {
                 scale,
                 max_width,
                 spec.wrap_anywhere,
+                spec.wrap_trailing_spaces,
                 pretty,
                 no_wrap,
                 fit.then_some(-justify::BASE_EM * spec.style.size * scale),
                 align,
             );
+            if balance && let Some(width) = max_width {
+                line_break::apply_balance(&mut self.engine_scratch, target, spec, scale, width, indented, align);
+            }
+            if spec.text_box_trim != crate::TextBoxTrim::None {
+                line_metrics::apply_text_box_trim(target, spec.text_box_trim, spec.text_box_edge, spec.style.size * scale);
+            }
         } else {
             drop(shaped);
         }
         let new_id = crate::layout::id::stamp(&l);
-        if let Some((slot_idx, top2)) = same_commit_rebreak {
-            self.finish_same_commit_rebreak(slot_idx, key, new_id, top2);
+        if let Some((is_append, (slot_idx, top2))) = same_commit_rebreak {
+            if is_append {
+                self.finish_append_same_commit_rebreak(slot_idx, key, new_id, top2);
+            } else {
+                self.finish_same_commit_rebreak(slot_idx, key, new_id, top2);
+            }
         } else if let Some((old_key, Some(old_id))) = removed {
             self.rebind_moved_rebreak(old_key, old_id, key, new_id, eligible_for_rebreak);
         }
@@ -721,6 +747,9 @@ impl TextSystem {
             .with_owned_stage1(cap, owned_s1),
         };
         self.layouts.insert(key, entry);
+        if plain_single && !pretty && !balance && !spec.wrap_trailing_spaces && max_width.is_some_and(|w| w.is_finite() && w > 0.0) {
+            self.layouts.record_break_interval(key, &l, spec.content, spec.wrap_anywhere);
+        }
         self.layouts.prime_l1(key, g, &l);
         if max_width.is_some_and(|w| w > 0.0) || !matches!(source, Source::Pooled(..)) {
             self.shape_index.insert(shape_key, key);
@@ -729,11 +758,14 @@ impl TextSystem {
     }
 }
 
+pub(crate) mod append;
 mod cold;
 pub(crate) mod compose;
 pub(crate) mod incremental;
-mod min_content;
+pub(super) mod min_content;
 pub(crate) use cold::printable_ascii_fully_covered_rune;
+#[cfg(test)]
+pub(crate) use cold::take_plain_ascii_fast_hits;
 pub(crate) mod prepare;
 
 #[cfg(test)]

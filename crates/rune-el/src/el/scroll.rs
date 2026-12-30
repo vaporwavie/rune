@@ -13,6 +13,10 @@ impl El {
         x: rune_layout::prelude::Overflow,
         y: rune_layout::prelude::Overflow,
     ) {
+        let mut spec = spec;
+        if axes.y() && self.cold.maintain_visible.and_then(|m| m.threshold()).is_some() {
+            spec.stick_bottom = true;
+        }
         let cold = self.cold_mut();
         cold.scroll = Some(spec);
         cold.scroll_axes = axes;
@@ -78,10 +82,10 @@ impl El {
             e.viewport(spec, ScrollAxes::Both, rune_layout::prelude::Overflow::Scroll, rune_layout::prelude::Overflow::Scroll);
         };
         /// On a scroll viewport ([`El::scroll`], [`El::scroll_x`], or [`El::scroll_xy`]), configures
-        /// edge auto-scroll during an active in-app drag (see [`DragAutoScroll`]).
+        /// edge auto-scroll during an active in-app or external drag (see [`DragAutoScroll`]).
         ///
         /// By default every scroll viewport auto-scrolls while an in-app payload drag
-        /// ([`El::on_drag_payload`] / [`El::drag_payload`]) holds the pointer near its edges. Pass
+        /// ([`El::on_drag_payload`] / [`El::drag_payload`]) or external OS drag is near its edges. Pass
         /// [`DragAutoScroll::new`] to tune the edge zone and speed curve,
         /// [`DragAutoScroll::on_pointer_drag`] to also auto-scroll during held [`El::on_drag`] presses,
         /// or [`DragAutoScroll::disabled`] to turn edge auto-scroll off on this viewport.
@@ -126,17 +130,17 @@ impl El {
         /// [`Self::on_scroll_offset`] (`ScrollSource::Programmatic`).
         [fn(e)] stick_bottom_stop_at /
         /// [`El::stick_bottom_stop_at`] in place. Passing an empty `key` clears any prior guard.
-        set_stick_bottom_stop_at(key: impl Into<Rc<str>>, top_offset: f32) => {
-            let key: Rc<str> = key.into();
-            if key.is_empty() {
-                if e.cold.stick_bottom_stop.is_some() {
-                    e.cold_mut().stick_bottom_stop = None;
-                }
-            } else {
-                let top_offset = if top_offset.is_finite() && top_offset != 0.0 { top_offset } else { 0.0 };
-                e.cold_mut().stick_bottom_stop = Some((key, top_offset));
-            }
-        };
+        set_stick_bottom_stop_at(key: impl Into<Rc<str>>, top_offset: f32) => e.set_stick_bottom_stop_at_inner(key.into(), top_offset);
+    }
+    #[inline(never)] fn set_stick_bottom_stop_at_inner(&mut self, key: Rc<str>, top_offset: f32) {
+        if key.is_empty() {
+            if self.cold.stick_bottom_stop.is_some() { self.cold_mut().stick_bottom_stop = None; }
+        } else {
+            let top_offset = if top_offset.is_finite() && top_offset != 0.0 { top_offset } else { 0.0 };
+            self.cold_mut().stick_bottom_stop = Some((key, top_offset));
+        }
+    }
+    el_setter_pairs! {
         /// Opts a horizontal-only scroll viewport ([`El::scroll_x`]) into scrolling horizontally on an
         /// unconsumed, non-precise, purely vertical mouse wheel (`dx == 0`, `dy != 0`, `!precise`,
         /// without `Ctrl` or `Shift`). Defaults to `false` for Chromium parity.
@@ -167,10 +171,10 @@ impl El {
         /// both with `list`, or every wide markdown table, each keyed `scroll`) each take the wheel
         /// over their own bar. Nothing keyed `key` leaves the wheel as it was.
         #[cfg_attr(debug_assertions, track_caller)]
-        [fn(e)] wheel_scrolls / set_wheel_scrolls(key: impl Into<String>) => {
-            e.cold_mut().wheel_scrolls = Some(key.into().into_boxed_str());
-        };
+        [fn(e)] wheel_scrolls / set_wheel_scrolls(key: impl Into<String>) => e.set_wheel_scrolls_inner(key.into());
     }
+    #[inline(never)] fn set_wheel_scrolls_inner(&mut self, key: String) {
+        self.cold_mut().wheel_scrolls = Some(key.into_boxed_str()); }
 
     el_cold_setters! {
         /// On a scroll viewport, fade its edges with the content hidden under them, as `fade`
@@ -185,7 +189,13 @@ impl El {
         };
         /// On a scroll viewport, the space [`Tx::scroll_into_view`] leaves between a revealed row and
         /// the edge it scrolls to, like CSS `scroll-padding`. The content's own ends still stop flush.
+        /// For independent per-edge insets, use [`El::scroll_margin_sides`] or [`El::scroll_padding_sides`].
         [el(e)] scroll_margin(pts: f32) => e.cold_mut().scroll_edges.margin = pts.max(0.0);
+        /// On a scroll viewport, per-edge reveal insets `[top, right, bottom, left]` in points for
+        /// [`Tx::scroll_into_view`], focus reveals, and caret reveals. Shares storage with
+        /// [`El::scroll_padding_sides`] (CSS `scroll-padding`) and overrides [`El::scroll_margin`].
+        /// Negative and non-finite values clamp to `0.0`; the content's own ends still stop flush.
+        [el(e)] scroll_margin_sides(sides: [f32; 4]) => e.set_scroll_padding_sides(sides);
         /// On a vertical scroll viewport, keep the row at the top of the view where it is when a
         /// commit changes the content above it (rows inserted, removed, grown or reflowed by a new
         /// width), as CSS `overflow-anchor: auto` does in a browser. The anchor is the first
@@ -253,7 +263,7 @@ impl El {
     /// On a scroll viewport, called with whether it shows its bottom (within a point): once
     /// after its first layout, then only when that changes, never per frame. Pair with
     /// [`Tx::scroll_to_bottom`] for a "jump to latest" button.
-    pub fn on_at_bottom<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
+    #[inline] pub fn on_at_bottom<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
         self.on_at_bottom_if(move |s, at| {
             f(s, at);
             true
@@ -300,25 +310,25 @@ impl El {
 
     /// Like [`Self::on_at_bottom`], but a report that returns false does not rebuild the view.
     /// The first report after mounting can confirm state the app already drew.
-    pub fn on_at_bottom_if<S: 'static>(
+    #[inline] pub fn on_at_bottom_if<S: 'static>(
         self,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.set_on_at_bottom_inner(Rc::new(move |s, at| f(downcast::<S>(s), at)))
+        self.set_on_at_bottom_inner(super::handlers::zst_cache::cached_on_at_bottom::<S, _>(f))
     }
 
     /// On a row inside a growth stack, called once on the exact frame its `GrowTrack` finishes
     /// moving and its bottom feather clears to zero (never while climbing).
-    pub fn on_growth_settled<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+    #[inline] pub fn on_growth_settled<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_growth_settled_tx(move |s, _| f(s))
     }
 
     /// Like [`Self::on_growth_settled`], with `Tx` to schedule wakes or animations.
-    pub fn on_growth_settled_tx<S: 'static>(
+    #[inline] pub fn on_growth_settled_tx<S: 'static>(
         self,
         f: impl Fn(&mut S, &mut crate::Tx) + 'static,
     ) -> Self {
-        self.set_on_growth_settled_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.set_on_growth_settled_inner(super::handlers::zst_cache::cached_on_growth_settled::<S, _>(f))
     }
 
     /// On a scroll viewport, called with whether it stands more than its own height, and at
@@ -328,7 +338,7 @@ impl El {
     /// To compare strictly against a fixed point distance without clamping to the viewport's
     /// height (for example `120.0` points on an `800.0`-point viewport), use
     /// [`Self::on_scroll_tail_gap`] or [`Self::on_scroll_tail_gap_if`].
-    pub fn on_far_from_bottom<S: 'static>(
+    #[inline] pub fn on_far_from_bottom<S: 'static>(
         self,
         min: f32,
         f: impl Fn(&mut S, bool) + 'static,
@@ -343,7 +353,7 @@ impl El {
     /// keyed `frame` (a chat's pane, with a header and a dock over its scroll): far is more than
     /// the frame's height above the bottom, and at least `min`. The height is measured as it
     /// scrolls, so the view never reads it and a resize re-runs no view.
-    pub fn on_far_from_bottom_under<S: 'static>(
+    #[inline] pub fn on_far_from_bottom_under<S: 'static>(
         self,
         min: f32,
         frame: &str,
@@ -360,13 +370,13 @@ impl El {
     ///
     /// For a fixed point threshold that is not clamped to the viewport or frame height, use
     /// [`Self::on_scroll_tail_gap_if`].
-    pub fn on_far_from_bottom_if<S: 'static>(
+    #[inline] pub fn on_far_from_bottom_if<S: 'static>(
         self,
         min: f32,
         frame: Option<&str>,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.set_on_far_from_bottom_inner(min, frame, Rc::new(move |s, far| f(downcast::<S>(s), far)))
+        self.set_on_far_from_bottom_inner(min, frame, super::handlers::zst_cache::cached_on_far_from_bottom::<S, _>(f))
     }
 
     /// On a scroll viewport, called with whether its scroll offset stands strictly more than
@@ -377,7 +387,7 @@ impl El {
     /// Shares the viewport's bottom-distance observer slot with [`Self::on_far_from_bottom`] and
     /// its variants (the last call wins). Use [`Self::on_scroll_tail_gap_if`] to suppress view
     /// rebuilds when the callback reports no change.
-    pub fn on_scroll_tail_gap<S: 'static>(
+    #[inline] pub fn on_scroll_tail_gap<S: 'static>(
         self,
         margin: f32,
         f: impl Fn(&mut S, bool) + 'static,
@@ -418,18 +428,18 @@ impl El {
     /// # assert_eq!(rt.state.reports, [false, true]);
     /// # assert!(rt.state.show_jump);
     /// ```
-    pub fn on_scroll_tail_gap_if<S: 'static>(
+    #[inline] pub fn on_scroll_tail_gap_if<S: 'static>(
         self,
         margin: f32,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.set_on_scroll_tail_gap_inner(margin, Rc::new(move |s, far| f(downcast::<S>(s), far)))
+        self.set_on_scroll_tail_gap_inner(margin, super::handlers::zst_cache::cached_on_scroll_tail_gap::<S, _>(f))
     }
 
     /// On a scroll viewport, called with whether its vertical scroll offset stands strictly below
     /// `threshold` points from the top (`offset_y < threshold.max(0.0)`): once after its first
     /// layout, then only when that boolean changes, never per frame.
-    pub fn on_near_top<S: 'static>(
+    #[inline] pub fn on_near_top<S: 'static>(
         self,
         threshold: f32,
         f: impl Fn(&mut S, bool) + 'static,
@@ -443,12 +453,12 @@ impl El {
     /// Like [`Self::on_near_top`], but the callback returns whether its report changed the view.
     /// Returning `false` triggers zero view rebuilds (including on the initial report after mount).
     /// Negative and `NaN` thresholds clamp to `0.0`.
-    pub fn on_near_top_if<S: 'static>(
+    #[inline] pub fn on_near_top_if<S: 'static>(
         self,
         threshold: f32,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.set_on_near_top_inner(threshold, Rc::new(move |s, near| f(downcast::<S>(s), near)))
+        self.set_on_near_top_inner(threshold, super::handlers::zst_cache::cached_on_near_top::<S, _>(f))
     }
 
     /// On a scroll viewport, fade its top and bottom edges over `width` points (16–32 reads well),
@@ -537,7 +547,8 @@ impl ScrollSpec {
     /// Soft-keyboard dismissal policy on touch drags (`El::keyboard_dismiss_mode`).
     #[doc(hidden)] pub keyboard_dismiss: KeyboardDismissMode,
     /// Packed bitmask: bits `0..=1` allow bounce when content fits (`bit 0 = X`, `bit 1 = Y`,
-    /// `El::always_bounce*`); bits `4..=6` store the allowed drag-to-scroll `PointerKind` mask
+    /// `El::always_bounce*`); bit `2` keeps direct touch momentum/rebound under Reduce Motion
+    /// (`El::scroll_keep_under_reduced_motion`); bits `4..=6` store the allowed drag-to-scroll `PointerKind` mask
     /// XOR'd with `DRAG_KINDS_DEFAULT` (`Touch`) so `0` remains the default
     /// (`El::scroll_drag_pointer_kinds`, `El::scroll_mouse_drag`).
     #[doc(hidden)] pub always_bounce: u8,
@@ -554,6 +565,8 @@ impl ScrollEdges {
     #[doc(hidden)] pub const ALWAYS_BOUNCE_Y: u8 = 1 << 1;
     /// Both axes bitmask for `always_bounce`.
     #[doc(hidden)] pub const ALWAYS_BOUNCE_BOTH: u8 = Self::ALWAYS_BOUNCE_X | Self::ALWAYS_BOUNCE_Y;
+    /// Bit in `always_bounce` keeping direct touch coast/rebound under Reduce Motion.
+    #[doc(hidden)] pub const KEEP_UNDER_REDUCED_MOTION: u8 = 1 << 2;
     /// Mouse bit for scroll-drag pointer kinds (`El::scroll_drag_pointer_kinds`, `El::scroll_mouse_drag`).
     #[doc(hidden)] pub const DRAG_KIND_MOUSE: u8 = 1 << 0;
     /// Touch bit for scroll-drag pointer kinds (enabled by default).
@@ -594,6 +607,12 @@ impl ScrollEdges {
     #[doc(hidden)] pub const fn always_bounce(&self, horizontal: bool) -> bool {
         let bit = if horizontal { Self::ALWAYS_BOUNCE_X } else { Self::ALWAYS_BOUNCE_Y };
         (self.always_bounce & bit) != 0
+    }
+
+    /// Whether direct touch coast, rebound, and snap flings remain active under Reduce Motion.
+    #[inline]
+    #[doc(hidden)] pub const fn keep_under_reduced_motion(&self) -> bool {
+        (self.always_bounce & Self::KEEP_UNDER_REDUCED_MOTION) != 0
     }
 
     #[inline]
@@ -659,8 +678,24 @@ mod drag_pointer_kinds;
 mod keyboard_dismiss;
 pub use keyboard_dismiss::KeyboardDismissMode;
 
+mod maintain;
+pub use maintain::MaintainVisibleContentPosition;
+
+mod offset_chain;
+mod focus_reveal;
+pub use focus_reveal::FocusReveal;
+
+mod key;
+pub use key::KeyScroll;
+
 mod overscroll;
 pub use overscroll::OverscrollBehavior;
+
+mod physics;
+pub use physics::{
+    HostMomentum, HostTrackpadScrollPhysics, ScrollMotion, ScrollPhysics, ScrollPhysicsBounds,
+    SharedScrollPhysics, TouchScrollPhysics, TrackpadScrollPhysics, WebTrackpadScrollPhysics,
+};
 
 mod snap;
 pub use snap::*;

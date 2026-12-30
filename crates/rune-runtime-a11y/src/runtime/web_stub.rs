@@ -1,5 +1,5 @@
-//! Thin compile-time stub for `runtime::web` on native builds compiled without `headless`
-//! (and therefore without `devtools`, `tooling`, or `hot`).
+//! Thin compile-time stub for `runtime::web` on native builds compiled without
+//! `static-html-snapshot` or `headless` (and therefore without `devtools`, `tooling`, or `hot`).
 //!
 //! Keeps `RuntimeCore` and `Runtime` signatures, static HTML snapshot types, and root-offset
 //! geometry helpers intact while skipping the browser DOM accessibility mirror, page-band
@@ -16,7 +16,6 @@ pub mod a11y {
     pub trait WebA11yCoreExt {
         #[cfg(feature = "json")]
         fn a11y_json(&self) -> String;
-        fn subtree_end(&self, root: usize) -> usize;
     }
 
     impl WebA11yCoreExt for RuntimeCore {
@@ -25,12 +24,6 @@ pub mod a11y {
         #[inline]
         fn a11y_json(&self) -> String {
             String::from("[]")
-        }
-
-        /// One-past-the-end index of `root`'s contiguous pre-order subtree.
-        #[inline]
-        fn subtree_end(&self, root: usize) -> usize {
-            self.tree.subtree_end(root) + 1
         }
     }
 }
@@ -66,7 +59,7 @@ pub mod export {
             &self,
             _opts: StaticHtmlOptions,
         ) -> Result<StaticHtmlSnapshot, StaticHtmlError> {
-            Err(StaticHtmlError::Empty)
+            Err(StaticHtmlError::FeatureDisabled)
         }
     }
 }

@@ -9,11 +9,11 @@ use std::process::Command;
 
 use crate::CliError;
 use crate::args::error_fmt;
-use crate::bundle::archive::{hash_file, non_symlink_metadata};
+use crate::bundle::archive::hash_file;
 use crate::bundle::config::{ResolvedBundleConfig, resolve_bundle_config};
 use crate::bundle::{
     AppImageArgs, AppImageRuntimeReceipt, BundleArch, BundleArgs, BundleArtifact, BundleFormat,
-    BundleOutcome, BundleReceipt, BundleTargetOs, CommandSpec, linux, macos, windows,
+    BundleOutcome, BundleReceipt, BundleTargetOs, CommandSpec, MsixArgs, linux, macos, windows,
 };
 use crate::cargo_program;
 
@@ -26,6 +26,15 @@ pub fn run(args: &BundleArgs) -> Result<(), CliError> {
 pub fn run_with_appimage(
     args: &BundleArgs,
     appimage_args: &AppImageArgs,
+) -> Result<(), CliError> {
+    run_with_extras(args, appimage_args, &MsixArgs::default())
+}
+
+/// CLI entry point for `rune bundle` with optional sidecar [`AppImageArgs`] and [`MsixArgs`].
+pub fn run_with_extras(
+    args: &BundleArgs,
+    appimage_args: &AppImageArgs,
+    msix_args: &MsixArgs,
 ) -> Result<(), CliError> {
     let cwd = env::current_dir()
         .map_err(|err| error_fmt(format_args!("failed to read current directory: {err}")))?;
@@ -43,7 +52,12 @@ pub fn run_with_appimage(
         linux::AppImageOptions::default()
     };
     let host_os = BundleTargetOs::current().unwrap_or(BundleTargetOs::Linux);
-    let outcome = execute_bundle_for_host_with_options(&cfg, host_os, &appimage_opts)?;
+    let outcome = execute_bundle_for_host_with_extras(
+        &cfg,
+        host_os,
+        &appimage_opts,
+        msix_args.appinstaller_url.as_deref(),
+    )?;
     let receipt = &outcome.receipt;
 
     if cfg.json {
@@ -67,6 +81,15 @@ pub fn run_with_appimage(
                 None => String::new(),
             };
             println!("  [runtime  ] {}{info}", rt.path.display());
+        }
+        if cfg.target_os == BundleTargetOs::Windows
+            && cfg.formats.contains(&BundleFormat::Msix)
+            && msix_args.appinstaller_url.is_some()
+        {
+            println!(
+                "  [installer] {}",
+                windows::planned_appinstaller_path(&cfg).display()
+            );
         }
         if !cfg.dry_run {
             println!("  [receipt  ] {}", receipt_path(&cfg).display());
@@ -146,8 +169,24 @@ pub fn execute_bundle_for_host_with_options(
     host_os: BundleTargetOs,
     appimage_opts: &linux::AppImageOptions,
 ) -> Result<BundleOutcome, CliError> {
+    execute_bundle_for_host_with_extras(cfg, host_os, appimage_opts, None)
+}
+
+/// Executes packaging with an explicit `host_os`, [`linux::AppImageOptions`], and optional
+/// Windows `--appinstaller-url`.
+pub fn execute_bundle_for_host_with_extras(
+    cfg: &ResolvedBundleConfig,
+    host_os: BundleTargetOs,
+    appimage_opts: &linux::AppImageOptions,
+    appinstaller_url: Option<&str>,
+) -> Result<BundleOutcome, CliError> {
     if cfg.dry_run {
-        return build_dry_run_receipt(cfg, host_os, appimage_opts);
+        return build_dry_run_receipt(cfg, host_os, appimage_opts, appinstaller_url);
+    }
+
+    if cfg.target_os == BundleTargetOs::MacOs && cfg.privileged_updater.is_some() {
+        let mode = macos::resolve_sign_mode(cfg, host_os)?;
+        crate::bundle::privileged_updater::validate_signing_gate(cfg, mode.as_ref())?;
     }
 
     let binary = resolve_or_build_binary(cfg)?;
@@ -160,11 +199,14 @@ pub fn execute_bundle_for_host_with_options(
 
     let (raw_artifacts, signed, notarized) = match cfg.target_os {
         BundleTargetOs::MacOs => {
-            let res = macos::package_macos(cfg, &binary, host_os)?;
+            let helper_bin =
+                crate::bundle::privileged_updater::resolve_or_build_helper_binary(cfg, &binary)?;
+            let res = macos::package_macos_with_helper(cfg, &binary, helper_bin.as_deref(), host_os)?;
             (res.artifacts, res.signed, res.notarized)
         }
         BundleTargetOs::Windows => {
-            let res = windows::package_windows(cfg, &binary, host_os)?;
+            let res =
+                windows::package_windows_with_options(cfg, &binary, host_os, appinstaller_url)?;
             (res.artifacts, res.signed, false)
         }
         BundleTargetOs::Linux => {
@@ -227,11 +269,13 @@ fn build_dry_run_receipt(
     cfg: &ResolvedBundleConfig,
     host_os: BundleTargetOs,
     appimage_opts: &linux::AppImageOptions,
+    appinstaller_url: Option<&str>,
 ) -> Result<BundleOutcome, CliError> {
     let mut appimage_runtime = None;
     let (signed, notarized) = match cfg.target_os {
         BundleTargetOs::MacOs => {
             let mode = macos::resolve_sign_mode(cfg, host_os)?;
+            crate::bundle::privileged_updater::validate_signing_gate(cfg, mode.as_ref())?;
             if cfg.notarize {
                 macos::resolve_notary_auth(&cfg.env)?;
             }
@@ -239,6 +283,11 @@ fn build_dry_run_receipt(
         }
         BundleTargetOs::Windows => {
             let method = windows::resolve_windows_sign_method(cfg)?;
+            if cfg.formats.contains(&BundleFormat::Msix)
+                && let Some(url) = appinstaller_url
+            {
+                windows::validate_appinstaller_url(url)?;
+            }
             (method.is_some(), false)
         }
         BundleTargetOs::Linux => {
@@ -308,10 +357,13 @@ fn resolve_or_build_binary(cfg: &ResolvedBundleConfig) -> Result<PathBuf, CliErr
     let spec = build_cargo_build_command(cfg);
     run_command_spec(&spec, "cargo build")?;
 
-    let target_root = cfg
-        .target_dir
-        .clone()
-        .unwrap_or_else(|| cfg.workspace_root.join("target"));
+    let cwd = env::current_dir().ok();
+    let target_root = crate::bundle::workspace::resolve_cargo_target_dir(
+        cfg.target_dir.as_deref(),
+        cfg.manifest_path.as_deref(),
+        &cfg.workspace_root,
+        cwd.as_deref(),
+    );
     let profile = if cfg.debug { "debug" } else { "release" };
     let exe_name = match cfg.target_os {
         BundleTargetOs::Windows if !cfg.bin.to_ascii_lowercase().ends_with(".exe") => {
@@ -364,18 +416,10 @@ fn measure_artifact(
 
 pub(super) fn dir_byte_size(root: &Path) -> Result<u64, CliError> {
     let mut total = 0u64;
-    for entry in fs::read_dir(root)
-        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", root.display())))?
-    {
-        let entry = entry.map_err(|err| error_fmt(format_args!("failed to read dir entry: {err}")))?;
-        let path = entry.path();
-        let meta = non_symlink_metadata(&path)?;
-        if meta.is_dir() {
-            total = total.saturating_add(dir_byte_size(&path)?);
-        } else {
-            total = total.saturating_add(meta.len());
-        }
-    }
+    crate::fs_safe::walk_dir_non_reparse_files(root, |_path, meta| {
+        total = total.saturating_add(meta.len());
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
     Ok(total)
 }
 

@@ -103,67 +103,130 @@ impl TextEdit {
         base_style: rune_core::tok::TextStyle,
         style: RichStyle,
     ) -> (Vec<Span>, Vec<(u32, u32, Option<Color>)>, Vec<Link>, Vec<Block>) {
+        self.rich_display_specs_inner(base_style, style, true, None)
+    }
+
+    /// Like [`Self::rich_display_specs`], but returns an empty `Vec<Block>` when every display
+    /// line is [`Block::Paragraph`], skipping dense `vec![Block::Paragraph; line_count]`
+    /// allocation when callers treat an empty slice as all-paragraph. When `code_ranges` is
+    /// `Some`, `Mark::Code` omits its paint-only `Span::bg` overhang and appends merged display
+    /// byte ranges so callers can render them as `SpanBox`es instead.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn rich_display_specs_for_el(
+        &self,
+        base_style: rune_core::tok::TextStyle,
+        style: RichStyle,
+        code_ranges: Option<&mut Vec<(u32, u32)>>,
+    ) -> (Vec<Span>, Vec<(u32, u32, Option<Color>)>, Vec<Link>, Vec<Block>) {
+        self.rich_display_specs_inner(base_style, style, false, code_ranges)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn rich_display_specs_inner(
+        &self,
+        base_style: rune_core::tok::TextStyle,
+        style: RichStyle,
+        dense_blocks: bool,
+        mut code_ranges: Option<&mut Vec<(u32, u32)>>,
+    ) -> (Vec<Span>, Vec<(u32, u32, Option<Color>)>, Vec<Link>, Vec<Block>) {
         if self.secure {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
+        let has_blocks = !self.blocks.is_empty();
+        let has_marks = !self.marks.is_empty();
+        let preedit = self.preedit();
+        if !has_blocks && !dense_blocks && !has_marks && preedit.is_none() {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+        let has_transforms = self.has_display_transforms();
         let mut spans: Vec<Span> = Vec::new();
         let mut strikes: Vec<(u32, u32, Option<Color>)> = Vec::new();
         let mut links: Vec<Link> = Vec::new();
 
         // Compute display blocks per `\n`-separated line of `display().0`, and emit block-level
         // spans (`Block::Heading` size/bold and `Block::Code` mono) BEFORE inline marks so inline
-        // marks layer cleanly on top. Borrow `&self.text` directly when no IME preedit is active.
+        // marks layer cleanly on top. Borrow `&self.text` directly when no transform or preedit is
+        // active, and skip building `display()` when neither blocks nor transformed preedit
+        // offsets are needed.
         let spliced: String;
         let (disp_text, preedit_range): (&str, Option<(usize, usize)>) =
-            if self.has_display_transforms() || self.preedit().is_some() {
-                let (text, pre) = self.display();
-                spliced = text;
-                (&spliced, pre)
+            if has_blocks || dense_blocks {
+                if has_transforms || preedit.is_some() {
+                    let (text, pre) = self.display();
+                    spliced = text;
+                    (&spliced, pre)
+                } else {
+                    (&self.text, None)
+                }
+            } else if let Some((p, _)) = preedit {
+                if has_transforms {
+                    ("", self.display().1)
+                } else {
+                    let (a, _) = self.range();
+                    ("", Some((a, a + p.len())))
+                }
             } else {
-                (&self.text, None)
+                ("", None)
             };
-        let map = self.display_map_cow();
-        let display_blocks = self.display_blocks(disp_text, preedit_range, &map);
-        let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
-        let push_block_span = |line_idx: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
-            if start >= end {
-                return;
+        let map = (has_marks || (has_blocks && has_transforms)).then(|| self.display_map_cow());
+        let display_blocks = if has_blocks {
+            let blocks = self.display_blocks(disp_text, preedit_range, map.as_deref());
+            let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
+            let push_block_span =
+                |line_idx: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
+                    if start >= end {
+                        return;
+                    }
+                    match blocks.get(line_idx).copied().unwrap_or(Block::Paragraph) {
+                        Block::Code => spans.push(Span {
+                            start: start as u32,
+                            end: end as u32,
+                            mono: true,
+                            color: style.code_fg,
+                            ..Span::default()
+                        }),
+                        blk @ Block::Heading(_) => spans.push(Span {
+                            start: start as u32,
+                            end: end as u32,
+                            weight: Some(bold_weight),
+                            size: blk.heading_size(base_style.size),
+                            ..Span::default()
+                        }),
+                        _ => {}
+                    }
+                };
+            let mut line_start = 0usize;
+            let mut line_idx = 0usize;
+            for (i, b) in disp_text.bytes().enumerate() {
+                if b == b'\n' {
+                    push_block_span(line_idx, line_start, i, &mut spans);
+                    line_start = i + 1;
+                    line_idx += 1;
+                }
             }
-            match display_blocks.get(line_idx).copied().unwrap_or(Block::Paragraph) {
-                Block::Code => spans.push(Span {
-                    start: start as u32,
-                    end: end as u32,
-                    mono: true,
-                    color: style.code_fg,
-                    ..Span::default()
-                }),
-                blk @ Block::Heading(_) => spans.push(Span {
-                    start: start as u32,
-                    end: end as u32,
-                    weight: Some(bold_weight),
-                    size: blk.heading_size(base_style.size),
-                    ..Span::default()
-                }),
-                _ => {}
+            push_block_span(line_idx, line_start, disp_text.len(), &mut spans);
+            if !dense_blocks && blocks.iter().all(|&b| b == Block::Paragraph) {
+                Vec::new()
+            } else {
+                blocks
             }
+        } else if dense_blocks {
+            vec![Block::Paragraph; 1 + count_newlines(disp_text.as_bytes())]
+        } else {
+            Vec::new()
         };
-        let mut line_start = 0usize;
-        let mut line_idx = 0usize;
-        for (i, b) in disp_text.bytes().enumerate() {
-            if b == b'\n' {
-                push_block_span(line_idx, line_start, i, &mut spans);
-                line_start = i + 1;
-                line_idx += 1;
-            }
+        if !has_marks && preedit_range.is_none() {
+            return (spans, strikes, links, display_blocks);
         }
-        push_block_span(line_idx, line_start, disp_text.len(), &mut spans);
 
         let push_mark_span = |r_start: u32,
                               r_end: u32,
                               mark: &Mark,
                               spans: &mut Vec<Span>,
                               strikes: &mut Vec<(u32, u32, Option<Color>)>,
-                              links: &mut Vec<Link>| {
+                              links: &mut Vec<Link>,
+                              code_ranges: Option<&mut Vec<(u32, u32)>>| {
             if r_start >= r_end {
                 return;
             }
@@ -196,13 +259,19 @@ impl TextEdit {
                     strikes.push((r_start, r_end, None));
                 }
                 Mark::Code => {
+                    let (bg, bg_pad) = if let Some(out) = code_ranges {
+                        out.push((r_start, r_end));
+                        (None, 0.0)
+                    } else {
+                        (Some(style.code_bg), 2.0)
+                    };
                     spans.push(Span {
                         start: r_start,
                         end: r_end,
                         mono: true,
                         color: style.code_fg,
-                        bg: Some(style.code_bg),
-                        bg_pad: 2.0,
+                        bg,
+                        bg_pad,
                         ..Span::default()
                     });
                 }
@@ -233,15 +302,19 @@ impl TextEdit {
 
         // Emit non-link marks (including `Mark::Color`) before `Mark::Link` so link colour
         // and underline always win over an overlapping `Mark::Color`.
-        for m in self.marks.iter().filter(|m| !matches!(m.mark, Mark::Link(_))) {
-            Self::for_each_display_range(&self.text, &map, m.start, m.end, |ds, de| {
-                push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links);
-            });
-        }
-        for m in self.marks.iter().filter(|m| matches!(m.mark, Mark::Link(_))) {
-            Self::for_each_display_range(&self.text, &map, m.start, m.end, |ds, de| {
-                push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links);
-            });
+        if has_marks
+            && let Some(map) = map.as_deref()
+        {
+            for m in self.marks.iter().filter(|m| !matches!(m.mark, Mark::Link(_))) {
+                Self::for_each_display_range(&self.text, map, m.start, m.end, |ds, de| {
+                    push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links, code_ranges.as_deref_mut());
+                });
+            }
+            for m in self.marks.iter().filter(|m| matches!(m.mark, Mark::Link(_))) {
+                Self::for_each_display_range(&self.text, map, m.start, m.end, |ds, de| {
+                    push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links, None);
+                });
+            }
         }
 
         // If IME preedit is active, style the preedit range with any pending typing style or the
@@ -260,11 +333,20 @@ impl TextEdit {
                 self.active_marks()
             };
             for m in active.iter().filter(|m| !m.is_pill() && !matches!(m, Mark::Link(_))) {
-                push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
+                push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links, code_ranges.as_deref_mut());
             }
             for m in active.iter().filter(|m| matches!(m, Mark::Link(_))) {
-                push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
+                push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links, None);
             }
+        }
+
+        if let Some(ranges) = code_ranges
+            && ranges.len() > 1
+        {
+            ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+            ranges.dedup_by(|next, prev| {
+                if next.0 <= prev.1 { prev.1 = prev.1.max(next.1); true } else { false }
+            });
         }
 
         (spans, strikes, links, display_blocks)
@@ -360,13 +442,21 @@ impl TextEdit {
         &self,
         disp_text: &str,
         preedit_range: Option<(usize, usize)>,
-        map: &DisplayMap,
+        map: Option<&DisplayMap>,
     ) -> Vec<Block> {
         let line_count = 1 + count_newlines(disp_text.as_bytes());
         if self.blocks.is_empty() {
             return vec![Block::Paragraph; line_count];
         }
         if self.has_display_transforms() {
+            let fallback;
+            let map: &DisplayMap = match map {
+                Some(m) => m,
+                None => {
+                    fallback = self.display_map_cow();
+                    fallback.as_ref()
+                }
+            };
             let (a, b) = self.range();
             let pre_merge = preedit_range.map(|_| {
                 let line_a = self.line_of_byte(a);

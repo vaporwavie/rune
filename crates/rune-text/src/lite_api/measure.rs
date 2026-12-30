@@ -14,7 +14,7 @@ use super::system::TextSystem;
 #[cfg(feature = "text-system-core")]
 fn with_engine<R>(f: impl FnOnce(&mut crate::system_text::SystemTextEngine) -> R) -> Option<R> {
     use std::cell::RefCell;
-    thread_local! {
+    rune_core::tls::thread_local! {
         static ENGINE: RefCell<Option<Option<crate::system_text::SystemTextEngine>>> =
             const { RefCell::new(None) };
     }
@@ -142,6 +142,176 @@ pub fn measure_styled(
     measure_with(text, spans, style, max_width, options)
 }
 
+#[derive(Clone, Debug)]
+pub struct MeasuredLayout {
+    size: (f32, f32),
+    lines: Vec<MeasuredLineMetrics>,
+    text_len: usize,
+}
+
+impl MeasuredLayout {
+    #[inline]
+    pub fn size(&self) -> (f32, f32) {
+        self.size
+    }
+
+    pub fn lines(&self) -> Vec<MeasuredLineMetrics> {
+        self.lines.clone()
+    }
+
+    pub fn caret(&self, _byte: usize, _affinity: rune_core::Affinity, width: f32) -> [f32; 4] {
+        [0.0, 0.0, width.max(0.0), self.size.1]
+    }
+
+    pub fn hit(&self, _x: f32, _y: f32) -> (usize, rune_core::Affinity) {
+        (0, rune_core::Affinity::Downstream)
+    }
+
+    pub fn line_edge(
+        &self,
+        _byte: usize,
+        _affinity: rune_core::Affinity,
+        end: bool,
+    ) -> (usize, rune_core::Affinity) {
+        (
+            if end { self.text_len } else { 0 },
+            rune_core::Affinity::Downstream,
+        )
+    }
+
+    pub fn move_line(
+        &self,
+        _byte: usize,
+        _affinity: rune_core::Affinity,
+        _down: bool,
+        _goal_x: Option<f32>,
+    ) -> Option<(usize, rune_core::Affinity, f32)> {
+        None
+    }
+
+    pub fn visual_line(&self, _byte: usize, _affinity: rune_core::Affinity) -> (usize, usize) {
+        (0, 1)
+    }
+
+    pub fn range_boxes(&self, range: Range<usize>) -> Vec<([f32; 4], f32)> {
+        let a = range.start.min(self.text_len);
+        let b = range.end.min(self.text_len);
+        if a >= b {
+            return Vec::new();
+        }
+        vec![([0.0, 0.0, self.size.0, self.size.1], self.size.1 * 0.8)]
+    }
+
+    #[inline]
+    pub fn is_rtl(&self) -> bool {
+        false
+    }
+
+    pub fn move_visually(
+        &self,
+        _byte: usize,
+        _affinity: rune_core::Affinity,
+        _right: bool,
+        _word: bool,
+    ) -> Option<(usize, rune_core::Affinity)> {
+        None
+    }
+
+    pub fn glyph_runs(&self) -> impl Iterator<Item = MeasuredGlyphRun<'_>> + '_ {
+        std::iter::empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeasuredGlyph {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub advance: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredGlyphRun<'a> {
+    font: &'a crate::FontBlob,
+}
+
+impl<'a> MeasuredGlyphRun<'a> {
+    #[inline]
+    pub fn line(self) -> usize { 0 }
+    #[inline]
+    pub fn font(self) -> &'a crate::FontBlob { self.font }
+    #[inline]
+    pub fn font_data(self) -> &'a [u8] { &[] }
+    #[inline]
+    pub fn font_index(self) -> u32 { 0 }
+    #[inline]
+    pub fn font_size(self) -> f32 { 0.0 }
+    #[inline]
+    pub fn normalized_coords(self) -> &'a [i16] { &[] }
+    #[inline]
+    pub fn text_range(self) -> Range<usize> { 0..0 }
+    #[inline]
+    pub fn offset(self) -> f32 { 0.0 }
+    #[inline]
+    pub fn baseline(self) -> f32 { 0.0 }
+    #[inline]
+    pub fn advance(self) -> f32 { 0.0 }
+    #[inline]
+    pub fn is_rtl(self) -> bool { false }
+    #[inline]
+    pub fn glyphs(self) -> impl Iterator<Item = MeasuredGlyph> + 'a {
+        std::iter::empty()
+    }
+}
+
+pub fn layout(
+    text: &str,
+    spans: &[Span],
+    style: TextStyle,
+    max_width: Option<f32>,
+) -> MeasuredLayout {
+    layout_with(text, spans, style, max_width, RichLayoutOptions::default())
+}
+
+pub fn layout_with(
+    text: &str,
+    spans: &[Span],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> MeasuredLayout {
+    layout_styled(text, spans, &[], style, max_width, options)
+}
+
+pub fn layout_styled(
+    text: &str,
+    spans: &[Span],
+    span_styles: &[SpanStyle],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> MeasuredLayout {
+    layout_styled_no_wrap(text, spans, span_styles, &[], style, max_width, options)
+}
+
+pub fn layout_styled_no_wrap(
+    text: &str,
+    spans: &[Span],
+    span_styles: &[SpanStyle],
+    _no_wrap_ranges: &[Range<usize>],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> MeasuredLayout {
+    let size = measure_styled(text, spans, span_styles, style, max_width, options);
+    let lines = measure_line_metrics_styled(text, spans, style, max_width, options);
+    MeasuredLayout {
+        size,
+        lines,
+        text_len: text.len(),
+    }
+}
+
 pub fn measure_inline(
     text: &str,
     spans: &[Span],
@@ -180,6 +350,43 @@ pub fn content_widths_styled(
     options: RichLayoutOptions,
 ) -> (f32, f32) {
     content_widths_with(text, spans, style, options)
+}
+
+#[doc(hidden)]
+pub struct ContentWidthsBatch<'a>(std::marker::PhantomData<&'a ()>);
+
+impl ContentWidthsBatch<'_> {
+    pub fn content_widths(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        style: TextStyle,
+        options: RichLayoutOptions,
+    ) -> (f32, f32) {
+        content_widths_styled(text, spans, span_styles, style, options)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn content_widths_padded_ascii_code(
+        &mut self,
+        _text: &str,
+        _style: TextStyle,
+        _pad_size: Option<f32>,
+        _pad_letter_spacing: Option<f32>,
+        _code_weight: Option<f32>,
+        _code_size: Option<f32>,
+        _code_features: &[([u8; 4], u16)],
+        _options: RichLayoutOptions,
+    ) -> Option<(f32, f32)> {
+        None
+    }
+}
+
+#[doc(hidden)]
+pub fn with_content_widths<R>(f: impl FnOnce(&mut ContentWidthsBatch<'_>) -> R) -> R {
+    let mut batch = ContentWidthsBatch(std::marker::PhantomData);
+    f(&mut batch)
 }
 
 pub fn measure_line_metrics(text: &str, style: TextStyle, max_width: Option<f32>) -> Vec<MeasuredLineMetrics> {
@@ -289,6 +496,10 @@ pub fn active_measurer() -> Option<Rc<dyn TextMeasurer>> { None }
 pub fn lend<R>(_text: &mut TextSystem, f: impl FnOnce() -> R) -> R { f() }
 #[doc(hidden)]
 pub fn font_epoch() -> u64 { 0 }
+#[doc(hidden)]
+pub fn metrics_invalidation_epoch() -> Option<u64> { Some(0) }
+#[doc(hidden)]
+pub fn metrics_scope_stamp() -> Option<(u64, u64)> { Some((0, 0)) }
 pub fn metrics_stamp() -> Option<(u64, u64)> { Some((0, 0)) }
 
 pub struct FamiliesGuard;

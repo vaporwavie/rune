@@ -9,6 +9,7 @@ use crate::shape::Shape;
 
 mod cold;
 pub use cold::{VisualCold, VisualRare};
+#[doc(hidden)] pub use cold::VisualRareExtra;
 
 /// Default element-local perspective distance in logical points when `El::perspective` is
 /// unset, non-positive, or non-finite.
@@ -160,7 +161,6 @@ pub struct Visual {
 }
 
 impl Visual {
-    #[inline]
     #[doc(hidden)] pub fn cold_mut(&mut self) -> &mut VisualCold {
         &mut self.cold
     }
@@ -251,6 +251,24 @@ impl Visual {
     #[inline]
     #[doc(hidden)] pub fn blend_mode(&self) -> crate::blend_mode::BlendMode {
         self.cold.get().map_or(crate::blend_mode::BlendMode::Normal, |c| c.blend_mode)
+    }
+
+    /// Composite [`LayerFilter`](crate::LayerFilter) configured via [`El::layer_filter`](crate::El::layer_filter).
+    #[inline]
+    #[doc(hidden)] pub fn layer_filter(&self) -> crate::LayerFilter {
+        self.cold.rare_get().map_or(crate::LayerFilter::Linear, |r| r.layer_filter)
+    }
+
+    /// Whether this element opts into mip-chain generation ([`El::layer_mips`](crate::El::layer_mips), default `false`).
+    #[inline]
+    #[doc(hidden)] pub fn layer_mips(&self) -> bool {
+        self.cold.rare_get().is_some_and(|r| r.layer_mips)
+    }
+
+    /// Whether this element explicitly isolates its subtree offscreen ([`El::layer_isolated`](crate::El::layer_isolated), default `false`).
+    #[inline]
+    #[doc(hidden)] pub fn layer_isolated(&self) -> bool {
+        self.cold.rare_get().is_some_and(|r| r.layer_isolated)
     }
 
     /// Resolves the composed 5×4 sRGB colour matrix for this element (`own` applied first, then
@@ -449,6 +467,13 @@ impl Visual {
             .map(|c| c.perspective)
             .filter(|&d| d.is_finite() && d > 0.0)
             .unwrap_or(DEFAULT_PERSPECTIVE_PT)
+    }
+
+    /// Explicit perspective vanishing point (`El::perspective_origin`) in normalized element-size
+    /// units, or `None` when unset (meaning perspective follows [`El::origin`]).
+    #[inline]
+    #[doc(hidden)] pub fn perspective_origin(&self) -> Option<[f32; 2]> {
+        self.cold.rare_extra_get().and_then(|e| e.perspective_origin)
     }
 
     /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`,

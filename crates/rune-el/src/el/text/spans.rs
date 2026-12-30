@@ -11,9 +11,10 @@ impl El {
     pub fn spans(mut self, spans: impl Into<Vec<Span>>) -> Self {
         let spans = spans.into();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decorations = SharedSpans::from_vec(spans);
+            inp.decorations = SharedSpans::from_vec(spans); inp.decorations_with_preedit = false;
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             t.spans = SharedSpans::from_vec(crate::el::pills::with_pill_colors(&spans, &t.cold.pills));
         }
         self
@@ -22,9 +23,10 @@ impl El {
     /// with no inline pills.
     pub fn spans_shared(mut self, spans: Rc<[Span]>) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decorations = SharedSpans::from_shared(spans);
+            inp.decorations = SharedSpans::from_shared(spans); inp.decorations_with_preedit = false;
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             if t.cold.pills.is_empty() && spans_already_flat(&spans) {
                 t.spans = SharedSpans::from_shared(spans);
             } else {
@@ -80,6 +82,7 @@ impl El {
         } else if let Some(t) = &mut self.text
             && !t.redacted
         {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let canon = crate::text::CaseSource::canonicalize_concealed(&t.content, ranges);
             if canon.is_empty() {
                 if let Some(cold) = t.cold.get_mut_if_some()
@@ -127,6 +130,7 @@ impl El {
         } else if let Some(t) = &mut self.text
             && !t.redacted
         {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let len = t.content.len();
             let s = t.content.floor_char_boundary(range.start.min(len));
             let e = t.content.floor_char_boundary(range.end.min(len));
@@ -191,6 +195,7 @@ impl El {
         } else if let Some(t) = &mut self.text
             && !t.redacted
         {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let canon = crate::text::CaseSource::canonicalize_replacements(&t.content, list);
             if canon.is_empty() {
                 if let Some(cold) = t.cold.get_mut_if_some()
@@ -215,6 +220,7 @@ impl El {
     /// on each line; selection is painted over the chip and below the glyphs.
     pub fn span_ring(mut self, start: usize, end: usize, color: Color, width: f32) -> Self {
         if let Some(t) = &mut self.text && start < end && width > 0.0 && width.is_finite() {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             t.cold.rings.push((start as u32, end as u32, color, width));
         }
         self
@@ -223,8 +229,16 @@ impl El {
     /// default), as a stylesheet's `border-radius` on one kind of span: a diff's changed words
     /// at 3, say, while inline code keeps 4.
     pub fn span_radius(mut self, radius: f32) -> Self {
-        if let Some(t) = &mut self.text && radius.is_finite() {
-            t.cold.span_radius = radius.max(0.0);
+        if radius.is_finite() {
+            let next = if radius > 0.0 { radius } else { 0.0 };
+            if self
+                .text
+                .as_deref()
+                .is_some_and(|t| t.cold.span_radius.to_bits() != next.to_bits())
+                && let Some(t) = &mut self.text
+            {
+                t.cold.span_radius = next;
+            }
         }
         self
     }
@@ -235,15 +249,18 @@ impl El {
         }
         self
     }
-    /// Draws bytes `range` of a [`text`](crate::text()) or [`rich`] element inside a
-    /// padded [`SpanBox`](crate::SpanBox) with its own layout-affecting horizontal padding,
-    /// per-corner radii, and optional inset border.
+    /// Draws bytes `range` of a [`text`](crate::text()), [`rich`], or [`text_input`] element
+    /// inside a padded [`SpanBox`](crate::SpanBox) with its own layout-affecting horizontal
+    /// padding, per-corner radii, and optional inset border.
     ///
     /// Unlike [`Span::bg`], `SpanBox` padding reserves horizontal room in the line so adjacent
     /// inline chips (such as a search filter's `from:` key and `ada` value) meet without
     /// overlapping, and distinct adjacent ranges are never merged. UTF-8 byte offsets, selection
     /// and copy remain unchanged. Ranges are authored UTF-8 bytes on char boundaries; empty,
-    /// out-of-range, or overlapping ones are skipped. Ignored on [`text_input`] fields.
+    /// out-of-range, or overlapping ones are skipped. On a [`text_input`], byte offsets are
+    /// relative to `edit.text`, map across display transforms and any active IME preedit, and are
+    /// omitted while masked (use [`El::inline_code_box`] to style [`Mark::Code`](crate::Mark::Code)
+    /// ranges directly without restating them).
     ///
     /// ```no_run
     /// # use rune::{Color, SpanBox, text};
@@ -268,23 +285,21 @@ impl El {
         mut self,
         boxes: &mut dyn Iterator<Item = (std::ops::Range<usize>, crate::text::SpanBox)>,
     ) -> Self {
-        if self.cold.input.is_some() {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if insert_valid_span_boxes(&inp.edit.text, &mut inp.decoration_span_boxes, boxes) {
+                self.sync_input_rich();
+            }
             return self;
         }
         let Some(t) = &mut self.text else { return self };
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         for (r, style) in boxes {
-            let ok = r.start < r.end
-                && r.end <= t.content.len()
-                && t.content.is_char_boundary(r.start)
-                && t.content.is_char_boundary(r.end)
-                && style.has_effect();
+            if !valid_span_box(&t.content, &r, style) { continue; }
             let (start, end) = (r.start as u32, r.end as u32);
-            if !ok || t.cold.span_boxes.iter().any(|b| b.start < end && start < b.end) {
-                continue;
+            if let Some(at) = crate::el::pills::disjoint_insert_at(&t.cold.span_boxes, start, end, |b| (b.start, b.end)) {
+                crate::el::pills::insert_at(&mut t.cold.span_boxes, at, crate::text::SpanBoxRun { start, end, style });
+                t.clear_shape();
             }
-            let at = t.cold.span_boxes.partition_point(|b| b.start < start);
-            t.cold.span_boxes.insert(at, crate::text::SpanBoxRun { start, end, style });
-            t.clear_shape();
         }
         self
     }
@@ -324,7 +339,10 @@ impl El {
                 self.sync_input_rich();
             }
         } else if let Some(t) = &mut self.text {
-            ranges.for_each(|range| text(&mut t.cold).push(range));
+            ranges.for_each(|range| {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
+                text(&mut t.cold).push(range);
+            });
         }
         self
     }
@@ -406,6 +424,7 @@ impl El {
             inp.decoration_lines.push(decoration);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             t.cold.text_decorations.push(decoration);
         }
         self
@@ -420,17 +439,23 @@ impl El {
                 self.sync_input_rich();
             }
         } else if let Some(t) = &mut self.text {
-            t.cold.text_decorations.extend(decorations.into_iter().filter(|d| d.start < d.end));
+            let mut iter = decorations.into_iter().filter(|d| d.start < d.end);
+            if let Some(first) = iter.next() {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
+                let target = &mut t.cold.text_decorations;
+                target.push(first);
+                target.extend(iter);
+            }
         }
         self
     }
-    /// A paint-only [`TextHighlight`](crate::TextHighlight) over bytes of the text, or a collapsed
-    /// caret marker ([`TextHighlight::caret`](crate::TextHighlight::caret)).
+    /// A [`TextHighlight`](crate::TextHighlight) over bytes of the text, or a collapsed caret
+    /// marker ([`TextHighlight::caret`](crate::TextHighlight::caret)).
     ///
-    /// Drawn from the shaped layout's glyph or cursor boxes without splitting runs, so adding,
-    /// moving or clearing highlights never reshapes text or shifts line breaks. On a
-    /// [`text_input`], byte offsets are relative to `edit.text` and shift across concealed ranges
-    /// and any active IME preedit.
+    /// Drawn from shaped glyph or cursor boxes without reshaping text or shifting line breaks.
+    /// Paint-only by default; call [`TextHighlight::mark`](crate::TextHighlight::mark) to expose
+    /// it to assistive technologies. On a [`text_input`], byte offsets are relative to `edit.text`
+    /// and shift across concealed ranges and any active IME preedit.
     pub fn text_highlight(mut self, highlight: crate::text::TextHighlight) -> Self {
         if highlight.start >= highlight.end && !highlight.is_caret() {
             return self;
@@ -439,11 +464,12 @@ impl El {
             inp.highlights.push(highlight);
             self.sync_input_highlights();
         } else if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             t.cold.highlights.push(highlight);
         }
         self
     }
-    /// Paint-only [`TextHighlight`](crate::TextHighlight)s over bytes of the text (see [`El::text_highlight`]).
+    /// [`TextHighlight`](crate::TextHighlight)s over bytes of the text (see [`El::text_highlight`]).
     pub fn text_highlights(mut self, highlights: impl IntoIterator<Item = crate::text::TextHighlight>) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             let before = inp.highlights.len();
@@ -452,7 +478,13 @@ impl El {
                 self.sync_input_highlights();
             }
         } else if let Some(t) = &mut self.text {
-            t.cold.highlights.extend(highlights.into_iter().filter(|h| h.start < h.end || h.is_caret()));
+            let mut iter = highlights.into_iter().filter(|h| h.start < h.end || h.is_caret());
+            if let Some(first) = iter.next() {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
+                let target = &mut t.cold.highlights;
+                target.push(first);
+                target.extend(iter);
+            }
         }
         self
     }
@@ -491,6 +523,7 @@ impl El {
         } else if let Some(t) = &mut self.text {
             for f in fills {
                 if f.is_visible() {
+                    crate::el::TextSpec::ensure_unsealed_isolates(t);
                     t.cold.line_fills.push(f);
                 }
             }
@@ -628,6 +661,7 @@ impl El {
             return self;
         }
         let Some(t) = &mut self.text else { return self };
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         let len = t.content.len();
         let mut added = false;
         for s in styles {
@@ -666,7 +700,8 @@ impl El {
             inp.rich_style = style;
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
-            t.cold.rich_style = Some(style);
+            let next = (style != crate::edit::RichStyle::default()).then_some(style);
+            if t.cold.rich_style != next { t.cold.rich_style = next; }
         }
         self
     }
@@ -675,7 +710,11 @@ impl El {
             inp.code_block_style = f(inp.code_block_style);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
-            t.cold.code_block_style = f(t.cold.code_block_style);
+            let cur = t.cold.code_block_style;
+            let next = f(cur);
+            if cur != next {
+                t.cold.code_block_style = next;
+            }
         }
         self
     }
@@ -710,5 +749,86 @@ impl El {
     /// line numbers and code text. Pass [`Color::TRANSPARENT`] to hide the divider.
     pub fn code_gutter_divider(self, color: Color) -> Self {
         self.update_code_block_style(|s| s.gutter_divider(color))
+    }
+    /// Draw [`Mark::Code`](crate::Mark::Code) ranges inside a rich [`text_input`] with a padded
+    /// [`SpanBox`](crate::SpanBox) instead of the default paint-only 2 pt background overhang.
+    ///
+    /// Horizontal padding reserves layout room so neighbouring text, wrapping, caret placement,
+    /// selection, and hit-testing follow the box while the text stays editable. When `style` has
+    /// no fill set, [`RichStyle::code_bg`](crate::RichStyle::code_bg) is used (pass
+    /// `.bg(Color::TRANSPARENT)` for no fill). Explicit [`El::span_box`] ranges win on overlap.
+    pub fn inline_code_box(mut self, style: crate::text::SpanBox) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut())
+            && inp.inline_code_box != Some(style)
+        {
+            inp.inline_code_box = Some(style);
+            self.sync_input_rich();
+        }
+        self
+    }
+}
+
+#[inline]
+fn valid_span_box(text: &str, r: &std::ops::Range<usize>, style: crate::text::SpanBox) -> bool {
+    r.start < r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end) && style.has_effect()
+}
+
+fn insert_valid_span_boxes(
+    text: &str,
+    dst: &mut Vec<crate::text::SpanBoxRun>,
+    boxes: &mut dyn Iterator<Item = (std::ops::Range<usize>, crate::text::SpanBox)>,
+) -> bool {
+    let mut added = false;
+    for (r, style) in boxes {
+        if !valid_span_box(text, &r, style) { continue; }
+        let (start, end) = (r.start as u32, r.end as u32);
+        if let Some(at) = crate::el::pills::disjoint_insert_at(dst, start, end, |b| (b.start, b.end)) {
+            crate::el::pills::insert_at(dst, at, crate::text::SpanBoxRun { start, end, style });
+            added = true;
+        }
+    }
+    added
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::SpanBox;
+
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+
+    #[test]
+    fn span_boxes_sorted_reverse_touching_and_first_writer_wins() {
+        let a = SpanBox::new().bg(RED);
+        let b = SpanBox::new().bg(GREEN);
+        let c = SpanBox::new().bg(BLUE);
+
+        let mut el = crate::el::text("0123456789")
+            .span_box(0..3, a)
+            .span_box(3..6, b)
+            .span_box(6..9, c)
+            .span_box(2..2, c)
+            .span_box(0..99, c)
+            .span_box(9..10, SpanBox::new());
+        el.text.as_mut().unwrap().key_shape(1.0);
+        let keyed = el.text.as_deref().unwrap().shape();
+        assert!(keyed.is_some());
+
+        let el = el.span_boxes([(0..3, c), (2..4, c), (4..5, c), (5..7, a), (1..8, a)]);
+        let spec = el.text.as_deref().unwrap();
+        let got: Vec<(u32, u32, SpanBox)> =
+            spec.cold.span_boxes.iter().map(|r| (r.start, r.end, r.style)).collect();
+        assert_eq!(got, [(0, 3, a), (3, 6, b), (6, 9, c)]);
+        assert_eq!(spec.shape(), keyed);
+
+        let rev = crate::el::text("0123456789").span_boxes([(6..9, c), (0..3, a), (3..6, b)]);
+        let rev_got: Vec<(u32, u32, SpanBox)> =
+            rev.text.as_deref().unwrap().cold.span_boxes.iter().map(|r| (r.start, r.end, r.style)).collect();
+        assert_eq!(rev_got, [(0, 3, a), (3, 6, b), (6, 9, c)]);
+
+        let bad = crate::el::text("abc").span_boxes([(1..1, a), (0..9, a), (0..2, SpanBox::new())]);
+        assert!(bad.text.as_deref().unwrap().cold.get().is_none());
     }
 }

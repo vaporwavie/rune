@@ -48,6 +48,7 @@ pub fn region_with(id: impl IntoMemoKey, inputs: impl Hash, build: impl FnOnce()
     })
 }
 
+#[inline(never)]
 #[cfg_attr(debug_assertions, track_caller)]
 fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut() -> El) -> El {
     #[cfg(not(debug_assertions))]
@@ -67,6 +68,7 @@ fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut()
             // memo_inner keys the cached root; compare the fresh tree with that same key.
             let fresh = {
                 let _verify = Verification::enter();
+                let _probe = super::verify::enter_probe(check);
                 build().key(check)
             };
             let (mut a, mut b) = (Vec::new(), Vec::new());
@@ -91,7 +93,7 @@ fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut()
 }
 
 #[cfg(debug_assertions)]
-thread_local! {
+rune_core::tls::thread_local! {
     static REGION_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 

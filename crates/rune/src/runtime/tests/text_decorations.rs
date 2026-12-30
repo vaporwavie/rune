@@ -6,7 +6,7 @@ use super::*;
 use crate::color::Color;
 use crate::el::{TextCold, TextSpec, col, rich, text, text_input};
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{Instance, KIND_DASHED, KIND_RECT, NO_CLIP};
+use crate::render::{Instance, NO_CLIP};
 use crate::text::DecoPattern;
 use crate::{
     DecorationLine, DecorationStyle, Direction, Env, Ime, Link, LinkPaint, Span, TextCase,
@@ -35,7 +35,7 @@ fn render_cpu_instances(instances: &[Instance], rt: &Runtime<()>, w: u32, h: u32
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -88,16 +88,16 @@ fn dotted_dashed_and_wavy_emit_one_quad_and_render_distinct_cpu_pixels() {
     rt.frame(0.0);
 
     let dotted: Vec<_> = rt.instances.iter()
-        .filter(|q| q.params[1] == KIND_DASHED && q.uv[3] == DecoPattern::DOTTED && approx_color(&q.fill, RED))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Dashed) && q.uv[3] == DecoPattern::DOTTED && approx_color(&q.fill, RED))
         .collect();
     let dashed: Vec<_> = rt.instances.iter()
-        .filter(|q| q.params[1] == KIND_DASHED && q.uv[3] == DecoPattern::DASHED && approx_color(&q.fill, GREEN))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Dashed) && q.uv[3] == DecoPattern::DASHED && approx_color(&q.fill, GREEN))
         .collect();
     let wavy: Vec<_> = rt.instances.iter()
-        .filter(|q| q.params[1] == KIND_DASHED && q.uv[3] == DecoPattern::WAVY && approx_color(&q.fill, BLUE))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Dashed) && q.uv[3] == DecoPattern::WAVY && approx_color(&q.fill, BLUE))
         .collect();
     let solid_and_double: Vec<_> = rt.instances.iter()
-        .filter(|q| q.params[1] == KIND_RECT && approx_color(&q.fill, AMBER))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, AMBER))
         .collect();
 
     assert_eq!(dotted.len(), 1, "dotted emits 1 quad");
@@ -177,7 +177,7 @@ fn styled_decorations_never_reshape_text_and_trigger_epoch_and_live_check() {
     rt.frame(0.0);
     let shaped_base = rt.text.shaped;
     let node_epoch = |rt: &Runtime<State>| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("diag")).unwrap().epoch
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("diag")).unwrap().epoch
     };
     let ep0 = node_epoch(&rt);
     #[cfg(debug_assertions)]
@@ -192,14 +192,14 @@ fn styled_decorations_never_reshape_text_and_trigger_epoch_and_live_check() {
     assert!(print0.first_difference(&rt.core().view_print()).is_some());
 
     // Shifting offset downward moves the quad down without reshaping.
-    let y_before = rt.instances.iter().find(|q| q.params[1] == KIND_DASHED).unwrap().rect[1];
+    let y_before = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Dashed)).unwrap().rect[1];
     rt.update(|s, _| {
         s.thickness = 2.5;
         s.offset = 3.0;
     });
     rt.frame(0.032);
     assert_eq!(rt.text.shaped, shaped_base, "updating thickness/offset must not reshape text");
-    let inst_after = rt.instances.iter().find(|q| q.params[1] == KIND_DASHED).unwrap();
+    let inst_after = rt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Dashed)).unwrap();
     assert!((inst_after.params[0] - 2.5).abs() < 1e-3);
     assert!((inst_after.rect[1] - (y_before + 3.0)).abs() <= 1.0);
 }
@@ -221,7 +221,7 @@ fn push_spelling_marker_emits_single_quad_at_hidpi_and_paints_pixels() {
     );
     assert_eq!(out.len(), 1, "spelling marker must emit exactly 1 instance, got {}", out.len());
     let inst = out[0];
-    assert_eq!(inst.params[1], KIND_DASHED);
+    assert_eq!(inst.kind(), Some(crate::render::Kind::Dashed));
     let want_mode = if cfg!(target_os = "macos") { DecoPattern::DOTTED } else { DecoPattern::WAVY };
     assert_eq!(inst.uv[3], want_mode);
 
@@ -265,7 +265,7 @@ fn text_input_styled_decorations_remap_ime_secure_case_isolate_paragraphs_and_li
     rt.frame(0.0);
 
     let decos_of = |rt: &Runtime<App>| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap()
             .text().unwrap().cold.text_decorations.clone()
     };
     assert_eq!(decos_of(&rt), vec![deco]);
@@ -295,7 +295,7 @@ fn text_input_styled_decorations_remap_ime_secure_case_isolate_paragraphs_and_li
     });
     rt.frame(0.0);
     assert!(decos_of(&rt).is_empty());
-    assert!(!rt.instances.iter().any(|q| q.params[1] == KIND_DASHED));
+    assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Dashed)));
 
     // dir_by_paragraph clips styled decorations onto each paragraph.
     let bidi = "english\nمرحبا";
@@ -323,11 +323,11 @@ fn text_input_styled_decorations_remap_ime_secure_case_isolate_paragraphs_and_li
     }
     let mut lrt = Runtime::new((), link_view, (200.0, 60.0), Env::new(true, 1.0));
     lrt.frame(0.0);
-    let wave = *lrt.instances.iter().find(|q| q.params[1] == KIND_DASHED && approx_color(&q.fill, BLUE)).unwrap();
+    let wave = *lrt.instances.iter().find(|q| q.kind() == Some(crate::render::Kind::Dashed) && approx_color(&q.fill, BLUE)).unwrap();
     lrt.pointer_move(wave.rect[0] + wave.rect[2] * 0.5, wave.rect[1] - 6.0);
     lrt.frame(0.0);
-    assert!(lrt.instances.iter().any(|q| q.params[1] == KIND_RECT && approx_color(&q.fill, AMBER)));
-    assert!(lrt.instances.iter().any(|q| q.params[1] == KIND_DASHED && approx_color(&q.fill, BLUE)));
+    assert!(lrt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, AMBER)));
+    assert!(lrt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Dashed) && approx_color(&q.fill, BLUE)));
 }
 
 #[test]
@@ -367,9 +367,257 @@ fn styled_strikethrough_copies_as_s_tag_and_exports_css_text_decoration() {
     assert!(line_html.contains("text-decoration-style:wavy;"), "{line_html}");
     assert!(line_html.contains("text-decoration-thickness:1.5px;"), "{line_html}");
     assert!(line_html.contains("text-underline-offset:2px"), "{line_html}");
+    assert!(line_html.contains("text-decoration-skip-ink:none"), "{line_html}");
 
     // Smoke-check full-frame CPU render does not fail with mixed solid/wavy/dashed quads.
     let px = render_cpu(&rt, 300, 100);
     assert!(px.iter().skip(3).step_by(4).any(|&a| a > 0));
     assert_eq!(DecorationLine::default(), DecorationLine::Underline);
+}
+
+#[test]
+fn link_paint_decoration_replaces_and_clears_resting_without_rebuild() {
+    struct S {
+        builds: std::cell::Cell<usize>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        col().padding(8.0).child(
+            rich("alpha beta gamma", vec![Span::new(6, 10).underline(GREEN)])
+                .font(TextStyle::new(14.0, 400.0).lh(22.0))
+                .color(Color::WHITE)
+                .text_decoration(TextDecoration::underline(0..5).dotted().skip_ink(false).color(BLUE))
+                .text_decoration(TextDecoration::underline(11..16).dotted().skip_ink(false).color(BLUE))
+                .link(
+                    Link::new(0..5, "a").hover(
+                        // Own range (99..100) is ignored; the link's 0..5 range is used.
+                        LinkPaint::new().decoration(TextDecoration::underline(99..100).solid().color(AMBER)),
+                    ),
+                )
+                .link(Link::new(6..10, "b").hover(LinkPaint::new().no_decoration())),
+        )
+    }
+    let mut rt = Runtime::new(S { builds: std::cell::Cell::new(0) }, view, (320.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let builds_after_init = rt.state.builds.get();
+    assert_eq!(builds_after_init, 1);
+
+    let count_blue_dotted = |rt: &Runtime<S>| {
+        rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Dashed) && approx_color(&q.fill, BLUE)).count()
+    };
+    let has_rect = |rt: &Runtime<S>, c: Color| {
+        rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, c))
+    };
+
+    assert_eq!(count_blue_dotted(&rt), 2, "both resting dotted underlines paint at rest");
+    assert!(has_rect(&rt, GREEN), "resting Span::underline paints at rest");
+    assert!(!has_rect(&rt, AMBER), "hover solid underline hidden at rest");
+
+    // Hover link "a": dotted underline on 0..5 becomes solid AMBER; 11..16 stays dotted.
+    let (ax, ay) = rt.find("a").expect("link a");
+    rt.pointer_move(ax, ay);
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "hover must not rebuild");
+    assert_eq!(count_blue_dotted(&rt), 1, "hovered link's resting dotted underline is replaced");
+    assert!(has_rect(&rt, AMBER), "hovered link paints solid replacement underline");
+    assert!(has_rect(&rt, GREEN), "sibling Span::underline stays intact");
+
+    // Hover link "b": no_decoration() removes its resting Span::underline without rebuilding.
+    let (bx, by) = rt.find("b").expect("link b");
+    rt.pointer_move(bx, by);
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "switching hover must not rebuild");
+    assert_eq!(count_blue_dotted(&rt), 2, "link a's dotted underline returns");
+    assert!(!has_rect(&rt, AMBER), "link a's hover underline clears");
+    assert!(!has_rect(&rt, GREEN), "no_decoration removes resting Span::underline");
+
+    // Leave: resting decorations return without rebuilding.
+    rt.pointer_leave();
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "pointer leave must not rebuild");
+    assert!(has_rect(&rt, GREEN), "resting Span::underline returns on leave");
+}
+
+#[test]
+fn link_paint_underline_matches_skip_ink_and_custom_offset_thickness() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().padding(8.0).gap(8.0)
+            .child(
+                rich("aa g aa", vec![Span::new(0, 7).underline(GREEN)])
+                    .font(TextStyle::new(24.0, 400.0).lh(36.0))
+                    .color(Color::WHITE)
+                    .link(Link::new(0..7, "same").hover(LinkPaint::new().underline(AMBER))),
+            )
+            .child(
+                text("aa g aa")
+                    .font(TextStyle::new(24.0, 400.0).lh(36.0))
+                    .color(Color::WHITE)
+                    .link(
+                        Link::new(0..7, "custom").hover(
+                            LinkPaint::new()
+                                .underline(RED)
+                                .underline_offset(5.0)
+                                .underline_thickness(3.0)
+                                .underline_skip_ink(false),
+                        ),
+                    ),
+            )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let rects = |rt: &Runtime<()>, c: Color| -> Vec<[f32; 4]> {
+        rt.instances
+            .iter()
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, c))
+            .map(|q| q.rect)
+            .collect()
+    };
+    let rest = rects(&rt, GREEN);
+    assert!(rest.len() >= 2, "resting Span::underline should skip 'g', got {rest:?}");
+
+    let (sx, sy) = rt.find("same").expect("link same");
+    rt.pointer_move(sx, sy);
+    rt.frame(0.0);
+    assert!(rects(&rt, GREEN).is_empty(), "hover must recolor every resting skip-ink segment");
+    assert_eq!(rects(&rt, AMBER), rest, "hover underline must match resting geometry identically");
+
+    let (cx, cy) = rt.find("custom").expect("link custom");
+    rt.pointer_move(cx, cy);
+    rt.frame(0.0);
+    let custom = rects(&rt, RED);
+    assert_eq!(custom.len(), 1, "underline_skip_ink(false) keeps hover line whole");
+    assert!((custom[0][3] - 3.0).abs() < 1e-3, "custom thickness 3pt, got {}", custom[0][3]);
+}
+
+#[test]
+fn span_hover_paints_strikethrough_without_link_or_rebuild() {
+    struct S {
+        builds: std::cell::Cell<usize>,
+        parent_presses: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        col()
+            .size(300.0, 80.0)
+            .padding(8.0)
+            .on_press(|s: &mut S| s.parent_presses += 1)
+            .child(
+                text("alpha beta")
+                    .font(TextStyle::new(14.0, 400.0).lh(22.0))
+                    .color(Color::WHITE)
+                    .span_hover(
+                        0..5,
+                        LinkPaint::new().decoration(TextDecoration::strikethrough(0..0).color(RED)),
+                    ),
+            )
+    }
+    let mut rt = Runtime::new(
+        S { builds: std::cell::Cell::new(0), parent_presses: 0 },
+        view,
+        (300.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let builds_after_init = rt.state.builds.get();
+    let has_red = |rt: &Runtime<S>| {
+        rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, RED))
+    };
+    assert!(!has_red(&rt), "strikethrough hidden at rest");
+
+    let text_i = rt.core().tree.walk_nodes().find(|(_, n)| n.text().is_some()).expect("text node").0;
+    assert!(!rt.core().tree.node(text_i).focus.enabled, "span_hover must not add a Tab stop");
+    let rect = rt.core().drawn_box(text_i);
+    let boxes = rt.core().span_boxes(rt.core().tree.node(text_i), rect, 1.0, [(0, 5), (6, 10)]);
+    let a = boxes.iter().find(|(k, _)| *k == 0).expect("alpha box").1;
+    let b = boxes.iter().find(|(k, _)| *k == 1).expect("beta box").1;
+    let (ax, ay) = ((a[0] + a[2]) * 0.5, (a[1] + a[3]) * 0.5);
+    let (bx, by) = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
+
+    // Hover "alpha": strikethrough appears with no rebuild and without becoming a hovered link.
+    rt.pointer_move(ax, ay);
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "span_hover enter must not rebuild");
+    assert_eq!(rt.core().hovered_link(), None, "span_hover is not a link");
+    assert!(has_red(&rt), "strikethrough paints while hovered");
+
+    // Move to "beta": strikethrough clears with no rebuild.
+    rt.pointer_move(bx, by);
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "span_hover leave must not rebuild");
+    assert!(!has_red(&rt), "strikethrough clears outside hovered range");
+
+    // Primary press over "alpha" still reaches the parent container.
+    rt.pointer_move(ax, ay);
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.0);
+    assert_eq!(rt.state.parent_presses, 1, "span_hover must let primary presses pass through");
+}
+
+#[test]
+fn wrapped_link_underline_trims_trailing_space_at_rest_and_on_hover() {
+    // Descender-free words so skip-ink keeps one underline rect per wrapped line.
+    const WORDS: &str = "the tall name of a link that runs across a few lines";
+    const WIDTH: f32 = 150.0;
+
+    fn font() -> TextStyle {
+        TextStyle::new(14.0, 400.0).lh(20.0)
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(400.0, 400.0).child(
+            rich(WORDS, vec![Span::new(0, WORDS.len()).underline(BLUE)])
+                .font(font())
+                .w(WIDTH)
+                .link(
+                    Link::new(0..WORDS.len(), "https://example.com")
+                        .hover(LinkPaint::new().underline(AMBER)),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let layout = rt.text.layout_rich(WORDS, &[], font(), 1.0, Some(WIDTH));
+    assert!(layout.len() >= 3, "expected wrapped link across >= 3 lines");
+    let expected: Vec<f32> = layout
+        .lines()
+        .map(|l| {
+            let m = l.metrics();
+            if matches!(l.break_reason(), crate::text::BreakReason::Regular | crate::text::BreakReason::Emergency) {
+                assert!(m.hanging_advance > 1.0, "expected hanging trailing space on wrapped line");
+                m.advance - m.hanging_advance
+            } else {
+                m.advance
+            }
+        })
+        .collect();
+
+    let rects_of = |rt: &Runtime<()>, color: Color| -> Vec<[f32; 4]> {
+        let mut v: Vec<[f32; 4]> = rt
+            .instances
+            .iter()
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, color))
+            .map(|q| q.rect)
+            .collect();
+        v.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        v
+    };
+
+    let rest = rects_of(&rt, BLUE);
+    assert_eq!(rest.len(), expected.len(), "rest underlines: {rest:?}");
+    for (r, &want) in rest.iter().zip(&expected) {
+        assert!((r[2] - want).abs() <= 1.0, "rest width {} vs expected {want}", r[2]);
+    }
+
+    // Hover the first line: LinkPaint::underline recolors in place and stays trimmed.
+    rt.pointer_move(rest[0][0] + 10.0, rest[0][1] - 6.0);
+    rt.frame(0.0);
+    assert!(rects_of(&rt, BLUE).is_empty(), "resting underlines must be recolored in place on hover");
+    let hovered = rects_of(&rt, AMBER);
+    assert_eq!(hovered.len(), expected.len(), "hovered underlines: {hovered:?}");
+    for (r, &want) in hovered.iter().zip(&expected) {
+        assert!((r[2] - want).abs() <= 1.0, "hovered width {} vs expected {want}", r[2]);
+    }
 }

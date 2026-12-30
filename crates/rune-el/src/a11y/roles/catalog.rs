@@ -103,11 +103,10 @@ impl RoleSpec {
     }
 }
 
-/// Every known Rune role and its metadata.
-///
-/// `el::rare::RoleTag` indexes directly into this table (with frequent roles at the front), and
-/// `index`, `spec`, and `intern_role` look up into a compile-time hash table derived from it.
-#[doc(hidden)] pub const ROLES: &[RoleSpec] = &[
+pub(super) const ROLES_LEN: usize = 90;
+
+/// Compile-time source of [`ROLES`] for `const fn` table generation inside `roles.rs`.
+pub(super) const ROLES_DATA: [RoleSpec; ROLES_LEN] = [
     RoleSpec::new("group", AkRole::Group),
     RoleSpec::role("text", Role::Label),
     RoleSpec::new("button", AkRole::Button)
@@ -127,7 +126,7 @@ impl RoleSpec {
     RoleSpec::role("tab", Role::Tab).control(),
     RoleSpec::role("region", Role::Region).container("section"),
     RoleSpec::role("alert", Role::Alert).live(LiveRegion::Assertive),
-    RoleSpec::role("mark", Role::Label),
+    RoleSpec::role("mark", Role::Mark).aria_container(),
     RoleSpec::role("switch", Role::Switch).control(),
     RoleSpec::role("link", Role::Link).control(),
     RoleSpec::role("menuitem", Role::MenuItem).control(),
@@ -200,4 +199,15 @@ impl RoleSpec {
     RoleSpec::role("definition", Role::Definition).container("dd"),
     RoleSpec::new("sidebar-grip", AkRole::Separator),
     RoleSpec::new("presentation", AkRole::Omit),
+    RoleSpec::role("application", Role::Application).aria_container(),
+    RoleSpec::role("pane", Role::Pane),
+    RoleSpec::role("root_web_area", Role::RootWebArea),
 ];
+
+static ROLES_TABLE: [RoleSpec; ROLES_LEN] = ROLES_DATA;
+
+/// Every known Rune role and its metadata.
+///
+/// `el::rare::RoleTag` indexes directly into this table (with frequent roles at the front), and
+/// `index`, `spec`, and `intern_role` look up into a compile-time hash table derived from it.
+#[doc(hidden)] pub const ROLES: &[RoleSpec] = &ROLES_TABLE;

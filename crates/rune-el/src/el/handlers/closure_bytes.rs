@@ -272,6 +272,7 @@ impl HandlersRare {
     fn split_closure_heap_bytes_dedup(&self, seen: &mut HashSet<usize>) -> (usize, usize, usize) {
         let (mut sealed_bytes, mut sealed_count) = (0usize, 0usize);
         count_opt_rc(&self.on_a11y_action, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_a11y_text_action, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_magic_tap, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_window_focus, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_spellcheck_languages, seen, &mut sealed_bytes, &mut sealed_count);
@@ -282,6 +283,8 @@ impl HandlersRare {
         count_opt_rc(&self.menu_shortcut, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.menu_shortcut_fallback, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_any_press, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_press_within, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_layout_bounds, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.pointer_lock, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_drag, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.drag_out, seen, &mut sealed_bytes, &mut sealed_count);
@@ -300,6 +303,8 @@ impl HandlersRare {
         count_opt_rc(&self.on_unmount, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_scroll_offset, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_scroll_offset_tx, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_scroll_end, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_scroll_end_tx, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.selection_copy, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.selection_copy_html, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_selection_change, seen, &mut sealed_bytes, &mut sealed_count);
@@ -375,6 +380,7 @@ impl HandlersRare {
             add_opt_rc(&d.on_drop, seen, &mut unsealed_bytes);
             add_opt_rc(&d.on_drop_handles, seen, &mut unsealed_bytes);
             add_opt_rc(&d.on_drop_text, seen, &mut unsealed_bytes);
+            add_opt_rc(&d.on_drop_offer, seen, &mut unsealed_bytes);
             add_opt_rc(&d.accepts, seen, &mut unsealed_bytes);
             add_opt_rc(&d.accepts_drag, seen, &mut unsealed_bytes);
             add_opt_rc(&d.feedback, seen, &mut unsealed_bytes);

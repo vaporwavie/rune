@@ -507,9 +507,11 @@ fn android_choreographer_pacing_prefers_mailbox_without_tearing_fallback() {
 
 #[test]
 fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
-    use super::{can_offload_present, can_offload_surface_present};
+    use super::{can_offload_present, can_offload_present_with, can_offload_surface_present};
 
     assert!(can_offload_present(rune_gpu::Backend::Vulkan, true, false));
+    assert!(can_offload_present_with(rune_gpu::Backend::Vulkan, true, false, false));
+    assert!(!can_offload_present_with(rune_gpu::Backend::Vulkan, true, false, true), "RUNE_SYNC_PRESENT forces inline submit/present on Android");
     assert!(!can_offload_present(rune_gpu::Backend::Gl, true, false), "GLES stays inline to avoid EGL thread-context contention");
     assert!(!can_offload_present(rune_gpu::Backend::Vulkan, false, false), "non-plain submits with pending video waits stay inline");
     assert!(!can_offload_present(rune_gpu::Backend::Vulkan, true, true), "lost GPU devices stay inline");
@@ -525,35 +527,41 @@ fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
 }
 
 #[test]
-fn android_choreographer_lag_anchors_frame_target_within_bounds() {
-    use super::{MAX_CHOREOGRAPHER_LAG_NANOS, MAX_CHOREOGRAPHER_LEAD_NANOS, frame_target_from_lag_nanos};
-    use std::time::Duration;
-
-    let base = crate::time::now();
-    let now = base + Duration::from_secs(1);
-
-    assert_eq!(frame_target_from_lag_nanos(now, 0), None);
-    assert_eq!(
-        frame_target_from_lag_nanos(now, 1_500_000),
-        Some(now - Duration::from_nanos(1_500_000)),
-    );
-    assert_eq!(
-        frame_target_from_lag_nanos(now, MAX_CHOREOGRAPHER_LAG_NANOS),
-        Some(now - Duration::from_nanos(MAX_CHOREOGRAPHER_LAG_NANOS as u64)),
-    );
-    assert_eq!(frame_target_from_lag_nanos(now, MAX_CHOREOGRAPHER_LAG_NANOS + 1), None);
+fn android_present_offload_keeps_non_plain_submit_inline_and_offloads_present() {
+    use super::present::{PresentOffload, select_present_offload, select_present_offload_with};
 
     assert_eq!(
-        frame_target_from_lag_nanos(now, -2_000_000),
-        Some(now + Duration::from_nanos(2_000_000)),
+        select_present_offload_with(rune_gpu::Backend::Vulkan, true, false, true, false),
+        PresentOffload::SubmitAndPresent,
     );
     assert_eq!(
-        frame_target_from_lag_nanos(now, -MAX_CHOREOGRAPHER_LEAD_NANOS),
-        Some(now + Duration::from_nanos(MAX_CHOREOGRAPHER_LEAD_NANOS as u64)),
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, false, true, false),
+        PresentOffload::PresentOnly,
+        "imported-video frames keep submit_tracked inline and still offload vkQueuePresentKHR",
     );
-    assert_eq!(frame_target_from_lag_nanos(now, -MAX_CHOREOGRAPHER_LEAD_NANOS - 1), None);
-    assert_eq!(frame_target_from_lag_nanos(now, i64::MIN), None);
-    assert_eq!(frame_target_from_lag_nanos(now, i64::MAX), None);
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, false, false, false),
+        PresentOffload::Inline,
+        "first frame on a newly attached surface stays inline",
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, false, true, true),
+        PresentOffload::Inline,
+        "RUNE_SYNC_PRESENT forces inline present",
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, true, true, false),
+        PresentOffload::Inline,
+        "lost GPU stays inline",
+    );
+    assert_eq!(
+        select_present_offload(rune_gpu::Backend::Gl, false, false, true),
+        PresentOffload::Inline,
+    );
+    assert_eq!(
+        select_present_offload(rune_gpu::Backend::Noop, false, false, true),
+        PresentOffload::Inline,
+    );
 }
 
 #[test]
@@ -716,8 +724,8 @@ fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_op
     use crate::PrewarmEffects;
     use rune_gpu::{Backend, DeviceType};
 
-    // Unconfigured app defaults to ALL | SECONDARY on Android hardware Vulkan.
-    let expected_android = PrewarmEffects::ALL.with(PrewarmEffects::SECONDARY);
+    // Unconfigured app defaults to primary ALL (without SECONDARY) on Android hardware Vulkan.
+    let expected_android = PrewarmEffects::ALL;
     for dt in [
         DeviceType::IntegratedGpu,
         DeviceType::DiscreteGpu,
@@ -727,7 +735,7 @@ fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_op
         assert_eq!(
             resolve_android_prewarm_effects(PrewarmEffects::NONE, false, Backend::Vulkan, dt),
             expected_android,
-            "unconfigured Android Vulkan ({dt:?}) must default to ALL | SECONDARY",
+            "unconfigured Android Vulkan ({dt:?}) must default to ALL",
         );
     }
 
@@ -911,4 +919,26 @@ fn android_present_mode_forwards_builder_and_ignores_env_and_no_vsync() {
     assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, true, Some(Fifo), Some(Immediate), Some(false), false, 2), Fifo);
     assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, false, Some(Immediate), Some(Fifo), Some(false), false, 2), Mailbox);
     assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, false, Some(AutoNoVsync), None, None, false, 2), Mailbox);
+}
+
+#[test]
+fn android_prepare_draw_reuses_cached_swapchain_view() {
+    let draw = include_str!("surface/draw.rs").replace("\r\n", "\n");
+    assert!(
+        draw.contains(
+            "#[cfg(not(feature = \"test-gpu-noop\"))]\n            let target = frame.cached_view(view_format);"
+        ),
+        "Android prepare_draw must reuse SurfaceTexture::cached_view on Vulkan",
+    );
+    assert!(
+        draw.contains(
+            "#[cfg(feature = \"test-gpu-noop\")]\n            let target = frame.texture.create_view("
+        ),
+        "Android prepare_draw must only call frame.texture.create_view under test-gpu-noop",
+    );
+    assert_eq!(
+        draw.matches("frame.texture.create_view(").count(),
+        1,
+        "Android draw.rs must not create an uncached swapchain view on the Vulkan path",
+    );
 }

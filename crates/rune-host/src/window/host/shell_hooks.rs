@@ -126,6 +126,7 @@ use crate::window::{AnyHost, WakeEvent};
     materials: bool,
     native_views: bool,
     dot_cycles: bool,
+    carets: bool,
     live: bool,
     launch: bool,
     sync_resize: bool,
@@ -141,6 +142,7 @@ impl PresentFlag {
     #[doc(hidden)] pub fn materials(&mut self, on: bool) -> Option<bool> { self.materials = on; self.write() }
     #[doc(hidden)] pub fn native_views(&mut self, on: bool) -> Option<bool> { self.native_views = on; self.write() }
     #[doc(hidden)] pub fn dot_cycles(&mut self, on: bool) -> Option<bool> { self.dot_cycles = on; self.write() }
+    #[doc(hidden)] pub fn carets(&mut self, on: bool) -> Option<bool> { self.carets = on; self.write() }
     #[doc(hidden)] pub fn live(&mut self, on: bool) -> Option<bool> { self.live = on; self.write() }
     #[doc(hidden)] pub fn launch(&mut self, on: bool) -> Option<bool> { self.launch = on; self.write() }
     #[doc(hidden)] pub fn sync_resize(&mut self, on: bool) -> Option<bool> { self.sync_resize = on; self.write() }
@@ -149,7 +151,7 @@ impl PresentFlag {
         self.sync_resize(on)
     }
     fn write(&mut self) -> Option<bool> {
-        let on = self.moving || self.materials || self.native_views || self.dot_cycles
+        let on = self.moving || self.materials || self.native_views || self.dot_cycles || self.carets
             || self.live || self.launch || self.sync_resize;
         (on != self.written).then(|| { self.written = on; on })
     }
@@ -376,6 +378,7 @@ impl MacosMaterials {
 impl WindowsMaterials {
     #[inline] #[doc(hidden)] pub fn new() -> Self { Self::default() }
     #[inline] #[doc(hidden)] pub fn native(&self) -> bool { self.inner.as_ref().is_some_and(|m| m.native()) }
+    #[inline] #[doc(hidden)] pub fn has_host(&self) -> bool { self.inner.is_some() }
     #[inline]
     fn update(&mut self, hwnd: Option<isize>, frame: WindowsMaterialFrame, found: bool, handover: Option<&mut Handover>) -> bool {
         let inner = match self.inner.as_mut() {
@@ -516,6 +519,8 @@ impl WindowsNativeViews {
     fn on_host_focus_change(&mut self, focused: bool);
     fn poll(&mut self);
     fn sync(&mut self, window: &winit::window::Window, draws: &[NativeViewDraw], scale: f32);
+    fn sync_wayland(&mut self, display: winit::raw_window_handle::WaylandDisplayHandle, handle: winit::raw_window_handle::WaylandWindowHandle, draws: &[NativeViewDraw], scale: f32);
+    fn after_present(&mut self);
     fn detach_all(&mut self);
     fn detach_destroyed(&mut self);
 }
@@ -543,6 +548,12 @@ impl LinuxNativeViews {
         if self.inner.get().is_none() && draws.is_empty() { return; }
         if let Some(i) = self.get_or_init_mut() { i.sync(window, draws, scale); }
     }
+    #[inline]
+    #[doc(hidden)] pub fn sync_wayland(&mut self, display: winit::raw_window_handle::WaylandDisplayHandle, handle: winit::raw_window_handle::WaylandWindowHandle, draws: &[NativeViewDraw], scale: f32) {
+        if self.inner.get().is_none() && draws.is_empty() { return; }
+        if let Some(i) = self.get_or_init_mut() { i.sync_wayland(display, handle, draws, scale); }
+    }
+    #[inline] #[doc(hidden)] pub fn after_present(&mut self) { if let Some(i) = self.host_mut() { i.after_present(); } }
     #[inline] #[doc(hidden)] pub fn detach_all(&mut self) { if let Some(i) = self.host_mut() { i.detach_all(); } }
     #[inline] #[doc(hidden)] pub fn detach_destroyed(&mut self) { if let Some(i) = self.host_mut() { i.detach_destroyed(); } }
 }

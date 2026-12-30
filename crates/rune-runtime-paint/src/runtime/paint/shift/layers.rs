@@ -2,7 +2,7 @@
 //! and overlay-hit verification helpers split from `shift.rs` so `PaintKeep::shift` stays compact
 //! and shares identical rules with `loop_step` rigid scroll patching.
 
-use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
+use crate::render::{Instance, Kind};
 #[cfg(debug_assertions)]
 use crate::runtime::paint::inh::{Inh, InhCold};
 #[cfg(debug_assertions)]
@@ -27,8 +27,8 @@ use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
 /// remain open, and finite inner clips shift alongside geometry.
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_instance_at_depth(q: &mut Instance, plan: &ShiftPlan, layer_depth: &mut u32) {
-    let kind = q.params[1];
-    if kind == KIND_LAYER_END {
+    let kind = q.kind();
+    if kind == Some(Kind::LayerEnd) {
         *layer_depth = layer_depth.saturating_sub(1);
         return;
     }
@@ -49,7 +49,7 @@ use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
     } else if (plan.flags & INNER_CLIP) != 0 {
         shift_outer_or_inner_clip(&mut q.clip, plan.outer_paint_clip, plan.shift_x, plan.shift_y);
     }
-    if kind == KIND_LAYER {
+    if kind == Some(Kind::Layer) {
         *layer_depth += 1;
     }
 }
@@ -80,9 +80,26 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
     }
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
+rune_core::tls::thread_local! {
+    static SHIFT_INSTANCES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn reset_shift_instances_calls() {
+    SHIFT_INSTANCES_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn shift_instances_calls() -> usize {
+    SHIFT_INSTANCES_CALLS.with(std::cell::Cell::get)
+}
+
 /// Shifts a contiguous subtree instance slice in place.
 #[inline]
 #[doc(hidden)] pub fn shift_instances(instances: &mut [Instance], plan: &ShiftPlan) {
+    #[cfg(any(test, feature = "test-helpers"))]
+    SHIFT_INSTANCES_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let mut layer_depth = 0u32;
     for q in instances {
         shift_instance_at_depth(q, plan, &mut layer_depth);
@@ -105,8 +122,8 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
     }
     let mut layer_depth = 0u32;
     for q in instances {
-        let kind = q.params[1];
-        if kind == KIND_LAYER_END {
+        let kind = q.kind();
+        if kind == Some(Kind::LayerEnd) {
             layer_depth = layer_depth.saturating_sub(1);
             continue;
         }
@@ -116,7 +133,7 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
         } else if has_inner_clip {
             shift_outer_or_inner_clip(&mut q.clip, outer_paint_clip, shift_x, shift_y);
         }
-        if kind == KIND_LAYER {
+        if kind == Some(Kind::Layer) {
             layer_depth += 1;
         }
     }
@@ -193,14 +210,14 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
     prev: (&[Inh], &[([f32; 4], [f32; 4])], &[InhCold]),
     prev_recs: &[PaintRec],
     prev_shift: &[ShiftRec],
-    o: usize,
+    _o: usize,
     plan: &ShiftPlan,
 ) -> bool {
     let has_clip = (plan.flags & INNER_CLIP) != 0;
     let mut layer_end = 0usize;
     for (d, (cur, was)) in now.0.iter().zip(prev.0).enumerate() {
         if (prev_shift[d].flags & SELF_LAYER) != 0 {
-            layer_end = layer_end.max((prev_recs[d].end as usize).saturating_sub(o));
+            layer_end = layer_end.max(d + prev_recs[d].subtree_len as usize);
         }
         let (mut exp_c, mut exp_pc) = crate::runtime::paint::inh::resolve_inh_clips(was, prev.1, prev.2);
         patch_visible_inh_clips(&mut exp_c, &mut exp_pc, plan, has_clip, d < layer_end);
@@ -243,29 +260,30 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
 #[cfg(debug_assertions)]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn visible_rounded_differ(
-    nodes: &[crate::runtime::types::Node],
+    tree: &crate::runtime::types::TreeState,
     r: usize,
     now_inh: &[Inh],
     now_cold: &[InhCold],
     prev_inh: &[Inh],
     prev_cold: &[InhCold],
     prev_recs: &[PaintRec],
-    o: usize,
-    shift_x: f32,
-    shift_y: f32,
+    _o: usize,
+    plan: &ShiftPlan,
 ) -> bool {
     let get = |h: &Inh, table: &[InhCold]| {
         h.cold.checked_sub(1).and_then(|c| table.get(c as usize)).and_then(|c| c.rounded)
     };
     let mut round_end = 0usize;
     for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
-        let nv = &nodes[r + d].vis;
+        let nv = &tree.node(r + d).vis;
         if nv.clip_radius.is_some() || nv.clip_corners.is_some() {
-            round_end = round_end.max((prev_recs[d].end as usize).saturating_sub(o));
+            round_end = round_end.max(d + prev_recs[d].subtree_len as usize);
         }
         let mut expected = get(was, prev_cold);
-        if d < round_end {
-            shift_rounded_mask(&mut expected, shift_x, shift_y);
+        if plan.moving.rounded_changed {
+            super::moving_inh::move_rounded_mask(&mut expected, plan.moving.old_rounded, plan.moving.outer_rounded, plan.shift_x, plan.shift_y);
+        } else if d < round_end {
+            shift_rounded_mask(&mut expected, plan.shift_x, plan.shift_y);
         }
         let differs = match (get(cur, now_cold), expected) {
             (None, None) => false,
@@ -288,12 +306,12 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
 #[cfg(debug_assertions)]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn shifted_inh_cold_differ(
-    nodes: &[crate::runtime::types::Node],
+    tree: &crate::runtime::types::TreeState,
     r: usize,
     (now_inh, now_cold): (&[Inh], &[InhCold]),
     (prev_inh, prev_cold): (&[Inh], &[InhCold]),
     prev_recs: &[PaintRec],
-    o: usize,
+    _o: usize,
     s: f32,
     plan: &ShiftPlan,
     pow2: bool,
@@ -308,10 +326,10 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
     let mut self_contain_end = 0usize;
     for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
         if has_self_contain
-            && nodes[r + d].vis.cold.get().and_then(|vc| vc.paint_contain)
+            && tree.node(r + d).vis.cold.get().and_then(|vc| vc.paint_contain)
                 == Some(crate::el::PaintContain::SelfOrigin)
         {
-            self_contain_end = self_contain_end.max((prev_recs[d].end as usize).saturating_sub(o));
+            self_contain_end = self_contain_end.max(d + prev_recs[d].subtree_len as usize);
         }
         let cc = cold_of(cur, now_cold);
         let wc = cold_of(was, prev_cold);
@@ -344,7 +362,7 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
             return true;
         }
         if check_group {
-            let n = &nodes[r + d];
+            let n = tree.node(r + d);
             let hover_owner = n.vis.tracks_hover_paint() || n.vis_flags.hover_group();
             let exp_gr = if hover_owner {
                 shift_hit(wc.group_rect, plan)
@@ -363,8 +381,11 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
             return true;
         }
         if check_off_round {
-            let rbits = |rd: Option<([f32; 4], [f32; 4])>| rd.map(|(m, rad)| (m.map(f32::to_bits), rad.map(f32::to_bits)));
-            if rbits(cc.rounded) != rbits(wc.rounded) {
+            let mut exp_r = wc.rounded;
+            if plan.moving.rounded_changed {
+                super::moving_inh::move_rounded_mask(&mut exp_r, plan.moving.old_rounded, plan.moving.outer_rounded, plan.shift_x, plan.shift_y);
+            }
+            if !super::moving_inh::rounded_bits_eq(cc.rounded, exp_r) {
                 return true;
             }
         }

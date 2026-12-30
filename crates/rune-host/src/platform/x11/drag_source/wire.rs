@@ -10,10 +10,11 @@
 use std::cell::RefCell;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use rune_core::fx::{FxHashMap, FxHashSet};
+use rune_core::fx::FxHashMap;
 use rune_x11::{
     self as x11, Event as XEvent, ReplyError,
     xproto::{ChangeWindowAttributesAux, EventMask, MotionNotifyEvent, PropMode, Property},
@@ -25,10 +26,12 @@ use super::protocol::{
     decode_finished, decode_status, encode_drop, encode_enter, encode_leave, encode_position,
     x11_offers_from_item,
 };
+use super::windows::is_own_window;
+use super::stream::{StreamManager, handle_selection_request};
 use super::x11_ops::{
     Disconnected, DragDriver, PollWait, SessionSetup, StepControl, check_conn, classify_poll,
-    cleanup_setup, find_xdnd_target, handle_xds_selection, is_conn_dead, mods_from_mask,
-    resolve_lazy_offer, run_drag_loop, send_client_msg, send_selection_notify, setup_session,
+    cleanup_setup, find_xdnd_target, is_conn_dead, mods_from_mask, run_drag_loop, send_client_msg,
+    send_selection_notify, setup_session,
 };
 use rune_transfer::drag_out::{DragImage, DragOutStart, DragOutcome};
 use crate::platform::wayland::pipe::timeout_ms;
@@ -42,37 +45,6 @@ use crate::platform::wayland::pipe::unix::{
 const CANCEL_NONE: u8 = 0;
 const CANCEL_WINDOW_CLOSED: u8 = 1;
 const CANCEL_SHUTDOWN: u8 = 2;
-
-fn own_windows() -> &'static Mutex<FxHashSet<u32>> {
-    static OWN: OnceLock<Mutex<FxHashSet<u32>>> = OnceLock::new();
-    OWN.get_or_init(|| Mutex::new(FxHashSet::default()))
-}
-
-fn is_own_window(xid: u32) -> bool {
-    own_windows().lock().unwrap_or_else(|e| e.into_inner()).contains(&xid)
-}
-
-/// RAII guard registering one Rune X11 window for `DragItem::within_app` muting and automatic
-/// drag cancellation if the origin window closes mid-drag.
-#[doc(hidden)] pub struct WindowGuard {
-    xid: u32,
-}
-
-impl WindowGuard {
-    /// Registers `window`'s X11 XID, returning `None` off X11 (e.g. Wayland).
-    #[doc(hidden)] pub fn register(window: &winit::window::Window) -> Option<Self> {
-        let (xid, _) = crate::platform::x11::window_ids(window)?;
-        own_windows().lock().unwrap_or_else(|e| e.into_inner()).insert(xid);
-        Some(Self { xid })
-    }
-}
-
-impl Drop for WindowGuard {
-    fn drop(&mut self) {
-        own_windows().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.xid);
-        cancel_for_window(self.xid);
-    }
-}
 
 struct ActiveWorker {
     drag_id: DragId,
@@ -147,7 +119,7 @@ fn report_done(done: Done, outcome: DragOutcome) {
     }
 }
 
-fn cancel_for_window(xid: u32) {
+pub(super) fn cancel_for_window(xid: u32) {
     let mut cancelled: Option<Done> = None;
     UI_STATE.try_with(|cell| {
         let mut st = cell.borrow_mut();
@@ -224,10 +196,11 @@ fn cancel_for_window(xid: u32) {
     });
     let offered_ops = start.item.operations();
     let within_app = start.item.drops_within_app();
+    let promised_hover = crate::platform::wayland::drag_source::promised::promised_hover_paths(&start.item);
 
     let single_promise = (start.item.promises().len() == 1
         && start.item.paths().is_empty()
-        && start.item.data_for(super::protocol::TARGET_XDS).is_none())
+        && !start.item.has_custom_mime(super::protocol::TARGET_XDS))
     .then(|| start.item.promises()[0].clone());
     let Some(setup) = setup_session(
         window,
@@ -268,6 +241,7 @@ fn cancel_for_window(xid: u32) {
             origin_window,
             offered_ops,
             within_app,
+            promised_hover,
             setup,
             worker_stop,
             worker_cancel,
@@ -300,6 +274,9 @@ fn cancel_for_window(xid: u32) {
 
 struct Worker {
     state: machine::State,
+    // Drop before `setup` so the XID registry entry is removed strictly before `source_window`
+    // is destroyed or the X11 connection closes, even if the worker thread unwinds.
+    promised_guard: Option<winit::platform::x11::X11PromisedDragGuard>,
     setup: SessionSetup,
     deadline: Option<Instant>,
     outcome: Option<DragOutcome>,
@@ -307,6 +284,8 @@ struct Worker {
     display_lost: bool,
     conn_fd: RawFd,
     stop_fd: RawFd,
+    stream_wake: Option<Arc<StopSignal>>,
+    streams: StreamManager,
     origin_window: u32,
     cancel_reason: Arc<AtomicU8>,
 }
@@ -401,7 +380,12 @@ impl DragDriver for Worker {
     }
 
     fn on_event(&mut self, ev: XEvent) -> StepControl {
-        match handle_xevent(&mut self.state, &self.setup, ev) {
+        if matches!(&ev, XEvent::ButtonRelease(b) if b.detail == 1)
+            && let Some(guard) = self.promised_guard.as_ref()
+        {
+            guard.mark_drop_released();
+        }
+        match handle_xevent(&mut self.state, &self.setup, &mut self.streams, ev) {
             Ok(fx) => self.apply_effects(fx),
             Err(Disconnected) => StepControl::Disconnected,
         }
@@ -411,6 +395,16 @@ impl DragDriver for Worker {
         if let Some(ev) = pending_cancel(&self.cancel_reason, self.origin_window) {
             let fx = machine::step(&mut self.state, &self.setup.atoms, ev);
             return self.apply_effects(fx);
+        }
+        let mut stream_fx = self.streams.pump();
+        if !stream_fx.is_empty() {
+            if self.state.dropped_target_version().is_some() {
+                stream_fx.push(Effect::ScheduleTimeout(machine::DROP_FINISH_TIMEOUT));
+            }
+            let ctrl = self.apply_effects(stream_fx);
+            if !matches!(ctrl, StepControl::Continue) {
+                return ctrl;
+            }
         }
         if let Some(due) = self.deadline
             && crate::time::now() >= due
@@ -435,15 +429,25 @@ impl DragDriver for Worker {
             Some(due) => timeout_ms(due.saturating_duration_since(crate::time::now())),
             None => -1,
         };
+        let stream_fd = self.stream_wake.as_ref().map_or(-1, |s| s.poll_fd());
         let mut pfds = [
             libc::pollfd { fd: self.conn_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: self.stop_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: stream_fd, events: libc::POLLIN, revents: 0 },
         ];
-        // SAFETY: `conn_fd` and `stop_fd` stay open for the lifetime of this worker loop.
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, wait_ms) };
+        // SAFETY: `conn_fd`, `stop_fd`, and any non-negative `stream_fd` stay open for this loop.
+        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 3, wait_ms) };
         let interrupted =
             ret < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
-        classify_poll(ret, interrupted, pfds[0].revents, pfds[1].revents)
+        let wake_bit = if pfds[2].revents != 0 {
+            if let Some(sig) = &self.stream_wake {
+                sig.drain();
+            }
+            libc::POLLIN
+        } else {
+            0
+        };
+        classify_poll(ret, interrupted, pfds[0].revents | wake_bit, pfds[1].revents)
     }
 
     fn on_stop(&mut self) {
@@ -475,16 +479,27 @@ fn run_worker(
     origin_window: u32,
     offered_ops: rune_transfer::drag_out::DragOperations,
     within_app: bool,
+    promised_hover: Option<Arc<[PathBuf]>>,
     setup: SessionSetup,
     stop: Arc<StopSignal>,
     cancel_reason: Arc<AtomicU8>,
     completed: Arc<Mutex<Vec<(DragId, DragOutcome)>>>,
     wake: Wake,
 ) {
+    let promised_guard = promised_hover
+        .map(|paths| winit::platform::x11::X11PromisedDragGuard::register(setup.source_window, paths));
     let conn_fd = setup.conn.as_raw_fd();
     let stop_fd = stop.poll_fd();
+    let stream_wake = StopSignal::new().map(Arc::new);
+    let wake_sig = stream_wake.clone();
+    let streams = StreamManager::new(Arc::new(move || {
+        if let Some(sig) = &wake_sig {
+            sig.signal();
+        }
+    }));
     let mut worker = Worker {
         state: machine::State::Idle,
+        promised_guard,
         setup,
         deadline: None,
         outcome: None,
@@ -492,6 +507,8 @@ fn run_worker(
         display_lost: false,
         conn_fd,
         stop_fd,
+        stream_wake,
+        streams,
         origin_window,
         cancel_reason,
     };
@@ -531,13 +548,15 @@ fn run_worker(
         }
     }
 
+    let final_outcome =
+        worker.streams.finalize_outcome(worker.outcome.unwrap_or(DragOutcome::Cancelled));
     drop(stop);
+    drop(worker.promised_guard);
     if worker.display_lost {
         drop(worker.setup);
     } else {
         cleanup_setup(worker.setup);
     }
-    let final_outcome = worker.outcome.unwrap_or(DragOutcome::Cancelled);
     completed.lock().unwrap_or_else(|e| e.into_inner()).push((drag_id, final_outcome));
     wake();
 }
@@ -579,6 +598,7 @@ fn query_modifiers(
 fn handle_xevent(
     state: &mut machine::State,
     setup: &SessionSetup,
+    streams: &mut StreamManager,
     ev: XEvent,
 ) -> Result<Vec<Effect>, Disconnected> {
     match ev {
@@ -621,62 +641,27 @@ fn handle_xevent(
                 Ok(Vec::new())
             }
         }
-        XEvent::SelectionRequest(sr) => {
-            if handle_xds_selection(setup, &sr) {
-                return Ok(if state.dropped_target_version().is_some() {
-                    vec![Effect::ScheduleTimeout(machine::DROP_FINISH_TIMEOUT)]
-                } else {
-                    Vec::new()
-                });
-            }
-            let mut ran_lazy = false;
-            if sr.selection == setup.atoms.selection
-                && let Some(resolved) = resolve_lazy_offer(setup, sr.target)
-            {
-                ran_lazy = true;
-                match resolved {
-                    Some(bytes) => state.replace_offer_bytes(sr.target, bytes),
-                    None => {
-                        let mut out = vec![
-                            Effect::RefuseSelection {
-                                requestor: sr.requestor,
-                                selection: sr.selection,
-                                target_atom: sr.target,
-                                time: sr.time,
-                            },
-                            Effect::Flush,
-                        ];
-                        if state.dropped_target_version().is_some() {
-                            out.push(Effect::ScheduleTimeout(machine::DROP_FINISH_TIMEOUT));
-                        }
-                        return Ok(out);
-                    }
-                }
-            }
-            let mut out = machine::step(
-                state,
-                &setup.atoms,
-                Event::SelectionRequest {
-                    requestor: sr.requestor,
-                    selection: sr.selection,
-                    target_atom: sr.target,
-                    property: sr.property,
-                    time: sr.time,
-                },
-            );
-            if ran_lazy && state.dropped_target_version().is_some() {
-                out.push(Effect::ScheduleTimeout(machine::DROP_FINISH_TIMEOUT));
-            }
-            Ok(out)
-        }
+        XEvent::SelectionRequest(sr) => Ok(handle_selection_request(state, setup, streams, &sr)),
         XEvent::SelectionClear(sc) if sc.selection == setup.atoms.selection => {
             Ok(machine::step(state, &setup.atoms, Event::SelectionClear))
         }
-        XEvent::PropertyNotify(pn) if pn.state == Property::DELETE => Ok(machine::step(
-            state,
-            &setup.atoms,
-            Event::PropertyDeleted { window: pn.window, property: pn.atom },
-        )),
+        XEvent::PropertyNotify(pn) if pn.state == Property::DELETE => {
+            if let Some(mut out) = streams.on_property_deleted(pn.window, pn.atom) {
+                if !out.is_empty() && state.dropped_target_version().is_some() {
+                    out.push(Effect::ScheduleTimeout(machine::DROP_FINISH_TIMEOUT));
+                }
+                return Ok(out);
+            }
+            Ok(machine::step(
+                state,
+                &setup.atoms,
+                Event::PropertyDeleted { window: pn.window, property: pn.atom },
+            ))
+        }
+        XEvent::DestroyNotify(dn) => {
+            streams.cancel_window(dn.window);
+            Ok(Vec::new())
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -756,7 +741,7 @@ fn execute_effects(
             Effect::StartSelectionIncr {
                 requestor, selection, target_atom, property, time, total_len,
             } => {
-                let attr = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+                let attr = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY);
                 if !check_conn(conn.change_window_attributes(requestor, &attr)) {
                     alive = false;
                     continue;

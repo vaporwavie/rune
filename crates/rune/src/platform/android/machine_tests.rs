@@ -87,8 +87,8 @@ fn twenty_background_home_return_trips_detach_and_reattach_cleanly() {
         assert_eq!(d, [Effect::DetachSurface], "trip {trip}: detach once");
         detaches += 1;
 
-        // Background wakes while detached must not draw or schedule frames.
-        assert!(run(&mut s, Event::Wake).is_empty());
+        // Background wakes while paused/detached run a non-drawing background tick without drawing or scheduling frames.
+        assert_eq!(run(&mut s, Event::Wake), [Effect::BackgroundTick]);
         assert!(run(&mut s, Event::Frame).is_empty());
 
         // User returns to the app: Resumed then SurfaceCreated (or reversed order on some OEMs).
@@ -437,9 +437,9 @@ fn choreographer_deduplicates_wakes_and_honors_animating_and_timers() {
     assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
     assert_eq!(run(&mut s, frame_done(false, Some(0.25))), [Effect::ScheduleWakeAfter(0.25)]);
 
-    // Pausing while a frame is scheduled cancels it and replays on resume.
+    // Pausing while a frame is scheduled cancels it, runs a background tick, and replays on resume.
     assert_eq!(run(&mut s, Event::Wake), [Effect::ScheduleFrame]);
-    assert_eq!(run(&mut s, Event::Paused), [Effect::CancelFrame, Effect::SetActive(false)]);
+    assert_eq!(run(&mut s, Event::Paused), [Effect::CancelFrame, Effect::SetActive(false), Effect::BackgroundTick]);
     assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
 }
 
@@ -470,7 +470,7 @@ fn zero_size_surface_suspends_drawing_until_nonzero_and_destroy_shuts_down() {
 
 #[test]
 fn touch_events_scale_to_dp_deduplicate_frames_and_replay_long_press_timeout() {
-    use super::touch::{ACTION_DOWN, ACTION_HOVER_MOVE, ACTION_MOVE, ACTION_UP, FLAG_CANCELED};
+    use super::touch::{ACTION_DOWN, ACTION_HOVER_MOVE, ACTION_MOVE, ACTION_UP, DecodedAndroidTouch, FLAG_CANCELED, RawAndroidTouch};
     use crate::TouchPhase;
 
     let mut s = State::default();
@@ -478,9 +478,9 @@ fn touch_events_scale_to_dp_deduplicate_frames_and_replay_long_press_timeout() {
     assert!(run(&mut s, Event::LongPressTimeoutChanged(400)).is_empty());
     assert_eq!(s.long_press_secs, Some(0.4));
     // Touch arriving while detached is ignored cleanly.
-    assert!(run(&mut s, Event::Touch {
-        action: ACTION_DOWN, flags: 0, pointer_id: 0, x_px: 300.0, y_px: 600.0, time_ms: 100, telemetry: Default::default(),
-    }).is_empty());
+    assert!(run(&mut s, Event::Touch(RawAndroidTouch {
+        action: ACTION_DOWN, flags: 0, pointer_id: 0, x_px: 300.0, y_px: 600.0, time_ms: 100, time_ns: 100_000_000, telemetry: Default::default(),
+    })).is_empty());
 
     let _ = run(&mut s, Event::Resumed);
     let created = run(&mut s, Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true });
@@ -490,32 +490,32 @@ fn touch_events_scale_to_dp_deduplicate_frames_and_replay_long_press_timeout() {
 
     // Batched touch sequence schedules exactly one Choreographer frame across multiple samples.
     let t2 = crate::el::PointerTelemetry::touch(2, None);
-    let down = run(&mut s, Event::Touch {
-        action: ACTION_DOWN, flags: 0, pointer_id: 2, x_px: 300.0, y_px: 600.0, time_ms: 1_000, telemetry: Default::default(),
-    });
+    let down = run(&mut s, Event::Touch(RawAndroidTouch {
+        action: ACTION_DOWN, flags: 0, pointer_id: 2, x_px: 300.0, y_px: 600.0, time_ms: 1_000, time_ns: 1_000_123_456, telemetry: Default::default(),
+    }));
     assert_eq!(down, [
-        Effect::Touch { id: 2, phase: TouchPhase::Started, x: 100.0, y: 200.0, time_secs: 1.0, telemetry: t2 },
+        Effect::Touch(DecodedAndroidTouch { id: 2, phase: TouchPhase::Started, x: 100.0, y: 200.0, time_secs: 1.0, time_ns: 1_000_123_456, telemetry: t2 }),
         Effect::ScheduleFrame,
     ]);
-    let mv = run(&mut s, Event::Touch {
-        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_008, telemetry: Default::default(),
-    });
+    let mv = run(&mut s, Event::Touch(RawAndroidTouch {
+        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_008, time_ns: 1_008_000_000, telemetry: Default::default(),
+    }));
     assert_eq!(mv, [
-        Effect::Touch { id: 2, phase: TouchPhase::Moved, x: 110.0, y: 190.0, time_secs: 1.008, telemetry: t2 },
+        Effect::Touch(DecodedAndroidTouch { id: 2, phase: TouchPhase::Moved, x: 110.0, y: 190.0, time_secs: 1.008, time_ns: 1_008_000_000, telemetry: t2 }),
     ]);
     // Finger hover and non-finite coordinates emit nothing.
-    assert!(run(&mut s, Event::Touch {
-        action: ACTION_HOVER_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_010, telemetry: Default::default(),
-    }).is_empty());
-    assert!(run(&mut s, Event::Touch {
-        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: f32::NAN, y_px: 570.0, time_ms: 1_012, telemetry: Default::default(),
-    }).is_empty());
+    assert!(run(&mut s, Event::Touch(RawAndroidTouch {
+        action: ACTION_HOVER_MOVE, flags: 0, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_010, time_ns: 1_010_000_000, telemetry: Default::default(),
+    })).is_empty());
+    assert!(run(&mut s, Event::Touch(RawAndroidTouch {
+        action: ACTION_MOVE, flags: 0, pointer_id: 2, x_px: f32::NAN, y_px: 570.0, time_ms: 1_012, time_ns: 1_012_000_000, telemetry: Default::default(),
+    })).is_empty());
     // FLAG_CANCELED maps ACTION_UP to TouchPhase::Cancelled.
-    let up = run(&mut s, Event::Touch {
-        action: ACTION_UP, flags: FLAG_CANCELED, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_016, telemetry: Default::default(),
-    });
+    let up = run(&mut s, Event::Touch(RawAndroidTouch {
+        action: ACTION_UP, flags: FLAG_CANCELED, pointer_id: 2, x_px: 330.0, y_px: 570.0, time_ms: 1_016, time_ns: -1, telemetry: Default::default(),
+    }));
     assert_eq!(up, [
-        Effect::Touch { id: 2, phase: TouchPhase::Cancelled, x: 110.0, y: 190.0, time_secs: 1.016, telemetry: t2 },
+        Effect::Touch(DecodedAndroidTouch { id: 2, phase: TouchPhase::Cancelled, x: 110.0, y: 190.0, time_secs: 1.016, time_ns: -1, telemetry: t2 }),
     ]);
 
     // Accessibility setting updated on resume forwards immediately; invalid timeout restores default.
@@ -570,7 +570,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
     assert_eq!(e, [Effect::SetIme { editor: Some(text), restart: true }]);
     assert_eq!(s.ime_editor, Some(text));
 
-    // Pausing finishes open composition, hides the keyboard, and drops focus.
+    // Pausing finishes open composition, hides the keyboard, drops focus, and runs a background tick.
     let e = run(&mut s, Event::Paused);
     assert_eq!(
         e,
@@ -578,6 +578,7 @@ fn ime_sync_enables_restarts_pauses_and_hides_keyboard() {
             Effect::FinishComposition,
             Effect::SetIme { editor: None, restart: true },
             Effect::SetActive(false),
+            Effect::BackgroundTick,
         ],
     );
     assert_eq!(s.ime_editor, None);
@@ -807,8 +808,8 @@ fn activity_lifecycle_deduplicates_visibility_and_focus_transitions() {
     assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
     assert!(run(&mut s, frame_done(false, None)).is_empty());
 
-    // Pause -> Resume (e.g. dialog / transient overlay) toggles focus only and wakes a frame.
-    assert_eq!(run(&mut s, Event::Paused), [Effect::SetActive(false)]);
+    // Pause -> Resume (e.g. dialog / transient overlay) toggles focus, runs a background tick, and wakes a frame.
+    assert_eq!(run(&mut s, Event::Paused), [Effect::SetActive(false), Effect::BackgroundTick]);
     assert!(run(&mut s, Event::Paused).is_empty(), "duplicate Paused is a no-op");
     assert!(s.started && !s.resumed);
     assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
@@ -816,9 +817,9 @@ fn activity_lifecycle_deduplicates_visibility_and_focus_transitions() {
     assert!(run(&mut s, frame_done(false, None)).is_empty());
 
     // Pause -> SurfaceDestroyed -> Stop -> Start -> Resume -> SurfaceCreated (Home round-trip).
-    assert_eq!(run(&mut s, Event::Paused), [Effect::SetActive(false)]);
+    assert_eq!(run(&mut s, Event::Paused), [Effect::SetActive(false), Effect::BackgroundTick]);
     assert_eq!(run(&mut s, Event::SurfaceDestroyed), [Effect::DetachSurface]);
-    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false)]);
+    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false), Effect::BackgroundTick]);
     assert!(run(&mut s, Event::Stopped).is_empty(), "duplicate Stopped is a no-op");
     assert!(!s.started && !s.resumed);
     assert_eq!(run(&mut s, Event::Started), [Effect::SetVisible(true)]);
@@ -840,18 +841,18 @@ fn split_screen_started_without_resumed_and_direct_stop_from_resumed() {
     assert!(!has(&created, Effect::ScheduleFrame));
     assert!(s.started && !s.resumed);
 
-    // Pausing an unfocused started pane emits nothing; stopping hides without spurious blur.
+    // Pausing an unfocused started pane emits nothing; stopping hides without spurious blur and runs a background tick.
     assert!(run(&mut s, Event::Paused).is_empty());
-    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false)]);
+    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false), Effect::BackgroundTick]);
 
     // Returning to split-screen unfocused pane shows again without focus; tapping pane resumes it.
     assert_eq!(run(&mut s, Event::Started), [Effect::SetVisible(true)]);
     assert_eq!(run(&mut s, Event::Resumed), [Effect::SetActive(true), Effect::ScheduleFrame]);
 
-    // Defensive: Stopped directly while resumed (host skipped onPause) cancels frame, blurs, then hides.
+    // Defensive: Stopped directly while resumed (host skipped onPause) cancels frame, blurs, hides, and runs one background tick.
     assert_eq!(
         run(&mut s, Event::Stopped),
-        [Effect::CancelFrame, Effect::SetActive(false), Effect::SetVisible(false)],
+        [Effect::CancelFrame, Effect::SetActive(false), Effect::SetVisible(false), Effect::BackgroundTick],
     );
     assert!(!s.started && !s.resumed);
 }

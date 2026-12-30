@@ -58,7 +58,7 @@ struct ChosenFamilyFeatures {
     map: FamilyFeatureMap,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Per-thread per-family default OpenType features chosen via [`set_family_features`],
     /// `Tx::set_family_features`, or `Runtime::set_family_features`. Windows, overlays, and
     /// [`TextSystem`]s on this thread follow on their next layout while parallel test threads stay
@@ -222,7 +222,9 @@ pub fn merge_family_features(
     }
     if let Some(off) = mono_off {
         for &feat in off {
-            push_engine_feature(&mut out, feat);
+            if !base.iter().any(|f| f.tag == feat.tag) {
+                push_engine_feature(&mut out, feat);
+            }
         }
     }
     for &(tag, value) in span_extra {
@@ -257,7 +259,7 @@ fn resolve_face_family_features(
     blob: &(impl BlobBytes + ?Sized),
     index: u32,
 ) -> Option<Rc<[([u8; 4], u16)]>> {
-    if map.is_empty() {
+    if crate::fonts::WEB_PLATFORM_TEXT || map.is_empty() {
         return None;
     }
     let face = FontRef::from_index(blob.blob_bytes(), index).ok()?;
@@ -369,7 +371,7 @@ impl FontState {
         if !changed {
             return false;
         }
-        self.family_features_hash = family_features_map_hash(&self.family_features);
+        self.refresh_family_settings_hash();
         if !self.isolated {
             measure_scope::note_family_features(&self.family_features);
         }
@@ -391,7 +393,7 @@ impl FontState {
             return false;
         }
         self.family_features.clear();
-        self.family_features_hash = 0;
+        self.refresh_family_settings_hash();
         if !self.isolated {
             measure_scope::note_family_features(&self.family_features);
         }
@@ -411,7 +413,7 @@ impl FontState {
             return false;
         }
         self.family_features = next;
-        self.family_features_hash = family_features_map_hash(&self.family_features);
+        self.refresh_family_settings_hash();
         if !self.isolated {
             measure_scope::note_family_features(&self.family_features);
         }
@@ -441,7 +443,7 @@ impl FontState {
             return;
         }
         self.family_features = map.clone();
-        self.family_features_hash = family_features_map_hash(&self.family_features);
+        self.refresh_family_settings_hash();
         self.drop_shaped();
     }
 
@@ -467,7 +469,7 @@ impl FontState {
             return false;
         }
         self.family_features = map;
-        self.family_features_hash = family_features_map_hash(&self.family_features);
+        self.refresh_family_settings_hash();
         self.drop_shaped();
         true
     }

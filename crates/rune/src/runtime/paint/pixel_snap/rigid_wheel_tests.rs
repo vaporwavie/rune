@@ -3,7 +3,6 @@ use rune_runtime_paint::paint_ext::*;
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{GrowthSpec, ScrollSpec};
-use crate::render::KIND_RECT;
 use crate::{Color, Cx, El, Env, Runtime, WheelEvent, col, el, row, text};
 
 fn whole(v: f32) -> bool {
@@ -13,13 +12,14 @@ fn whole(v: f32) -> bool {
 fn fill_coord_by_alpha<S: 'static>(rt: &Runtime<S>, alpha: f32, axis: usize) -> f32 {
     rt.instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - alpha).abs() < 0.02)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.fill[3] - alpha).abs() < 0.02)
         .unwrap_or_else(|| panic!("missing KIND_RECT with alpha ~ {alpha}"))
         .rect[axis]
 }
 
 #[test]
 fn wheel_glide_false_fractional_notch_lands_at_rest_with_zero_settling_frames() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -41,8 +41,8 @@ fn wheel_glide_false_fractional_notch_lands_at_rest_with_zero_settling_frames() 
     rt.pointer_move(100.0, 100.0);
     assert!(!rt.frame(1.0 / 60.0));
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
     let y0 = fill_coord_by_alpha(&rt, 0.85, 1);
 
     // Fractional-pixel discrete wheel notch (400/3 pt @ 1.5x = 200 px, or 100/3 pt = 50 px;
@@ -65,6 +65,7 @@ fn wheel_glide_false_fractional_notch_lands_at_rest_with_zero_settling_frames() 
 
 #[test]
 fn wheel_glide_false_horizontal_fractional_notch_lands_at_rest_with_zero_settling_frames() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         row()
             .key("strip")
@@ -85,8 +86,8 @@ fn wheel_glide_false_horizontal_fractional_notch_lands_at_rest_with_zero_settlin
     rt.pointer_move(100.0, 40.0);
     assert!(!rt.frame(1.0 / 60.0));
 
-    let strip_idx = rt.tree.nodes.iter().position(|n| n.named("strip")).unwrap();
-    let strip_id = rt.tree.nodes[strip_idx].id;
+    let strip_idx = rt.tree.find_slot(|n| n.named("strip")).unwrap();
+    let strip_id = rt.tree.node(strip_idx).id;
     let x0 = fill_coord_by_alpha(&rt, 0.85, 0);
 
     rt.wheel_event(WheelEvent::new(-(125.0 / 3.0), 0.0).at(100.0, 40.0).notch(true));
@@ -103,6 +104,7 @@ fn wheel_glide_false_horizontal_fractional_notch_lands_at_rest_with_zero_settlin
 
 #[test]
 fn wheel_glide_true_fractional_notch_still_glides_and_settles_smoothly() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -212,6 +214,7 @@ fn snap_rigid_x_and_snap_rigid_y_only_snap_their_own_axis() {
 
 #[test]
 fn scroll_xy_vertical_discrete_notch_does_not_interrupt_horizontal_glide() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let grid = col().key("grid").children((0..20).map(|r| {
             row().key(format!("r{r}")).children((0..20).map(move |c| {
@@ -233,8 +236,8 @@ fn scroll_xy_vertical_discrete_notch_does_not_interrupt_horizontal_glide() {
     rt.pointer_move(100.0, 100.0);
     assert!(!rt.frame(1.0 / 60.0));
 
-    let board_idx = rt.tree.nodes.iter().position(|n| n.named("board")).unwrap();
-    let board_id = rt.tree.nodes[board_idx].id;
+    let board_idx = rt.tree.find_slot(|n| n.named("board")).unwrap();
+    let board_id = rt.tree.node(board_idx).id;
     let y0 = fill_coord_by_alpha(&rt, 0.85, 1);
 
     // Start an independent horizontal glide ending on an exact half-pixel (41 pt @ 1.5x = 61.5 px)
@@ -303,6 +306,7 @@ fn scroll_xy_vertical_discrete_notch_does_not_interrupt_horizontal_glide() {
 
 #[test]
 fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let grid = col().key("grid").children((0..20).map(|r| {
             row().key(format!("r{r}")).children((0..20).map(move |c| {
@@ -328,7 +332,7 @@ fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis
         rt.pointer_move(100.0, 100.0);
         assert!(!rt.frame(1.0 / 60.0));
 
-        let board_id = rt.tree.nodes.iter().find(|n| n.named("board")).unwrap().id;
+        let board_id = rt.tree.iter_nodes().find(|n| n.named("board")).unwrap().id;
 
         // Glide X to a half-pixel landing (41 pt @ 1.5x = 61.5 px) and advance until X enters
         // RIGID_SETTLE.
@@ -428,7 +432,7 @@ fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis
         rt.pointer_move(100.0, 100.0);
         assert!(!rt.frame(1.0 / 60.0));
 
-        let board_id = rt.tree.nodes.iter().find(|n| n.named("board")).unwrap().id;
+        let board_id = rt.tree.iter_nodes().find(|n| n.named("board")).unwrap().id;
 
         // Glide Y to a half-pixel landing (41 pt @ 1.5x = 61.5 px) and advance until Y enters
         // RIGID_SETTLE.
@@ -558,8 +562,8 @@ fn wheel_glide_false_growth_virtual_rows_keeps_hot_with_zero_phantom_rigid_glide
             }
         }
 
-        let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
-        let list_id = rt.tree.nodes.iter().find(|n| n.named("vlist")).unwrap().id;
+        let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
+        let list_id = rt.tree.iter_nodes().find(|n| n.named("vlist")).unwrap().id;
 
         // Frame 0..1: fractional `-400.0 / 3.0` pt notches (-133.333... px at 1x) must land
         // immediately at `RigidPhase::Rest` on both the scroll viewport and its `.growth()` child.
@@ -597,7 +601,7 @@ fn wheel_glide_false_growth_virtual_rows_keeps_hot_with_zero_phantom_rigid_glide
             assert!(!rt.core().paint.pixel_snap.or_init().has_active_rigid(list_id));
             assert_eq!(rt.paint_keep_mismatches(), 0);
 
-            let total_nodes = rt.core().tree.nodes.len();
+            let total_nodes = rt.core().tree.live_len();
             if rt.core().tree.nodes_gen() == prev_gen {
                 assert!(
                     !moving,

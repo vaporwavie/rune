@@ -29,7 +29,7 @@ use crate::render::{Instance, Kind};
 #[doc(hidden)] pub mod trim;
 
 use diff::{
-    Scratch, add, area_u64, bounds_from_quad, changed_with_occlude_inline, checked_bounds,
+    Scratch, add, area_u64, bounds_from_quad, changed_with_edges_inline, checked_bounds,
     clip_bounds, cluster_many, intersect_rect, join,
 };
 #[cfg(any(test, feature = "test-hooks"))]
@@ -145,16 +145,15 @@ fn fade_stops_bits(stops: [f32; 2]) -> [u32; 2] {
     /// Cached adapter-aware partial-damage percentage cap keyed by GPU device identity.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
-    #[doc(hidden)] pub most_pct_cache: Option<(crate::compose::DeviceKey, u32)>,
+    #[doc(hidden)] pub most_pct_cache: plan::AdapterDamageCap,
     #[doc(hidden)] pub scratch: Scratch,
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub scroll: scroll::ScrollScratch,
     /// Per-instance scroll-hint continuity preserved across coasting ticks.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub scroll_continuity: plan::ScrollContinuity,
-    /// The last change seen, however much was drawn (frame-profile).
-    #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
-    #[doc(hidden)] pub seen: Option<[u32; 4]>,
+    #[doc(hidden)] pub last_spatial_frame_id: Option<u64>,
+    #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))] #[doc(hidden)] pub seen: Option<[u32; 4]>,
 }
 
 /// Rectangles `[x0, y0, x1, y1]` in the window's pixels.
@@ -342,25 +341,21 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn classify_changed_from_inline(
-    last: &[Instance],
-    instances: &[Instance],
-    size: (u32, u32),
-    atlas: GlyphAtlas,
-    prev_rasterized: u64,
-    scratch: &mut Scratch,
-    skip_prefix: usize,
-    most_pct: u32,
+    last: &[Instance], instances: &[Instance], size: (u32, u32), atlas: GlyphAtlas,
+    prev_rasterized: u64, scratch: &mut Scratch, skip_prefix: usize, most_pct: u32,
+) -> (InlineArea, &'static str, Option<[u32; 4]>) {
+    let edges = trim::trim_common_edges(last, instances, skip_prefix);
+    classify_changed_with_edges_inline(last, instances, size, atlas, prev_rasterized, scratch, edges, most_pct)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_changed_with_edges_inline(
+    last: &[Instance], instances: &[Instance], size: (u32, u32), atlas: GlyphAtlas,
+    prev_rasterized: u64, scratch: &mut Scratch, edges: (usize, usize), most_pct: u32,
 ) -> (InlineArea, &'static str, Option<[u32; 4]>) {
     let inplace_atlas_overwrite = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
-    let (now, raw_unchanged) = changed_with_occlude_inline(
-        last,
-        instances,
-        size,
-        scratch,
-        !inplace_atlas_overwrite,
-        skip_prefix,
-        most_pct,
-    );
+    let (now, raw_unchanged) =
+        changed_with_edges_inline(last, instances, size, scratch, !inplace_atlas_overwrite, edges, most_pct);
     let seen = match now {
         InlineArea::Rects(r) => r.iter().copied().reduce(join),
         InlineArea::All | InlineArea::Many => None,
@@ -619,7 +614,9 @@ mod dx12_copy_ring {
     }
 }
 
-/// Pure core of Linux Wayland Vulkan per-image preserving copy-ring targeting.
+/// Pure core of Linux Wayland Vulkan per-image preserving copy-ring targeting. Admits `Mailbox`
+/// alongside `AutoVsync`/`Fifo` via per-image history replay; DX12 stays on
+/// `copy_ring_present_mode_eligible`.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(
     not(any(
@@ -641,7 +638,8 @@ mod dx12_copy_ring {
     if !eligible
         || !wayland
         || !surface_presents_rects
-        || !copy_ring_present_mode_eligible(present_mode)
+        || !(copy_ring_present_mode_eligible(present_mode)
+            || matches!(present_mode, rune_gpu::PresentMode::Mailbox))
         || swap_generation == 0
     {
         return crate::render::CopyRingTarget::NonPreserving;
@@ -801,7 +799,7 @@ mod copy_ring_wayland_tests {
         use crate::render::CopyRingTarget;
         use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
-        for mode in [AutoVsync, Fifo] {
+        for mode in [AutoVsync, Fifo, Mailbox] {
             assert_eq!(
                 copy_ring_target_with_image(Some((2, true)), 7, mode, true, true, true),
                 CopyRingTarget::PreservingIndexed {
@@ -819,27 +817,29 @@ mod copy_ring_wayland_tests {
                 },
             );
         }
-        assert_eq!(
-            copy_ring_target_with_image(Some((0, true)), 7, Fifo, true, false, true),
-            CopyRingTarget::NonPreserving,
-        );
-        assert_eq!(
-            copy_ring_target_with_image(Some((0, true)), 7, Fifo, true, true, false),
-            CopyRingTarget::NonPreserving,
-        );
-        assert_eq!(
-            copy_ring_target_with_image(Some((0, true)), 7, Fifo, false, true, true),
-            CopyRingTarget::NonPreserving,
-        );
-        assert_eq!(
-            copy_ring_target_with_image(Some((0, true)), 0, Fifo, true, true, true),
-            CopyRingTarget::NonPreserving,
-        );
-        assert_eq!(
-            copy_ring_target_with_image(None, 7, Fifo, true, true, true),
-            CopyRingTarget::NonPreserving,
-        );
-        for mode in [Mailbox, Immediate, AutoNoVsync, FifoRelaxed] {
+        for mode in [Fifo, Mailbox] {
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 7, mode, true, false, true),
+                CopyRingTarget::NonPreserving,
+            );
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 7, mode, true, true, false),
+                CopyRingTarget::NonPreserving,
+            );
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 7, mode, false, true, true),
+                CopyRingTarget::NonPreserving,
+            );
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 0, mode, true, true, true),
+                CopyRingTarget::NonPreserving,
+            );
+            assert_eq!(
+                copy_ring_target_with_image(None, 7, mode, true, true, true),
+                CopyRingTarget::NonPreserving,
+            );
+        }
+        for mode in [Immediate, AutoNoVsync, FifoRelaxed] {
             assert_eq!(
                 copy_ring_target_with_image(Some((0, true)), 7, mode, true, true, true),
                 CopyRingTarget::NonPreserving,

@@ -338,6 +338,20 @@ pub(crate) const fn gpu_reveal_needs_redraw(
     base_reveal_redraw || (!hidden && !suspended && surface_unconfigured)
 }
 
+/// Like [`gpu_reveal_needs_redraw`], and also requires a redraw on reveal when Frame 0 has not yet
+/// presented (`!presented`, for example when a skipped redraw while occluded cleared `dirty` on an
+/// already-configured `Draw::Gpu` surface).
+#[inline]
+pub(crate) const fn gpu_reveal_needs_redraw_for(
+    base_reveal_redraw: bool,
+    surface_unconfigured: bool,
+    presented: bool,
+    hidden: bool,
+    suspended: bool,
+) -> bool {
+    gpu_reveal_needs_redraw(base_reveal_redraw, surface_unconfigured || !presented, hidden, suspended)
+}
+
 /// Action `resize_surface` should take for a GPU-backed web canvas on a non-zero resize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WebResizeSurfaceAction {
@@ -440,11 +454,14 @@ pub(crate) enum GpuStartup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuStartupEvent {
     /// Canvas is ready on a CPU-first page before Frame 0: starts the async WebGPU probe
-    /// immediately in parallel with font boot when `has_navigator_gpu && compiles_async`.
+    /// immediately in parallel with font boot on desktop when
+    /// `has_navigator_gpu && compiles_async && !is_mobile`. On mobile, defers until
+    /// `FirstPresented` (or non-degradable `NeedsGpu`) so Frame 0 presents first.
     CanvasReady {
         has_navigator_gpu: bool,
         compiles_async: bool,
         webgl_enabled: bool,
+        is_mobile: bool,
     },
     FirstPresented {
         at: crate::time::Instant,
@@ -512,9 +529,14 @@ impl GpuStartup {
         match (*self, event) {
             (
                 Self::Idle,
-                GpuStartupEvent::CanvasReady { has_navigator_gpu, compiles_async, webgl_enabled },
+                GpuStartupEvent::CanvasReady {
+                    has_navigator_gpu,
+                    compiles_async,
+                    webgl_enabled,
+                    is_mobile,
+                },
             ) => {
-                if has_navigator_gpu && compiles_async {
+                if has_navigator_gpu && compiles_async && !is_mobile {
                     *self = Self::ProbingEarly { webgl_enabled };
                     Effects::one(GpuStartupEffect::AskWebGpu)
                 } else {

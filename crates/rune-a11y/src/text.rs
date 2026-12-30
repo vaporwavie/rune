@@ -42,7 +42,9 @@ pub(super) fn is_text_run_in_root(node: &NodeRef<'_>, root_id: NodeId) -> bool {
 
 #[inline]
 fn is_empty_document_anchor(node: &NodeRef<'_>, root_id: NodeId) -> bool {
-    node.id() == root_id && node.role() == Role::Document && node.text_runs().next().is_none()
+    node.id() == root_id
+        && matches!(node.role(), Role::Document | Role::RootWebArea)
+        && node.text_runs().next().is_none()
 }
 
 #[inline]
@@ -173,6 +175,14 @@ impl<'a> InnerPosition<'a> {
         (norm.node.relative_index_path(root_node.id()), norm.character_index)
     }
 
+    pub(super) fn cmp_in(&self, other: &Self, root_node: &NodeRef<'_>) -> Ordering {
+        let a = self.biased_to_start(root_node);
+        let b = other.biased_to_start(root_node);
+        a.node
+            .cmp_relative_order(&b.node, root_node.id())
+            .then_with(|| a.character_index.cmp(&b.character_index))
+    }
+
     fn line_start(&self, root_node: &NodeRef<'_>) -> Self {
         let root_id = root_node.id();
         if self.node.id() == root_id {
@@ -253,12 +263,37 @@ impl<'a> TextPosition<'a> {
         &self.inner.node
     }
 
+    #[inline]
+    fn at(&self, node: NodeRef<'a>, character_index: usize) -> Self {
+        Self { root_node: self.root_node, inner: InnerPosition { node, character_index } }
+    }
+
     fn word_starts(&self, node: &NodeRef<'a>) -> &'a [u8] {
+        if self.root_node.is_password_input() { &[] } else { node.data().word_starts() }
+    }
+
+    fn run_starts_with_word(&self, node: &NodeRef<'a>) -> bool {
         if self.root_node.is_password_input() {
-            &[]
-        } else {
-            node.data().word_starts()
+            return true;
         }
+        let lengths = node.data().character_lengths();
+        let Some(&first_len) = lengths.first() else {
+            return false;
+        };
+        let Some(v) = node.data().value() else {
+            return true;
+        };
+        first_len > 0 && rune_text_types::segmenter::first_segment_is_word(v)
+    }
+
+    #[inline]
+    fn is_word_paragraph_start(&self) -> bool {
+        let starts_block = self.is_paragraph_start()
+            || (self.is_line_start()
+                && matches!(self.root_node.role(), Role::Document | Role::RootWebArea)
+                && self.inner.biased_to_end(&self.root_node).node.parent_id()
+                    != self.inner.node.parent_id());
+        starts_block && self.run_starts_with_word(&self.inner.node)
     }
 
     #[inline]
@@ -274,7 +309,7 @@ impl<'a> TextPosition<'a> {
     }
 
     pub fn is_word_start(&self) -> bool {
-        if self.is_paragraph_start() {
+        if self.is_word_paragraph_start() {
             return true;
         }
         let len = run_character_len(&self.inner.node);
@@ -317,7 +352,10 @@ impl<'a> TextPosition<'a> {
         self.is_document_start()
             || (self.is_line_start()
                 && !self.is_document_end()
-                && self.line_index().is_multiple_of(self.page_lines()))
+                && {
+                    let (idx, page) = page::line_index_and_page_lines(self);
+                    idx.is_multiple_of(page)
+                })
     }
 
     #[inline]
@@ -387,23 +425,7 @@ impl<'a> TextPosition<'a> {
     }
 
     pub fn to_line_index(&self) -> usize {
-        let mut pos = *self;
-        if !pos.is_line_start() {
-            pos = pos.backward_to_line_start();
-        }
-        let mut lines = 0usize;
-        for _ in 0..tree_node_cap(self.root_node.tree) {
-            if pos.is_document_start() {
-                break;
-            }
-            let next = pos.backward_to_line_start();
-            if next == pos {
-                break;
-            }
-            pos = next;
-            lines += 1;
-        }
-        lines
+        page::line_index(self)
     }
 
     #[inline]
@@ -483,13 +505,7 @@ impl<'a> TextPosition<'a> {
 
     pub fn backward_to_format_start(&self) -> Self {
         if self.inner.character_index != 0 {
-            let candidate = Self {
-                root_node: self.root_node,
-                inner: InnerPosition {
-                    node: self.inner.node,
-                    character_index: 0,
-                },
-            };
+            let candidate = self.at(self.inner.node, 0);
             if candidate.is_format_start() {
                 return candidate;
             }
@@ -498,10 +514,7 @@ impl<'a> TextPosition<'a> {
             if run_character_len(&node) == 0 {
                 continue;
             }
-            let candidate = Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node, character_index: 0 },
-            };
+            let candidate = self.at(node, 0);
             if candidate.is_format_start() {
                 return candidate;
             }
@@ -519,31 +532,18 @@ impl<'a> TextPosition<'a> {
             .filter(|&s| s > pos.character_index && s < len)
             .min()
         {
-            return Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node: pos.node, character_index: start },
-            };
+            return self.at(pos.node, start);
         }
         for node in pos.node.following_text_runs(&self.root_node) {
-            let start_pos = Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node, character_index: 0 },
-            };
-            if start_pos.is_paragraph_start() {
+            let start_pos = self.at(node, 0);
+            if start_pos.is_word_paragraph_start() {
                 return start_pos;
             }
             let len = node.data().character_lengths().len();
-            if let Some(start) = self
-                .word_starts(&node)
-                .iter()
-                .map(|&s| usize::from(s))
-                .filter(|&s| s < len)
-                .min()
+            if let Some(start) =
+                self.word_starts(&node).iter().map(|&s| usize::from(s)).filter(|&s| s < len).min()
             {
-                return Self {
-                    root_node: self.root_node,
-                    inner: InnerPosition { node, character_index: start },
-                };
+                return self.at(node, start);
             }
         }
         self.document_end()
@@ -563,42 +563,23 @@ impl<'a> TextPosition<'a> {
             .filter(|&s| s < self.inner.character_index && s < len)
             .max()
         {
-            return Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node: self.inner.node, character_index: start },
-            };
+            return self.at(self.inner.node, start);
         }
         if self.inner.character_index != 0 {
-            let candidate = Self {
-                root_node: self.root_node,
-                inner: InnerPosition {
-                    node: self.inner.node,
-                    character_index: 0,
-                },
-            };
-            if candidate.is_paragraph_start() {
+            let candidate = self.at(self.inner.node, 0);
+            if candidate.is_word_paragraph_start() {
                 return candidate;
             }
         }
         for node in self.inner.node.preceding_text_runs(&self.root_node) {
             let len = node.data().character_lengths().len();
-            if let Some(start) = self
-                .word_starts(&node)
-                .iter()
-                .map(|&s| usize::from(s))
-                .filter(|&s| s < len)
-                .max()
+            if let Some(start) =
+                self.word_starts(&node).iter().map(|&s| usize::from(s)).filter(|&s| s < len).max()
             {
-                return Self {
-                    root_node: self.root_node,
-                    inner: InnerPosition { node, character_index: start },
-                };
+                return self.at(node, start);
             }
-            let candidate = Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node, character_index: 0 },
-            };
-            if candidate.is_paragraph_start() {
+            let candidate = self.at(node, 0);
+            if candidate.is_word_paragraph_start() {
                 return candidate;
             }
         }
@@ -676,34 +657,12 @@ impl<'a> TextPosition<'a> {
         cur
     }
 
-    fn line_index(&self) -> usize {
-        let mut cur = if self.is_line_start() { *self } else { self.backward_to_line_start() };
-        let mut idx = 0usize;
-        for _ in 0..tree_node_cap(self.root_node.tree) {
-            if cur.is_document_start() { break; }
-            let prev = cur.backward_to_line_start();
-            if prev == cur { break; }
-            cur = prev;
-            idx += 1;
-        }
-        idx
-    }
-
-    fn page_lines(&self) -> usize {
-        let lh = self
-            .root_node
-            .text_runs()
-            .find_map(|r| (run_character_len(&r) > 0).then(|| node::positive_finite_height(&r)).flatten())
-            .or_else(|| self.root_node.text_runs().find_map(|r| node::positive_finite_height(&r)));
-        node::page_lines_from_bounds(&self.root_node, lh)
-    }
-
     pub fn forward_to_page_start(&self) -> Self {
         let start = self.biased_to_start();
         if start.is_document_end() { return start; }
-        let page = start.page_lines();
         let line_start = if start.is_line_start() { start } else { start.backward_to_line_start() };
-        let steps = (page - (line_start.line_index() % page)).min(tree_node_cap(self.root_node.tree));
+        let (idx, page) = page::line_index_and_page_lines(&line_start);
+        let steps = (page - (idx % page)).min(tree_node_cap(self.root_node.tree));
         let mut cur = line_start;
         for _ in 0..steps {
             let next = cur.forward_to_line_start();
@@ -721,9 +680,9 @@ impl<'a> TextPosition<'a> {
 
     pub fn backward_to_page_start(&self) -> Self {
         if self.is_document_start() { return *self; }
-        let page = self.page_lines();
         let line_start = if self.is_line_start() { *self } else { self.backward_to_line_start() };
-        let rem = line_start.line_index() % page;
+        let (idx, page) = page::line_index_and_page_lines(&line_start);
+        let rem = idx % page;
         let steps = if self.is_line_start() && rem == 0 { page } else { rem }
             .min(tree_node_cap(self.root_node.tree));
         let mut cur = line_start;
@@ -760,15 +719,12 @@ impl PartialOrd for TextPosition<'_> {
         if self.root_node.id() != other.root_node.id() {
             return None;
         }
-        Some(
-            self.inner
-                .comparable(&self.root_node)
-                .cmp(&other.inner.comparable(&self.root_node)),
-        )
+        Some(self.inner.cmp_in(&other.inner, &self.root_node))
     }
 }
 
 mod node;
+mod page;
 mod range;
 
 #[cfg_attr(not(any(windows, test)), allow(unused_imports))]
@@ -782,3 +738,4 @@ mod tests;
 
 #[cfg(test)] #[path = "text_empty_doc_tests.rs"] mod empty_doc_tests;
 #[cfg(test)] #[path = "text_page_format_tests.rs"] mod page_format_tests;
+#[cfg(test)] #[path = "text_word_tests.rs"] mod word_tests;

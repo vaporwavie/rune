@@ -57,6 +57,7 @@ impl El {
         if self.cold.input.is_none()
             && let Some(spec) = &mut self.text
         {
+            crate::el::TextSpec::ensure_unsealed_isolates(spec);
             spec.cold.live = Some(value.clone());
             spec.cold.live_reflow = reflow;
             #[cfg(debug_assertions)]
@@ -111,6 +112,7 @@ impl El {
         if t.redacted {
             return self;
         }
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         let len = t.content.len();
         let mut added = false;
         for (r, case) in ranges {
@@ -173,16 +175,136 @@ impl El {
         self
     }
 
+    /// Outlines glyphs in UTF-8 byte `range` by `width` points outside their contour in `color`,
+    /// drawn behind glyph fills and overriding any whole-element [`El::text_stroke`] on `range`.
+    ///
+    /// When multiple per-range stroke calls overlap, later calls win. `width` is clamped to
+    /// `0.0..=16.0` points. Passing a finite non-positive `width` or transparent `color`
+    /// suppresses an earlier element-level or per-range stroke on `range` (and is a no-op without
+    /// allocating cold text state when no stroke is set). Non-finite widths and empty, inverted,
+    /// or non-char-boundary ranges are ignored.
+    pub fn text_stroke_range(
+        self,
+        range: std::ops::Range<usize>,
+        width: f32,
+        color: Color,
+    ) -> Self {
+        self.text_stroke_ranges([(range, text_spec::TextStroke::new(width, color))])
+    }
+
+    /// Applies multiple per-range glyph outline strokes (see [`El::text_stroke_range`]).
+    pub fn text_stroke_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = (std::ops::Range<usize>, text_spec::TextStroke)>,
+    ) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let Some(t) = &mut self.text else {
+            return self;
+        };
+        if t.redacted {
+            return self;
+        }
+        let len = t.content.len().min(u32::MAX as usize);
+        for (r, stroke) in ranges {
+            if !stroke.width.is_finite() {
+                continue;
+            }
+            let start = r.start.min(len);
+            let end = r.end.min(len);
+            if start >= end
+                || !t.content.is_char_boundary(start)
+                || !t.content.is_char_boundary(end)
+            {
+                continue;
+            }
+            if stroke.width > 0.0 && stroke.color.a > 0.0 {
+                let st = text_spec::TextStroke::new(
+                    stroke.width.min(text_spec::MAX_TEXT_STROKE_WIDTH),
+                    stroke.color,
+                );
+                t.cold.text_stroke_ranges.push((start as u32, end as u32, Some(st)));
+            } else if t.cold.text_stroke.is_some() || !t.cold.text_stroke_ranges.is_empty() {
+                t.cold.text_stroke_ranges.push((start as u32, end as u32, None));
+            }
+        }
+        self
+    }
+
+    /// Draws a CSS-style drop shadow behind glyphs in UTF-8 byte `range`, overriding any
+    /// whole-element [`El::text_shadow`] layers on `range`.
+    ///
+    /// When multiple per-range shadow calls overlap, later calls win. `blur` is clamped to
+    /// `0.0..=32.0` points (`blur = 2σ`). Passing a transparent `color` (with finite offsets and
+    /// blur) suppresses earlier element-level or per-range shadows on `range` (and is a no-op
+    /// without allocating cold text state when no shadow is set). Non-finite parameters and empty,
+    /// inverted, or non-char-boundary ranges are ignored.
+    pub fn text_shadow_range(
+        self,
+        range: std::ops::Range<usize>,
+        dx: f32,
+        dy: f32,
+        blur: f32,
+        color: Color,
+    ) -> Self {
+        self.text_shadow_ranges([(range, text_spec::TextShadow::new(dx, dy, blur, color))])
+    }
+
+    /// Applies multiple per-range glyph drop shadows (see [`El::text_shadow_range`]).
+    pub fn text_shadow_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = (std::ops::Range<usize>, text_spec::TextShadow)>,
+    ) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let Some(t) = &mut self.text else {
+            return self;
+        };
+        if t.redacted {
+            return self;
+        }
+        let len = t.content.len().min(u32::MAX as usize);
+        let norm = |v: f32| if v == 0.0 { 0.0 } else { v };
+        for (r, shadow) in ranges {
+            if !shadow.x.is_finite() || !shadow.y.is_finite() || !shadow.blur.is_finite() {
+                continue;
+            }
+            let start = r.start.min(len);
+            let end = r.end.min(len);
+            if start >= end
+                || !t.content.is_char_boundary(start)
+                || !t.content.is_char_boundary(end)
+            {
+                continue;
+            }
+            if shadow.color.a > 0.0 {
+                let sh = text_spec::TextShadow {
+                    x: norm(shadow.x),
+                    y: norm(shadow.y),
+                    blur: norm(shadow.blur.clamp(0.0, text_spec::MAX_TEXT_SHADOW_BLUR)),
+                    color: shadow.color,
+                };
+                t.cold.text_shadow_ranges.push((start as u32, end as u32, Some(sh)));
+            } else if !t.cold.text_shadows.is_empty() || !t.cold.text_shadow_ranges.is_empty() {
+                t.cold.text_shadow_ranges.push((start as u32, end as u32, None));
+            }
+        }
+        self
+    }
+
     /// Removes all glyph drop shadows added via [`El::text_shadow`] or [`El::text_shadows`].
     #[inline]
     pub fn clear_text_shadows(&mut self) -> &mut Self {
         if let Some(t) = &mut self.text
-            && let Some(rare) = t
+            && let Some(extra) = t
                 .cold
                 .get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
         {
-            rare.text_shadows.clear();
+            extra.text_shadows.clear();
         }
         self
     }
@@ -211,12 +333,13 @@ impl El {
                 // Latch before storing so Thin LTO strips gradient glyph shading when unused.
                 crate::el::used::mark_text_gradient();
                 if t.cold.text_gradient != next { t.cold.text_gradient = next; }
-            } else if let Some(rare) = t
+            } else if let Some(extra) = t
                 .cold
                 .get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
             {
-                rare.text_gradient = None;
+                extra.text_gradient = None;
             }
         }
         self
@@ -243,6 +366,7 @@ impl El {
         }
         if let Some(t) = &mut self.text {
             if let Some(path) = path {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
                 rune_core::render_used::mark_layer_isolation();
                 t.selectable = false;
                 t.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false);
@@ -254,12 +378,13 @@ impl El {
                 if changed {
                     t.cold.text_path = next;
                 }
-            } else if let Some(rare) = t
+            } else if let Some(extra) = t
                 .cold
                 .get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
             {
-                rare.text_path = None;
+                extra.text_path = None;
             }
         }
         self

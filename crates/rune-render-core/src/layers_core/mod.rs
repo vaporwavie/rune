@@ -86,8 +86,14 @@ pub struct LayersCore {
     pub explicit_formats: Vec<rune_gpu::TextureFormat>,
     pub secondary_hdr: bool,
     pub hazards: crate::hash_bits::LayerHazards,
+    /// Monotonic frame sequence fed by hosts/runtime so resize-flight tracking observes skipped frames.
+    pub frame_seq: u64,
     pub top_scopes: Vec<(u32, u32)>,
     pub additive: Option<(rune_gpu::RenderPipeline, rune_gpu::RenderPipeline)>,
+    /// FX-free layer composite overrides populated by `defaults::add_layer_format` (for example
+    /// Windows DX12 WARP `PINNED_SLOT_LAYER` PSOs used by `scaled.rs` without `rune-render-fx`).
+    #[doc(hidden)]
+    pub core_composites: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     pub element_shaders: Option<crate::element_shader::Cache>,
     pub sync_element_shaders: bool,
     pub pending_shaders: Vec<rune_paint::ElementShaderDraw>,
@@ -95,12 +101,17 @@ pub struct LayersCore {
     pub pending_motion_blurs: Vec<rune_paint::LayerMotionBlurDraw>,
     pub pending_scroll_fade_blurs: Vec<rune_paint::LayerScrollFadeBlurDraw>,
     pub pending_drop_shadows: Vec<rune_paint::LayerDropShadowDraw>,
+    pub pending_render_effects: Vec<rune_paint::LayerRenderEffectDraw>,
     pub pending_backdrop_filters: Vec<rune_paint::BackdropFilterDraw>,
+    pub backdrop_blur_batching: crate::BackdropBlurBatching,
+    pub mobile_tbdr: bool,
     pub effect_backdrops: rune_paint::EffectBackdropState,
     pub blur_cohort: Vec<rune_paint::BlurCohortSlot>,
     pub descriptor_commit: DescriptorCommit,
     #[doc(hidden)]
     pub staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
+    #[doc(hidden)]
+    pub scaled_pad: Option<Box<crate::scaled::ScaledPadScratch>>,
     pub fx: Option<Box<dyn LayersFxBackend>>,
 }
 
@@ -123,8 +134,10 @@ impl Default for LayersCore {
             explicit_formats: Vec::new(),
             secondary_hdr: false,
             hazards: crate::hash_bits::LayerHazards::default(),
+            frame_seq: 0,
             top_scopes: Vec::new(),
             additive: None,
+            core_composites: Vec::new(),
             element_shaders: None,
             sync_element_shaders: false,
             pending_shaders: Vec::new(),
@@ -132,11 +145,15 @@ impl Default for LayersCore {
             pending_motion_blurs: Vec::new(),
             pending_scroll_fade_blurs: Vec::new(),
             pending_drop_shadows: Vec::new(),
+            pending_render_effects: Vec::new(),
             pending_backdrop_filters: Vec::new(),
+            backdrop_blur_batching: crate::BackdropBlurBatching::default(),
+            mobile_tbdr: false,
             effect_backdrops: rune_paint::EffectBackdropState::default(),
             blur_cohort: Vec::new(),
             descriptor_commit: DescriptorCommit::default(),
             staging_cpu_gauge: std::sync::Mutex::new(procwatch::Lease::empty(&STAGING_CPU_GAUGE)),
+            scaled_pad: None,
             fx: None,
         }
     }
@@ -201,6 +218,7 @@ impl LayersCore {
             masks: &self.pending_masks,
             motion_blurs: &self.pending_motion_blurs,
             drop_shadows: &self.pending_drop_shadows,
+            render_effects: &self.pending_render_effects,
             scroll_fade_blurs: &self.pending_scroll_fade_blurs,
         }
     }
@@ -255,6 +273,7 @@ impl LayersCore {
 
     #[inline]
     pub(crate) fn clear_blend_and_affine(&mut self) {
+        self.core_composites.clear();
         if let Some(fx) = &mut self.fx {
             fx.clear_blend_and_affine();
         }
@@ -329,6 +348,8 @@ impl LayersCore {
         self.target_binds.clear();
         self.hazards.clear();
         self.top_scopes = Vec::new();
+        self.core_composites.clear();
+        self.scaled_pad = None;
         if let Some(fx) = &mut self.fx {
             fx.clear_all();
         }
@@ -338,6 +359,13 @@ impl LayersCore {
     pub fn invalidate_caches_for_image_page(&mut self, page: usize) {
         if let Some(fx) = &mut self.fx {
             fx.invalidate_caches_for_image_page(page);
+        }
+    }
+
+    #[inline]
+    pub fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
+        if let Some(fx) = &mut self.fx {
+            fx.invalidate_caches_for_image_rect(page, rect);
         }
     }
 
@@ -356,28 +384,6 @@ impl LayersCore {
     }
 
     #[inline]
-    pub(crate) fn has_ready_pose_targets(
-        &self,
-        format: rune_gpu::TextureFormat,
-        instance_count: u32,
-        require_encoded: bool,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.has_ready_pose_targets(format, instance_count, require_encoded))
-    }
-
-    #[inline]
-    pub(crate) fn chrome_quads_outside_isolated_layers(
-        &self,
-        plan: &rune_present::PosePlan,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.chrome_quads_outside_isolated_layers(plan))
-    }
-
-    #[inline]
     pub fn is_explicit_format(&self, f: rune_gpu::TextureFormat) -> bool {
         self.explicit_formats.contains(&f)
     }
@@ -386,18 +392,6 @@ impl LayersCore {
         if !self.explicit_formats.contains(&f) {
             self.explicit_formats.push(f);
         }
-    }
-
-    pub fn plan_disjoint_from_pose_range(&self, start: usize, end: usize) -> bool {
-        start <= end
-            && self.pending_backdrop_filters.is_empty()
-            && self.effect_backdrops.pending.is_empty()
-            && self.pending_scroll_fade_blurs.is_empty()
-            && self.pending_shaders.is_empty()
-            && self
-                .fx
-                .as_deref()
-                .is_none_or(|fx| fx.plan_disjoint_from_pose_range(start, end))
     }
 
     #[inline]
@@ -543,10 +537,12 @@ impl LayersCore {
             .saturating_add(vec_cap(&self.pending_motion_blurs))
             .saturating_add(vec_cap(&self.pending_scroll_fade_blurs))
             .saturating_add(vec_cap(&self.pending_drop_shadows))
+            .saturating_add(vec_cap(&self.pending_render_effects))
             .saturating_add(vec_cap(&self.pending_backdrop_filters))
             .saturating_add(self.effect_backdrops.heap_bytes())
             .saturating_add(vec_cap(&self.explicit_formats))
             .saturating_add(vec_cap(&self.top_scopes))
+            .saturating_add(vec_cap(&self.core_composites))
             .saturating_add(vec_cap(&self.hazards.entries))
             .saturating_add(vec_cap(&self.hazards.scopes))
     }

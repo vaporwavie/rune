@@ -54,6 +54,14 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn hide(&self) { self.shared.core.hide(); }
 
+    /// Release the initial presentation hold configured by
+    /// [`WindowOptions::defer_first_present`](crate::WindowOptions::defer_first_present),
+    /// revealing the main window and scheduling a redraw with the latest application state.
+    /// No-op when no hold is active, the window was already released or hidden, or on web, iOS,
+    /// and Android.
+    #[inline]
+    pub fn release_first_present(&self) { self.shared.core.release_first_present(); }
+
     /// Hide the entire application, matching Command-H (`[NSApp hide:nil]`) on macOS: orders out
     /// every window of the app, resigns active status, and shows the app again when its Dock icon
     /// is clicked or [`Self::unhide_app`] is called. Applied on the main thread after the current
@@ -273,12 +281,79 @@ impl<S: 'static> AppHandle<S> {
         self.shared.push_update(Box::new(f));
     }
 
+    /// Runs `f` on the UI thread against shared state `S` and a [`Tx`] scoped strictly to
+    /// `window`, in call order.
+    ///
+    /// Unlike [`Self::update`], [`Tx`] operations such as [`Tx::focus`], [`Tx::focus_in`],
+    /// [`Tx::focus_when_shown`], [`Tx::focus_next_in`], [`Tx::focus_previous_in`],
+    /// [`Tx::blur`], [`Tx::scroll_into_view`], [`Tx::scroll_key_to`], [`Tx::announce`], and motion
+    /// requests target `window`'s own retained tree, focus state, and accessibility tree without
+    /// disturbing sibling windows. Mutating shared state `S` still marks and wakes every other
+    /// window sharing `S`. Works for both the primary window and shared secondary windows opened
+    /// via [`App::shared_window`](crate::App::shared_window), [`Self::open_shared_window`], or
+    /// [`Tx::open_shared_window`].
+    ///
+    /// Updates queued before `window` starts drain in FIFO order once `window` attaches, so focus
+    /// and scroll requests apply on its first frame. Ignored (dropping `f`) on `wasm32`, after
+    /// `window` closes or fails to open, after the owning app closes, or when `window` belongs to
+    /// a different [`App`](crate::App) (including independent [`App::window`](crate::App::window)
+    /// and [`open_window`](crate::open_window) windows).
+    pub fn update_window(
+        &self,
+        window: &crate::WindowHandle,
+        f: impl FnOnce(&mut S, &mut Tx) + Send + 'static,
+    ) {
+        self.update_window_if(window, move |s, tx| {
+            f(s, tx);
+            true
+        });
+    }
+
+    /// Conditional variant of [`Self::update_window`] matching [`Self::update_if`]: `f` returns
+    /// whether it changed shared state `S` that views read.
+    ///
+    /// Returning `false` skips dirtying sibling windows while still applying any [`Tx`] requests
+    /// made on `window` (such as [`Tx::focus`], [`Tx::blur`], [`Tx::scroll_into_view`], or
+    /// [`Tx::announce`]). Ignored (dropping `f`) on `wasm32`, after `window` closes or fails to
+    /// open, after the owning app closes, or when `window` belongs to a different
+    /// [`App`](crate::App).
+    pub fn update_window_if(
+        &self,
+        window: &crate::WindowHandle,
+        f: impl FnOnce(&mut S, &mut Tx) -> bool + Send + 'static,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        window.push_window_update(&self.shared, Box::new(f));
+        #[cfg(target_arch = "wasm32")]
+        let _ = (window, f);
+    }
+
+    /// Runs `f` on the UI thread with the window's [`Runtime`](crate::Runtime), in call order
+    /// after any [`Self::update`] or [`Self::update_if`] calls queued before it.
+    ///
+    /// Before `f` runs, earlier uncommitted updates and queued input are flushed with a zero-`dt`
+    /// step so `f` sees the current view even while the window is covered and draws no frames.
+    /// Input or state changes that `f` queues (such as `pointer_down` or `key`) are likewise
+    /// handled before the next queued `inspect` runs, without waiting for a drawn frame. A call
+    /// that only reads an up-to-date runtime asks for no frame; one that changes the runtime draws
+    /// as [`Self::update`] does.
+    ///
+    /// Supported on native window hosts and headless runtimes. Hosts that cannot lend a
+    /// `Runtime` (such as web) drop `f` without running it.
+    pub fn inspect(&self, f: impl FnOnce(&mut crate::Runtime<S>) + Send + 'static) {
+        self.shared.push_inspect(Box::new(f));
+    }
+
     /// Captures the running app's current laid-out frame as a static `[data-rune-static]` HTML
     /// and CSS first-frame snapshot on the UI thread without mutating layout, scroll, or
     /// animations.
     ///
     /// Call [`Tx::live_only`](crate::Tx::live_only) inside `f` when persisting the snapshot
     /// without changing view state so no extra view rebuild is triggered.
+    ///
+    /// Requires the `static-html-snapshot` Cargo feature on `rune` (implied by `default`,
+    /// `headless`, `devtools`, and `tooling`, and independent of `a11y-tree`). Otherwise, `f`
+    /// receives `Err(StaticHtmlError::FeatureDisabled)`.
     pub fn snapshot_static_html(
         &self,
         opts: crate::StaticHtmlOptions,
@@ -330,16 +405,16 @@ impl<S: 'static> AppHandle<S> {
     /// before [`App::run`](crate::App::run)). Requests queued on the returned handle before it
     /// starts apply once the window opens. Mutating `S` in either window or via
     /// [`AppHandle::update`] automatically marks all windows sharing `S` dirty and wakes them
-    /// for the next frame. On `wasm32` (single-canvas web), returns a handle without opening a
-    /// window.
+    /// for the next frame. On `wasm32`, opens a same-origin browser popup window via `window.open`
+    /// (subject to browser popup-blocker rules; blocked opens close the handle and invoke
+    /// [`SharedWindowSpec::on_open_failed`](crate::SharedWindowSpec::on_open_failed)).
     pub fn open_shared_window(&self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
         let handle = crate::WindowHandle::new(&spec.key);
         #[cfg(not(target_arch = "wasm32"))]
+        handle.set_update_owner(self.shared.core.id());
         if !self.shared.push_shared_window(spec, handle.clone()) {
             mark_parent_closed_core(&handle);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = spec;
         handle
     }
 
@@ -392,14 +467,9 @@ impl<S: 'static> AppHandle<S> {
     ///
     /// To capture the previous handler so it can be restored later, prefer
     /// [`Self::claim_url_scheme`].
+    #[inline]
     pub fn register_url_scheme(&self, scheme: &str) -> RegisterUrlScheme {
-        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
-        let reply = UrlSchemeReply(slot.clone());
-        match check_url_scheme(scheme) {
-            Err(e) => reply.send(Err(e)),
-            Ok(scheme) => enqueue_url_scheme(self, UrlSchemeRequest::Register { scheme, reply }),
-        }
-        RegisterUrlScheme { slot }
+        register_url_scheme_core(scheme, &mut |req| enqueue_url_scheme(self, req))
     }
 
     /// Queries the system's current default handler for `scheme` (`"myapp"`, without `:` or `//`)
@@ -407,14 +477,9 @@ impl<S: 'static> AppHandle<S> {
     ///
     /// Callable from any thread; headless runs and tests answer from the runtime's in-memory
     /// handler map without touching the host OS.
+    #[inline]
     pub fn url_scheme_status(&self, scheme: &str) -> UrlSchemeStatusFuture {
-        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
-        let reply = UrlSchemeReply(slot.clone());
-        match check_url_scheme(scheme) {
-            Err(e) => reply.send(Err(e)),
-            Ok(scheme) => enqueue_url_scheme(self, UrlSchemeRequest::Status { scheme, reply }),
-        }
-        UrlSchemeStatusFuture { slot }
+        url_scheme_status_core(scheme, &mut |req| enqueue_url_scheme(self, req))
     }
 
     /// Snapshots the prior default handler for `scheme` and makes this app the system's default
@@ -425,14 +490,9 @@ impl<S: 'static> AppHandle<S> {
     /// Headless runs and tests record the scheme for
     /// [`Runtime::take_url_scheme_requests`](crate::Runtime::take_url_scheme_requests) and update
     /// the in-memory handler map without touching the host OS.
+    #[inline]
     pub fn claim_url_scheme(&self, scheme: &str) -> ClaimUrlScheme {
-        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
-        let reply = UrlSchemeReply(slot.clone());
-        match check_url_scheme(scheme) {
-            Err(e) => reply.send(Err(e)),
-            Ok(scheme) => enqueue_url_scheme(self, UrlSchemeRequest::Claim { scheme, reply }),
-        }
-        ClaimUrlScheme { slot }
+        claim_url_scheme_core(scheme, &mut |req| enqueue_url_scheme(self, req))
     }
 
     /// Restores the previous default handler captured by [`Self::claim_url_scheme`], or removes
@@ -441,25 +501,13 @@ impl<S: 'static> AppHandle<S> {
     /// Always checks whether this app is currently the default handler first: if another
     /// application has taken over `scheme`, returns
     /// `Ok(UrlSchemeRestore::NotCurrentDefault)` without modifying system registrations.
+    #[inline]
     pub fn restore_url_scheme(
         &self,
         scheme: &str,
         previous: Option<&UrlSchemeRestoreToken>,
     ) -> RestoreUrlScheme {
-        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
-        let reply = UrlSchemeReply(slot.clone());
-        match check_url_scheme(scheme) {
-            Err(e) => reply.send(Err(e)),
-            Ok(scheme) => enqueue_url_scheme(
-                self,
-                UrlSchemeRequest::Restore {
-                    scheme,
-                    previous: previous.cloned(),
-                    reply,
-                },
-            ),
-        }
-        RestoreUrlScheme { slot }
+        restore_url_scheme_core(scheme, previous, &mut |req| enqueue_url_scheme(self, req))
     }
 
     /// Removes this app's per-user default registration for `scheme` if this app is still the
@@ -619,6 +667,70 @@ impl Drop for PendingUrlScheme {
     }
 }
 
+fn prepare_url_scheme<T>(
+    scheme: &str,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+    build: impl FnOnce(String, UrlSchemeReply<T>) -> UrlSchemeRequest,
+) -> Arc<Mutex<UrlSchemeSlot<T>>> {
+    let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
+    let reply = UrlSchemeReply(slot.clone());
+    match check_url_scheme(scheme) {
+        Err(e) => reply.send(Err(e)),
+        Ok(scheme) => enqueue(build(scheme, reply)),
+    }
+    slot
+}
+
+#[inline(never)]
+fn register_url_scheme_core(
+    scheme: &str,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+) -> RegisterUrlScheme {
+    RegisterUrlScheme {
+        slot: prepare_url_scheme(scheme, enqueue, |scheme, reply| {
+            UrlSchemeRequest::Register { scheme, reply }
+        }),
+    }
+}
+
+#[inline(never)]
+fn url_scheme_status_core(
+    scheme: &str,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+) -> UrlSchemeStatusFuture {
+    UrlSchemeStatusFuture {
+        slot: prepare_url_scheme(scheme, enqueue, |scheme, reply| {
+            UrlSchemeRequest::Status { scheme, reply }
+        }),
+    }
+}
+
+#[inline(never)]
+fn claim_url_scheme_core(
+    scheme: &str,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+) -> ClaimUrlScheme {
+    ClaimUrlScheme {
+        slot: prepare_url_scheme(scheme, enqueue, |scheme, reply| {
+            UrlSchemeRequest::Claim { scheme, reply }
+        }),
+    }
+}
+
+#[inline(never)]
+fn restore_url_scheme_core(
+    scheme: &str,
+    previous: Option<&UrlSchemeRestoreToken>,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+) -> RestoreUrlScheme {
+    RestoreUrlScheme {
+        slot: prepare_url_scheme(scheme, enqueue, |scheme, reply| {
+            UrlSchemeRequest::Restore { scheme, previous: previous.cloned(), reply }
+        }),
+    }
+}
+
+#[inline(never)]
 fn enqueue_url_scheme<S: 'static>(handle: &AppHandle<S>, request: UrlSchemeRequest) {
     let mut pending = PendingUrlScheme(Some(request));
     handle.update_if(move |_, tx| {
@@ -651,7 +763,6 @@ fn unlock_session_core(core: &super::SharedCore) {
     let _ = core;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
 fn mark_parent_closed_core(handle: &crate::WindowHandle) {

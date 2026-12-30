@@ -6,6 +6,39 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
+/// Returns `Some(end)` (exclusive) for `node`'s same-band subtree only when it occupies contiguous
+/// dense pre-order slots `node..end`. Reuses `PaintKeep::cur_dense_preorder` when `keep_begin`
+/// populated it (`k.on`); on recording-only (`!k.on`) frames before `keep_end` runs, verifies
+/// contiguity via `subtree_len_and_dense` and ensures no exiting slot sits below `end` (so
+/// `CyclePaint::observe_node`'s `node >= end` check cannot miss a recycled exiting child).
+#[inline]
+pub(super) fn dense_subtree_end(rt: &RuntimeCore, node: usize) -> Option<usize> {
+    let k = rt.paint.keep.or_init();
+    if k.cur_dense_preorder {
+        return Some(super::super::slide::subtree_end(&rt.tree, node));
+    }
+    if k.on {
+        return None;
+    }
+    let (len, dense) = crate::runtime::paint::helpers::subtree_len_and_dense(&rt.tree, node);
+    if !dense || len == 0 {
+        return None;
+    }
+    let end = node.saturating_add(len);
+    (!rt.tree.has_exiting() || rt.tree.exiting_slots().all(|s| s >= end)).then_some(end)
+}
+
+/// Whether `list` contains any slot index in `[start, end)`, using binary search only when `list`
+/// is guaranteed ascending by `SlotId` (dense pre-order).
+#[inline]
+pub(super) fn list_has_in_range(list: &[usize], sorted: bool, start: usize, end: usize) -> bool {
+    if sorted {
+        sorted_has_in_range(list, start, end)
+    } else {
+        list.iter().any(|&i| (start..end).contains(&i))
+    }
+}
+
 /// Whether `base_a` stays strictly on one side of the `0.0005` primitive alpha cull across
 /// `[min_stop, max_stop]`, with a tiny `1e-6` margin for float rounding.
 #[inline]
@@ -20,6 +53,10 @@ impl CyclePaint {
             if oc.node != node { self.disqualify_open("a cycle with a nested loop"); }
             return false;
         }
+        if let Some(os) = &self.open_sequence {
+            if os.node != node { self.disqualify_open("a cycle with a nested loop"); }
+            return false;
+        }
         true
     }
 }
@@ -30,14 +67,15 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
     /// cycle slot or shifts recorded slots on a fold. Returns `true` when `end_layer` removed the
     /// layer marker (`instances.len() < before`).
     fn end_paint_layer(
-        &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
+        &mut self, tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>,
         surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         start: usize, surface_start: usize,
     ) -> bool {
         let before = instances.len();
         let opacity = instances[start].fill[3];
         let is_cycle = self.keep.or_init().cycles.open_cycle.as_ref().is_some_and(|oc| oc.layer_start == start);
-        let is_track = !is_cycle && self.keep.or_init().cycles.open_track.as_ref().is_some_and(|ot| ot.layer_start == start);
+        let is_sequence = !is_cycle && self.keep.or_init().cycles.open_sequence.as_ref().is_some_and(|os| os.layer_start == start);
+        let is_track = !is_cycle && !is_sequence && self.keep.or_init().cycles.open_track.as_ref().is_some_and(|ot| ot.layer_start == start);
         let primitives = before - start - 1;
         if primitives == 0 && surfaces.len() == surface_start {
             let p3 = instances[start].params[3];
@@ -52,6 +90,9 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
                 true
             } else if p3 == crate::render::LAYER_DROP_SHADOW_PARAM {
                 if self.layer_drop_shadows.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_drop_shadows.pop(); }
+                true
+            } else if p3 == crate::render::LAYER_RENDER_EFFECT_PARAM {
+                if self.layer_render_effects.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_render_effects.pop(); }
                 true
             } else {
                 false
@@ -69,7 +110,7 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
             draw.refresh_hash();
             instances[start].uv = crate::render::pack_u64_f32(draw.state_hash);
         }
-        let unscaled = ((is_cycle || is_track) && (1..=8).contains(&primitives)).then(|| {
+        let unscaled = ((is_cycle || is_sequence || is_track) && (1..=8).contains(&primitives)).then(|| {
             let mut buf: [Instance; 8] = [bytemuck::Zeroable::zeroed(); 8];
             buf[..primitives].copy_from_slice(&instances[start + 1..start + 1 + primitives]);
             (buf, primitives)
@@ -80,14 +121,16 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
             self.shift_selection_rect_indices_signed(start + 1, -1);
             crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.effect_backdrops, start);
             crate::runtime::paint::slots::shift_backdrop_filters_folded(&mut self.backdrop_filters, instances, start);
-            if (is_cycle || is_track) && primitives > 1 {
+            if (is_cycle || is_sequence || is_track) && primitives > 1 {
                 self.keep.or_insert().cycles.exclude_multi_fold_geometry_slots(start);
             }
         }
         if is_cycle {
-            self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
+            self.finish_cycle_layer(tree, instances, surfaces.len(), start, before, primitives, folded, unscaled);
+        } else if is_sequence {
+            sequence::finish_layer(self, tree, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if is_track {
-            self.finish_track_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
+            self.finish_track_layer(tree, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if folded {
             self.keep.or_insert().cycles.layer_folded(start, primitives, opacity);
         }
@@ -96,7 +139,7 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
 
     #[allow(clippy::too_many_arguments)]
     fn finish_cycle_layer(
-        &mut self, nodes: &[Node], instances: &[Instance], surfaces_len: usize,
+        &mut self, tree: &crate::runtime::types::TreeState, instances: &[Instance], surfaces_len: usize,
         start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>,
     ) {
         let Some(oc) = self.keep.or_insert().cycles.open_cycle.take() else { return };
@@ -110,14 +153,15 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.layer_drop_shadows.len() != oc.drop_shadow_start || self.backdrop_filters.len() != oc.backdrop_filter_start || self.effect_backdrops.len() != oc.effect_backdrop_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.layer_drop_shadows.len() != oc.drop_shadow_start || self.layer_render_effects.len() != oc.render_effect_start || self.backdrop_filters.len() != oc.backdrop_filter_start || self.effect_backdrops.len() != oc.effect_backdrop_start
         {
             self.keep.or_insert().cycles.note_missed("a cycle in a layer");
             return;
         }
-        let mut has_rewind_target = nodes[oc.node].key.is_some() || nodes[oc.node].trace_name.is_some();
+        let mut has_rewind_target = tree.node(oc.node).key.is_some() || tree.node(oc.node).trace_name.is_some();
         let mut descendants = Vec::with_capacity(oc.end.saturating_sub(oc.node + 1));
-        for (j, m) in nodes.iter().enumerate().take(oc.end).skip(oc.node + 1) {
+        let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, oc.node);
+        while let Some(j) = sub.next(tree) { let m = tree.node(j);
             if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
                 self.keep.or_insert().cycles.note_missed("a cycle with a nested loop");
                 return;
@@ -171,8 +215,8 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
         } else {
             // Layer remained open: ensure every primitive inside is a plain GPU record (no cached,
             // shaded, blurred, or turned nested layer, effect slot, or backdrop blur).
-            let ok = instances.get(start).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
-                && instances.get(before).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END)
+            let ok = instances.get(start).is_some_and(|q| q.kind() == Some(crate::render::Kind::Layer))
+                && instances.get(before).is_some_and(|q| q.kind() == Some(crate::render::Kind::LayerEnd))
                 && instances[start + 1..before].iter().all(|q| match q.kind() {
                     Some(crate::render::Kind::Effect | crate::render::Kind::BackdropBlur) | None => false,
                     Some(crate::render::Kind::Layer) => q.params[3] == 0.0 && q.params[2] == 0.0 && q.border[1] == 0.0,
@@ -191,7 +235,7 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
         let rewind_exact = !has_rewind_target
             || (oc.opacity_scale == 1.0
                 && descendants.iter().all(|&(j, op_scale, _)| {
-                    !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
+                    !(tree.node(j).key.is_some() || tree.node(j).trace_name.is_some()) || op_scale == 1.0
                 }));
         self.keep.or_insert().cycles.has_keyed_cycle |= has_rewind_target;
         self.keep.or_insert().cycles.has_inexact_rewind_cycle |= !rewind_exact;
@@ -204,8 +248,8 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintStateCycleLayersExt {
-    fn end_paint_layer(&mut self, nodes: &[Node], instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, start: usize, surface_start: usize) -> bool;
-    fn finish_cycle_layer(&mut self, nodes: &[Node], instances: &[Instance], surfaces_len: usize, start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>);
+    fn end_paint_layer(&mut self, tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, start: usize, surface_start: usize) -> bool;
+    fn finish_cycle_layer(&mut self, tree: &crate::runtime::types::TreeState, instances: &[Instance], surfaces_len: usize, start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>);
 }
 
 impl PaintCycleLayersCoreExt for RuntimeCore {
@@ -213,10 +257,19 @@ impl PaintCycleLayersCoreExt for RuntimeCore {
     /// turn it into a cycle slot (either open layer or folded single primitive) once its subtree
     /// completes.
     fn maybe_open_cycle_layer(&mut self, info: CycleLayerOpen) {
-        let n = &self.tree.nodes[info.node];
-        let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {
-            self.maybe_open_track_layer(&info);
-            return;
+        let n = self.tree.node(info.node);
+        let curve = match n.looping.as_ref().map(|l| l.kind) {
+            Some(rune_motion::LoopKind::OpacityCycle(curve)) => curve,
+            Some(rune_motion::LoopKind::Sequence(seq)) => {
+                if self.paint.keep.or_insert().cycles.check_cycle_nesting(info.node) {
+                    sequence::maybe_open_layer(self, &info, seq);
+                }
+                return;
+            }
+            _ => {
+                self.maybe_open_track_layer(&info);
+                return;
+            }
         };
         if !self.paint.keep.or_insert().cycles.check_cycle_nesting(info.node) { return; }
         if self.motion.loop_held(n.id, self.reduced_motion) || !n.a11y.hidden || !info.visible || !info.loop_vis || info.blocked_layer
@@ -232,7 +285,7 @@ impl PaintCycleLayersCoreExt for RuntimeCore {
         if !(info.base_opacity > 0.0 && info.base_opacity * min_stop > 0.001 && scale > 0.0 && scale * min_stop > 0.001) {
             return;
         }
-        let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
+        let Some(end) = dense_subtree_end(self, info.node) else { return };
         let cycles = &mut self.paint.keep.or_insert().cycles;
         let icon_start = cycles.icons.len();
         cycles.open_cycle = Some(OpenCycle {
@@ -241,7 +294,7 @@ impl PaintCycleLayersCoreExt for RuntimeCore {
             icon_start, surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(), shader_start: self.paint.element_shaders.len(),
             mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(),
-            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), drop_shadow_start: self.paint.layer_drop_shadows.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), effect_backdrop_start: self.paint.effect_backdrops.len(), rect: info.rect, disqualified: None,
+            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), drop_shadow_start: self.paint.layer_drop_shadows.len(), render_effect_start: self.paint.layer_render_effects.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), effect_backdrop_start: self.paint.effect_backdrops.len(), rect: info.rect, disqualified: None,
         });
     }
 
@@ -250,10 +303,19 @@ impl PaintCycleLayersCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo) {
-        let n = &self.tree.nodes[info.node];
-        let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {
-            self.maybe_record_leaf_track(&info);
-            return;
+        let n = self.tree.node(info.node);
+        let curve = match n.looping.as_ref().map(|l| l.kind) {
+            Some(rune_motion::LoopKind::OpacityCycle(curve)) => curve,
+            Some(rune_motion::LoopKind::Sequence(seq)) => {
+                if self.paint.keep.or_insert().cycles.check_cycle_nesting(info.node) {
+                    sequence::maybe_record_leaf(self, &info, seq);
+                }
+                return;
+            }
+            _ => {
+                self.maybe_record_leaf_track(&info);
+                return;
+            }
         };
         if !self.paint.keep.or_insert().cycles.check_cycle_nesting(info.node) { return; }
         if !info.eligible || self.motion.loop_held(n.id, self.reduced_motion) || !n.a11y.hidden

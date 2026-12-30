@@ -40,8 +40,8 @@ pub(crate) use deps::{InlineHold, InlineRev, PullDep};
 #[doc(hidden)]
 pub use deps::{DepsCheck, RecordedDep, all_deps_hold, check_deps_inline, dedup_deps};
 use slab::{
-    CellKey, DEAD, alloc_cell, alloc_id, bump_cell, entry_holds, free_cell, read_live_version,
-    read_token_version, snapshot_version,
+    CellKey, DEAD, alloc_cell, alloc_id, bump_tracked_key, drop_tracked_key, entry_holds,
+    read_live_version, read_token_version, snapshot_version,
 };
 
 /// Maximum number of inactive [`ReadFrame`] slots retained in the thread-local stack once idle.
@@ -153,7 +153,7 @@ impl ReadStack {
     }
 }
 
-thread_local! {
+crate::tls::thread_local! {
     /// Monotonic per-thread mutation epoch (starts at 1; bumped on thread-exclusive Tracked writes/drops and local selector invalidations).
     static WRITE_EPOCH: Cell<u64> = const { Cell::new(1) };
     /// How many regions are building: reads are recorded only inside one.
@@ -231,7 +231,7 @@ impl<T> Tracked<T> {
             return false;
         }
         let prev = std::mem::replace(&mut this.value, value);
-        bump(this.key);
+        bump_tracked_key(this.key);
         drop(prev);
         true
     }
@@ -239,7 +239,7 @@ impl<T> Tracked<T> {
     /// Marks the value changed without borrowing it: for a value with interior mutability that
     /// changed behind a shared reference.
     pub fn touch(this: &Self) {
-        bump(this.key);
+        bump_tracked_key(this.key);
     }
 
     /// The value's unique, strictly monotonic 64-bit cell id.
@@ -327,33 +327,34 @@ impl TrackedToken {
 }
 
 #[inline]
+fn with_active_frame(f: impl FnOnce(&mut ReadFrame)) {
+    // `try_with` fails only once this thread's locals are torn down; no region can be
+    // recording reads then, so there is nothing to record into.
+    READS.try_with(|r| {
+        if let Some(frame) = r.borrow_mut().active_mut() { f(frame); }
+    }).ok();
+}
+
+#[inline]
 fn record_key(key: CellKey) {
-    if RECORDING.get() > 0 {
-        // `try_with` fails only once this thread's locals are torn down; no region can be
-        // recording reads then, so there is nothing to record into.
-        READS
-            .try_with(|r| {
-                if let Some(frame) = r.borrow_mut().active_mut()
-                    && frame.keys.last() != Some(&key)
-                {
-                    frame.keys.push(key);
-                }
-            })
-            .ok();
-    }
+    if is_recording() { record_key_active(key); }
+}
+
+#[inline(never)]
+fn record_key_active(key: CellKey) {
+    with_active_frame(|frame| {
+        if frame.keys.last() != Some(&key) { frame.keys.push(key); }
+    });
 }
 
 #[inline]
 pub(crate) fn record_dep(dep: RecordedDep) {
-    if RECORDING.get() > 0 {
-        READS
-            .try_with(|r| {
-                if let Some(frame) = r.borrow_mut().active_mut() {
-                    frame.deps.push(dep);
-                }
-            })
-            .ok();
-    }
+    if is_recording() { record_dep_active(dep); }
+}
+
+#[inline(never)]
+fn record_dep_active(dep: RecordedDep) {
+    with_active_frame(|frame| frame.deps.push(dep));
 }
 
 /// Appends already-recorded pull-validated selector dependencies into the active read frame
@@ -361,15 +362,12 @@ pub(crate) fn record_dep(dep: RecordedDep) {
 #[doc(hidden)]
 #[inline]
 pub fn record_deps(deps: &[RecordedDep]) {
-    if RECORDING.get() > 0 && !deps.is_empty() {
-        READS
-            .try_with(|r| {
-                if let Some(frame) = r.borrow_mut().active_mut() {
-                    frame.deps.extend_from_slice(deps);
-                }
-            })
-            .ok();
-    }
+    if is_recording() && !deps.is_empty() { record_deps_active(deps); }
+}
+
+#[inline(never)]
+fn record_deps_active(deps: &[RecordedDep]) {
+    with_active_frame(|frame| frame.deps.extend_from_slice(deps));
 }
 
 impl<T> std::ops::Deref for Tracked<T> {
@@ -384,7 +382,7 @@ impl<T> std::ops::Deref for Tracked<T> {
 impl<T> std::ops::DerefMut for Tracked<T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        bump(self.key);
+        bump_tracked_key(self.key);
         &mut self.value
     }
 }
@@ -393,10 +391,9 @@ impl<T> std::ops::DerefMut for Tracked<T> {
 /// dropped, so a region that read it builds again; a swapped-out value kept alive doesn't, so
 /// assign through it (`*field = value`) instead.
 impl<T> Drop for Tracked<T> {
+    #[inline]
     fn drop(&mut self) {
-        if free_cell(self.key) {
-            bump_epoch();
-        }
+        drop_tracked_key(self.key);
     }
 }
 
@@ -474,13 +471,6 @@ impl<T> From<T> for Tracked<T> {
     }
 }
 
-#[inline]
-fn bump(key: CellKey) {
-    if bump_cell(key) {
-        bump_epoch();
-    }
-}
-
 /// Whether every packed generational `(key, version)` pair still matches a live cell at the exact
 /// recorded generation and version across all threads.
 #[doc(hidden)]
@@ -528,7 +518,11 @@ pub fn shrink_tracked_slab() {
 
 /// Whether raw tracked reads currently contribute to a recording scope.
 #[doc(hidden)]
-pub fn is_recording() -> bool { RECORDING.get() > 0 }
+#[inline] pub fn is_recording() -> bool { RECORDING.try_with(Cell::get).unwrap_or(0) > 0 }
+
+/// Current active (unpaused) `ReadScope` nesting depth on this thread.
+#[doc(hidden)]
+#[inline] pub fn recording_depth() -> u32 { RECORDING.try_with(Cell::get).unwrap_or(0) }
 
 /// Temporarily suppress raw reads, while allowing nested regions to record their own.
 #[doc(hidden)]
@@ -549,7 +543,7 @@ impl Drop for Paused {
 /// A region starts building: its reads go to a frame of their own.
 #[doc(hidden)]
 pub fn begin() {
-    RECORDING.set(RECORDING.get() + 1);
+    RECORDING.try_with(|c| c.set(c.get() + 1)).ok();
     // Fails only during TLS teardown, when no region builds; `end` tolerates the missing frame.
     READS.try_with(|r| r.borrow_mut().push()).ok();
 }
@@ -558,12 +552,12 @@ pub fn begin() {
 /// inside it begins). Returns what `resume` restores.
 #[doc(hidden)]
 pub fn pause() -> u32 {
-    RECORDING.replace(0)
+    RECORDING.try_with(|c| c.replace(0)).unwrap_or(0)
 }
 
 #[doc(hidden)]
 pub fn resume(recording: u32) {
-    RECORDING.set(recording);
+    RECORDING.try_with(|c| c.set(recording)).ok();
 }
 
 #[inline]
@@ -582,7 +576,7 @@ fn prepare_frame(frame: &mut ReadFrame) {
 
 #[inline]
 fn pop_frame_with<R>(f: impl FnOnce(&mut ReadFrame) -> R) -> Option<R> {
-    RECORDING.set(RECORDING.get().saturating_sub(1));
+    RECORDING.try_with(|c| c.set(c.get().saturating_sub(1))).ok();
     READS
         .try_with(|r| r.borrow_mut().pop_with(f))
         .ok()
@@ -693,7 +687,7 @@ impl Reads {
     /// Counts the values as read again, by a region building around a caller that reuses what
     /// it derived from them instead of reading them.
     pub fn read(&self) {
-        if RECORDING.get() > 0 && (!self.keys.is_empty() || !self.deps.is_empty()) {
+        if is_recording() && (!self.keys.is_empty() || !self.deps.is_empty()) {
             // Fails only during TLS teardown, when no region is recording reads.
             READS
                 .try_with(|r| {
@@ -793,7 +787,7 @@ impl Drop for ReadScope {
                 .try_with(|r| r.try_borrow_mut().is_ok_and(|mut s| s.discard()))
                 .unwrap_or(true)
         {
-            RECORDING.set(RECORDING.get().saturating_sub(1));
+            RECORDING.try_with(|c| c.set(c.get().saturating_sub(1))).ok();
         }
     }
 }

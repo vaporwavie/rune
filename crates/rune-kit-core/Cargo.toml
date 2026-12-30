@@ -7,7 +7,7 @@ description = "Core implementation of generic, themable components for Rune (`Ki
 
 [dependencies]
 procwatch = { workspace = true }
-rune = { workspace = true, features = ["full-runtime", "icons", "text-full", "virtual-list"] }
+rune = { workspace = true, features = ["css-grid", "full-runtime", "icons", "text-full", "virtual-list"] }
 rune-core = { workspace = true }
 rune-deflate = { workspace = true, default-features = false, optional = true }
 rune-font = { workspace = true, optional = true }
@@ -17,6 +17,7 @@ rune-highlights = { workspace = true, optional = true }
 rune-markdown = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
+rune-sha = { workspace = true, default-features = false, optional = true }
 # Search's accent folding (`search`): NFD decomposition (shared with `rune-text`).
 rune-unicode = { workspace = true }
 
@@ -108,20 +109,35 @@ math = [
     "markdown",
     "dep:rune-deflate",
     "dep:rune-font",
+    "dep:rune-sha",
     "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",
     "dep:wasm-bindgen",
     "dep:web-sys",
 ]
+# Styled subtitle overlay (`SubtitleOverlay`, `SubtitleOverlayStyle`) for active `rune::SubtitleCue`
+# values (ASS/SSA and WebVTT). Opt-in (outside `default` and `studio`) so apps without media
+# playback do not pull in `rune/media` (`rune-media-av`).
+subtitles = ["rune/media"]
 # Optional `serde` serialization for headless state models such as `DockLayout`.
 serde = ["rune-headless/serde"]
 # Phase timings for the headless benches (`markdown_resize`).
 frame-profile = ["rune/frame-profile"]
 
 [dev-dependencies]
-rune = { workspace = true, default-features = true }
-rune-theme-opencode = { workspace = true }
+rune = { workspace = true, features = [
+    "a11y-tree",
+    "aat",
+    "autohint",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "retained-paint",
+    "test-hooks",
+    "text-edit",
+    "tt-hinting",
+] }
 
 [lints]
 workspace = true

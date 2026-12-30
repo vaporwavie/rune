@@ -1,6 +1,6 @@
 //! Node-level AT-SPI2 role, state, attribute, interface, bounds, and change-diff mapping.
 
-use std::collections::HashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::filter::{FilterResult, VisibleClip, common_filter as filter, visible_clip_rect};
 use crate::geometry::{Affine, Point, Rect};
@@ -78,6 +78,7 @@ impl NodeWrapper<'_> {
         match self.0.role() {
             Role::Alert => AtspiRole::Notification,
             Role::AlertDialog => AtspiRole::Alert,
+            Role::Application => AtspiRole::Embedded,
             Role::Comment => AtspiRole::Section,
             Role::Article => AtspiRole::Article,
             Role::Banner | Role::Header => AtspiRole::Landmark,
@@ -120,6 +121,7 @@ impl NodeWrapper<'_> {
             Role::ListMarker => AtspiRole::Static,
             Role::Log => AtspiRole::Log,
             Role::Main => AtspiRole::Landmark,
+            Role::Mark => AtspiRole::Mark,
             Role::Menu => AtspiRole::Menu,
             Role::MenuBar => AtspiRole::MenuBar,
             Role::MenuItem | Role::MenuListOption => AtspiRole::MenuItem,
@@ -225,6 +227,12 @@ impl NodeWrapper<'_> {
         if state.is_modal() {
             atspi_state.insert(State::Modal);
         }
+        if let Some(expanded) = state.data().is_expanded() {
+            atspi_state.insert(State::Expandable);
+            if expanded {
+                atspi_state.insert(State::Expanded);
+            }
+        }
         if let Some(selected) = state.is_selected() {
             if !state.is_disabled() {
                 atspi_state.insert(State::Selectable);
@@ -296,10 +304,13 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn attributes(&self) -> HashMap<&'static str, String> {
-        let mut attributes = HashMap::new();
+    pub(crate) fn attributes(&self) -> FxHashMap<&'static str, String> {
+        let mut attributes = FxHashMap::default();
         if let Some(placeholder) = self.0.placeholder() {
             attributes.insert("placeholder-text", placeholder.to_string());
+        }
+        if let Some(value_text) = self.value_text() {
+            attributes.insert("valuetext", value_text.to_string());
         }
         if let Some(position_in_set) = self.position_in_set() {
             attributes.insert("posinset", position_in_set);
@@ -309,6 +320,12 @@ impl NodeWrapper<'_> {
         }
         if let Some(current) = self.aria_current() {
             attributes.insert("current", current.to_string());
+        }
+        if let Some(shortcut) = self.0.keyboard_shortcut() {
+            attributes.insert("keyshortcuts", shortcut.to_owned());
+        }
+        if self.0.role() == Role::Mark {
+            attributes.insert("xml-roles", "mark".to_string());
         }
         if self.0.role() == Role::Heading {
             attributes.insert(
@@ -454,6 +471,14 @@ impl NodeWrapper<'_> {
             .unwrap_or_default()
     }
 
+    pub(crate) fn get_action_key_binding(&self, index: i32) -> String {
+        if index == 0 && self.0.is_clickable(&filter) {
+            self.0.keyboard_shortcut().unwrap_or_default().to_owned()
+        } else {
+            String::new()
+        }
+    }
+
     fn raw_bounds_and_transform(&self) -> (Option<Rect>, Affine) {
         (self.0.raw_bounds(), self.0.direct_transform())
     }
@@ -487,8 +512,8 @@ impl NodeWrapper<'_> {
         })
     }
 
-    pub(crate) fn document_attributes(&self) -> HashMap<&'static str, String> {
-        let mut attributes = HashMap::new();
+    pub(crate) fn document_attributes(&self) -> FxHashMap<&'static str, String> {
+        let mut attributes = FxHashMap::default();
         if let Some(title) = self.0.label() {
             attributes.insert("Title", title);
         }
@@ -507,6 +532,16 @@ impl NodeWrapper<'_> {
 
     pub(crate) fn current_value(&self) -> Option<f64> {
         self.0.numeric_value().filter(|v| v.is_finite())
+    }
+
+    /// Human-readable value text (`valuetext` / `Value.Text`) for nodes exposing `Value`.
+    /// Excludes password inputs (never leak raw values) and label-from-value nodes, and reads
+    /// `raw_value()` directly so controls without an explicit value string do not echo text runs.
+    pub(crate) fn value_text(&self) -> Option<&str> {
+        if !self.supports_value() || self.0.is_password_input() || self.0.label_comes_from_value() {
+            return None;
+        }
+        self.0.raw_value().filter(|v| !v.is_empty())
     }
 
     pub(crate) fn notify_changes(
@@ -574,7 +609,7 @@ impl NodeWrapper<'_> {
             adapter.emit_object_event(self.id(), ObjectEvent::PropertyChanged(Property::Role(role)));
         }
         if let Some(value) = self.current_value()
-            && Some(value) != old.current_value()
+            && (Some(value) != old.current_value() || self.value_text() != old.value_text())
         {
             adapter.emit_object_event(
                 self.id(),
@@ -603,16 +638,55 @@ impl NodeWrapper<'_> {
     }
 
     fn notify_children_changes(&self, adapter: &TreeAdapter, old: &NodeWrapper<'_>) {
-        let old_filtered_children: Vec<NodeId> = old.filtered_child_ids().collect();
-        let new_filtered_children: Vec<NodeId> = self.filtered_child_ids().collect();
-        for (index, child) in new_filtered_children.iter().enumerate() {
-            if !old_filtered_children.contains(child) {
-                adapter.emit_object_event(self.id(), ObjectEvent::ChildAdded(index, *child));
+        const LINEAR_DIFF_LIMIT: usize = 16;
+        let mut old_iter = old.filtered_child_ids();
+        let mut new_iter = self.filtered_child_ids();
+        let mut prefix = 0;
+        let (first_old, first_new) = loop {
+            match (old_iter.next(), new_iter.next()) {
+                (Some(a), Some(b)) if a == b => prefix += 1,
+                (None, None) => return,
+                pair => break pair,
+            }
+        };
+        let old_tail: Vec<NodeId> = first_old.into_iter().chain(old_iter).collect();
+        let new_tail: Vec<NodeId> = first_new.into_iter().chain(new_iter).collect();
+        let suffix = old_tail
+            .iter()
+            .rev()
+            .zip(new_tail.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old_mid = &old_tail[..old_tail.len() - suffix];
+        let new_mid = &new_tail[..new_tail.len() - suffix];
+        let id = self.id();
+        if old_mid.is_empty()
+            || new_mid.is_empty()
+            || (old_mid.len() <= LINEAR_DIFF_LIMIT && new_mid.len() <= LINEAR_DIFF_LIMIT)
+        {
+            for (offset, &child) in new_mid.iter().enumerate() {
+                if !old_mid.contains(&child) {
+                    adapter.emit_object_event(id, ObjectEvent::ChildAdded(prefix + offset, child));
+                }
+            }
+            for &child in old_mid {
+                if !new_mid.contains(&child) {
+                    adapter.emit_object_event(id, ObjectEvent::ChildRemoved(child));
+                }
+            }
+            return;
+        }
+        let old_set: FxHashSet<NodeId> = old_mid.iter().copied().collect();
+        for (offset, &child) in new_mid.iter().enumerate() {
+            if !old_set.contains(&child) {
+                adapter.emit_object_event(id, ObjectEvent::ChildAdded(prefix + offset, child));
             }
         }
-        for child in old_filtered_children {
-            if !new_filtered_children.contains(&child) {
-                adapter.emit_object_event(self.id(), ObjectEvent::ChildRemoved(child));
+        drop(old_set);
+        let new_set: FxHashSet<NodeId> = new_mid.iter().copied().collect();
+        for &child in old_mid {
+            if !new_set.contains(&child) {
+                adapter.emit_object_event(id, ObjectEvent::ChildRemoved(child));
             }
         }
     }

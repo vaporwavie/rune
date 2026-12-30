@@ -32,18 +32,20 @@ fn free_state_tx(s: &mut Counter, tx: &mut Tx) {
 #[test]
 fn prebuilt_tx_handler_preserves_rc_identity_with_zero_extra_allocation() {
     let h = TxHandler::any(|tx| tx.live_only());
-    assert_eq!(Rc::strong_count(&h.0), 1);
+    // Non-capturing `TxHandler::any` closures share a cached TLS `Rc` (drained on idle `rest()`),
+    // so measure clones relative to the handle's initial strong count.
+    let base = Rc::strong_count(&h.0);
 
     let converted = h.clone().into_tx_handler();
     assert!(h.ptr_eq(&converted));
-    assert_eq!(Rc::strong_count(&h.0), 2);
+    assert_eq!(Rc::strong_count(&h.0), base + 1);
     drop(converted);
 
     let node = el()
         .on_press(h.clone())
         .on_double_press(h.clone())
         .on_middle_press(h.clone());
-    assert_eq!(Rc::strong_count(&h.0), 4);
+    assert_eq!(Rc::strong_count(&h.0), base + 3);
     let slots = node.handlers.get().expect("handlers allocated");
     assert!(Rc::ptr_eq(slots.on_press.as_ref().unwrap(), &h.0));
     assert!(Rc::ptr_eq(slots.on_double_press.as_ref().unwrap(), &h.0));
@@ -143,13 +145,18 @@ fn replacement_drops_previous_handler_and_preserves_explicit_role() {
     let first = TxHandler::new(|s: &mut Counter, _| s.log.push("first"));
     let second = TxHandler::new(|s: &mut Counter, _| s.log.push("second"));
 
+    // Non-capturing `TxHandler::new` closures share a cached TLS `Rc` (drained on idle `rest()`),
+    // so measure replacement drops relative to each handle's initial strong count.
+    let first_base = Rc::strong_count(&first.0);
+    let second_base = Rc::strong_count(&second.0);
+
     let mut node = el().role("menuitem").on_press(first.clone());
-    assert_eq!(Rc::strong_count(&first.0), 2);
+    assert_eq!(Rc::strong_count(&first.0), first_base + 1);
     assert_eq!(node.role_name(), "menuitem");
 
     node.set_on_press(second.clone());
-    assert_eq!(Rc::strong_count(&first.0), 1);
-    assert_eq!(Rc::strong_count(&second.0), 2);
+    assert_eq!(Rc::strong_count(&first.0), first_base);
+    assert_eq!(Rc::strong_count(&second.0), second_base + 1);
     assert!(Rc::ptr_eq(
         node.handlers.get().unwrap().on_press.as_ref().unwrap(),
         &second.0,
@@ -157,7 +164,7 @@ fn replacement_drops_previous_handler_and_preserves_explicit_role() {
     assert_eq!(node.role_name(), "menuitem");
 
     let node = node.on_press(|s: &mut Counter| s.log.push("third"));
-    assert_eq!(Rc::strong_count(&second.0), 1);
+    assert_eq!(Rc::strong_count(&second.0), second_base);
 
     let mut state = Counter::default();
     let mut tx = Tx::default();

@@ -24,7 +24,7 @@ fn approx_color(inst: &[f32; 4], c: Color) -> bool {
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0; 4]).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -63,7 +63,7 @@ fn span_box_grows_layout_emits_per_corner_radii_and_keeps_copy_bytes() {
     let mut plain = Runtime::new(S { boxed: false }, view, (360.0, 80.0), Env::new(true, 1.0));
     plain.frame(0.0);
     let plain_w = plain.elements().into_iter().find(|e| e.key.as_deref() == Some("chips")).unwrap().rect[2];
-    assert!(!plain.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, KEY_BG)));
+    assert!(!plain.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, KEY_BG)));
 
     let mut rt = Runtime::new(S { boxed: true }, view, (360.0, 80.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -77,13 +77,13 @@ fn span_box_grows_layout_emits_per_corner_radii_and_keeps_copy_bytes() {
         .instances
         .iter()
         .copied()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, KEY_BG))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, KEY_BG))
         .expect("key SpanBox rect emitted");
     let val_inst = rt
         .instances
         .iter()
         .copied()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, VAL_BG))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, VAL_BG))
         .expect("value SpanBox rect emitted");
     assert_eq!(key_inst.radii, [5.0, 0.0, 0.0, 5.0]);
     assert_eq!(val_inst.radii, [0.0, 5.0, 5.0, 0.0]);
@@ -131,11 +131,24 @@ fn span_box_grows_layout_emits_per_corner_radii_and_keeps_copy_bytes() {
 }
 
 #[test]
-fn span_box_validation_text_case_isolates_paragraphs_and_field_ignore() {
-    // Editable fields ignore SpanBox like El::pill.
+fn span_box_validation_text_case_isolates_paragraphs_and_field_support() {
+    // Editable fields accept valid SpanBox ranges in model bytes and skip invalid/no-op ones.
     let field = text_input(&TextEdit::new("from:ada"), TextStyle::new(14.0, 400.0))
-        .span_box(0..5, SpanBox::new().bg(KEY_BG).pad(4.0));
-    assert!(field.text.as_ref().unwrap().cold.span_boxes.is_empty());
+        .span_boxes([
+            (0..5, SpanBox::new().bg(KEY_BG).pad(4.0)),
+            (2..6, SpanBox::new().bg(VAL_BG).pad(4.0)), // overlaps -> skipped
+            (5..5, SpanBox::new().bg(VAL_BG)),          // empty -> skipped
+            (5..99, SpanBox::new().bg(VAL_BG)),         // out of bounds -> skipped
+            (5..8, SpanBox::new()),                     // no-op -> skipped
+        ]);
+    let fboxes = &field.text.as_ref().unwrap().cold.span_boxes;
+    assert_eq!(fboxes.len(), 1);
+    assert_eq!((fboxes[0].start, fboxes[0].end), (0, 5));
+
+    // Plain field with inline_code_box and no marks keeps TextCold unallocated.
+    let plain_field = text_input(&TextEdit::new("plain"), TextStyle::new(14.0, 400.0))
+        .inline_code_box(SpanBox::new().pad_x(4.0, 4.0));
+    assert!(plain_field.text.as_ref().unwrap().cold.get().is_none());
 
     // Invalid ranges (empty, out-of-bounds, non-char-boundary, overlapping, no-op style) are skipped.
     let utf8 = "é from:ada";
@@ -190,8 +203,8 @@ fn span_box_validation_text_case_isolates_paragraphs_and_field_ignore() {
     };
     let mut rt = Runtime::new((), view, (320.0, 220.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let key_rects = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, KEY_BG)).count();
-    let val_rects = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, VAL_BG)).count();
+    let key_rects = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, KEY_BG)).count();
+    let val_rects = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, VAL_BG)).count();
     assert_eq!(key_rects, 3, "cased + bidi + trunc all emit KEY_BG rects");
     assert_eq!(val_rects, 1, "by_line emits VAL_BG rect");
 }
@@ -260,7 +273,7 @@ fn span_box_wrapped_border_omits_broken_edges_and_pad_y_grows_vertical_bounds() 
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104);
     }
 
     let mut rt = Runtime::new((), view, (260.0, 320.0), Env::new(true, 1.0));
@@ -271,7 +284,7 @@ fn span_box_wrapped_border_omits_broken_edges_and_pad_y_grows_vertical_bounds() 
         .instances
         .iter()
         .copied()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, KEY_BG))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, KEY_BG))
         .expect("single-line SpanBox rect emitted");
     assert_eq!(single.uv, [0.0; 4], "single-line unbroken box uses uniform border");
     assert!((single.params[0] - 2.0).abs() < 0.01);
@@ -281,7 +294,7 @@ fn span_box_wrapped_border_omits_broken_edges_and_pad_y_grows_vertical_bounds() 
         .instances
         .iter()
         .copied()
-        .find(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, VAL_BG))
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, VAL_BG))
         .expect("pad_y SpanBox rect emitted");
     assert!(
         ((padded_y.rect[3] - single.rect[3]) - 5.0).abs() <= 1.0,
@@ -295,7 +308,7 @@ fn span_box_wrapped_border_omits_broken_edges_and_pad_y_grows_vertical_bounds() 
         .instances
         .iter()
         .copied()
-        .filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, FILL))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, FILL))
         .collect();
     frags.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
     assert!(frags.len() >= 3, "expected >= 3 wrapped SpanBox fragments, got {}", frags.len());
@@ -370,9 +383,9 @@ fn overline_paints_above_strike_and_underline_wraps_and_renders_pixels() {
     let mut rt = Runtime::new((), view, (240.0, 140.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let overs: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, OVER_C)).collect();
-    let strikes: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, STRIKE_C)).collect();
-    let unders: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, UNDER_C)).collect();
+    let overs: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, OVER_C)).collect();
+    let strikes: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, STRIKE_C)).collect();
+    let unders: Vec<_> = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, UNDER_C)).collect();
 
     assert!(overs.len() >= 3, "OVER + >=2 wrapped overline segments, got {}", overs.len());
     assert_eq!(strikes.len(), 1);
@@ -424,11 +437,11 @@ fn text_input_overlines_persist_across_rebuilds_and_shift_across_ime_preedit() {
     rt.frame(0.0);
 
     let overlines_of = |rt: &Runtime<App>| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap()
             .text().unwrap().cold.overlines.clone()
     };
     assert_eq!(overlines_of(&rt), vec![(2, 8, Some(OVER_C)), (8, 11, None)]);
-    assert!(rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, OVER_C)));
+    assert!(rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, OVER_C)));
 
     // Preedit before the range shifts it right by 3 bytes ("abc").
     rt.update(|s, _| {
@@ -455,5 +468,200 @@ fn text_input_overlines_persist_across_rebuilds_and_shift_across_ime_preedit() {
     });
     rt.frame(0.0);
     assert!(overlines_of(&rt).is_empty());
-    assert!(!rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && approx_color(&q.fill, OVER_C)));
+    assert!(!rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, OVER_C)));
+}
+
+#[test]
+fn text_input_inline_code_box_layout_caret_selection_hit_and_wrap() {
+    use crate::text::Affinity;
+    use crate::{Mark, MarkRange, RichStyle};
+
+    const BODY: &str = "hi code bye";
+    const C0: usize = 3;
+    const C1: usize = 7;
+    const PAD: f32 = 4.0;
+
+    let make_edit = || {
+        let mut e = TextEdit::new(BODY).rich();
+        e.set_marks(vec![MarkRange::new(C0..C1, Mark::Code)]);
+        e
+    };
+
+    #[derive(Clone)]
+    struct S {
+        edit: TextEdit,
+        code_box: Option<SpanBox>,
+        wrap_w: Option<f32>,
+    }
+
+    let view = |s: &S, _: &mut Cx<S>| {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut f = text_input(&s.edit, style)
+            .key("field")
+            .rich_style(RichStyle { code_bg: VAL_BG, ..RichStyle::default() });
+        if let Some(cb) = s.code_box {
+            f = f.inline_code_box(cb);
+        }
+        if let Some(w) = s.wrap_w {
+            f = f.wrap().w(w);
+        } else {
+            f = f.w(320.0);
+        }
+        col().child(f)
+    };
+
+    fn node_of<T>(rt: &Runtime<T>) -> &Node {
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap()
+    }
+
+    // Default (no inline_code_box): keeps legacy paint-only Span::bg with bg_pad = 2.0.
+    let mut legacy = Runtime::new(S { edit: make_edit(), code_box: None, wrap_w: None }, view, (360.0, 120.0), Env::new(true, 1.0));
+    legacy.frame(0.0);
+    let legacy_spec = node_of(&legacy).text().unwrap();
+    assert!(legacy_spec.cold.span_boxes.is_empty());
+    let legacy_code_span = legacy_spec.spans.iter().find(|sp| sp.mono).expect("mono span for Mark::Code");
+    assert_eq!(legacy_code_span.bg, Some(VAL_BG));
+    assert_eq!(legacy_code_span.bg_pad, 2.0);
+    let lf = node_of(&legacy).text_layout().unwrap().view();
+    let legacy_w = lf.full_width();
+    let legacy_c0 = lf.caret(C0, Affinity::Downstream, 0.0).x0;
+    let legacy_c1 = lf.caret(C1, Affinity::Upstream, 0.0).x0;
+    let legacy_after = lf.caret(C1 + 1, Affinity::Downstream, 0.0).x0;
+
+    // Zero-padding SpanBox: replaces Span::bg (inheriting RichStyle::code_bg), zero layout shift.
+    let mut zero = Runtime::new(
+        S { edit: make_edit(), code_box: Some(SpanBox::new().border(RING_C, 1.0)), wrap_w: None },
+        view, (360.0, 120.0), Env::new(true, 1.0),
+    );
+    zero.frame(0.0);
+    let zero_spec = node_of(&zero).text().unwrap();
+    assert!(zero_spec.spans.iter().all(|sp| sp.bg.is_none()), "legacy Span::bg suppressed");
+    assert_eq!(zero_spec.cold.span_boxes.len(), 1);
+    assert_eq!(zero_spec.cold.span_boxes[0].style.bg_color(), Some(VAL_BG), "inherits RichStyle::code_bg");
+    let zf = node_of(&zero).text_layout().unwrap().view();
+    assert!((zf.full_width() - legacy_w).abs() < 0.01, "zero-pad SpanBox must not shift width");
+    assert!((zf.caret(C0, Affinity::Downstream, 0.0).x0 - legacy_c0).abs() < 0.01);
+    assert!((zf.caret(C1 + 1, Affinity::Downstream, 0.0).x0 - legacy_after).abs() < 0.01);
+
+    // Padded SpanBox: 4 pt on each side shifts code glyphs by +4 and following glyphs by +8.
+    let padded_box = SpanBox::new().bg(KEY_BG).border(RING_C, 1.0).pad_x(PAD, PAD);
+    let mut padded = Runtime::new(
+        S { edit: make_edit(), code_box: Some(padded_box), wrap_w: None },
+        view, (360.0, 120.0), Env::new(true, 1.0),
+    );
+    padded.frame(0.0);
+    let pf = node_of(&padded).text_layout().unwrap().view();
+    assert!((pf.full_width() - legacy_w - 2.0 * PAD).abs() < 0.5, "width: legacy={legacy_w}, padded={}", pf.full_width());
+
+    // Caret at leading edge sits inside padding on Downstream, outside on Upstream.
+    let p_c0_out = pf.caret(C0, Affinity::Upstream, 0.0).x0;
+    let p_c0_in = pf.caret(C0, Affinity::Downstream, 0.0).x0;
+    let p_c1_in = pf.caret(C1, Affinity::Upstream, 0.0).x0;
+    let p_c1_down = pf.caret(C1, Affinity::Downstream, 0.0).x0;
+    let p_after = pf.caret(C1 + 1, Affinity::Downstream, 0.0).x0;
+    assert!((p_c0_out - legacy_c0).abs() < 0.5, "upstream caret before box stays outside: {p_c0_out} vs {legacy_c0}");
+    assert!((p_c0_in - (legacy_c0 + PAD)).abs() < 0.5, "downstream caret enters left padding: {p_c0_in} vs {legacy_c0}");
+    assert!((p_c1_in - (legacy_c1 + PAD)).abs() < 0.5, "trailing caret sits inside right padding: {p_c1_in} vs {legacy_c1}");
+    assert!((p_c1_down - p_c1_in).abs() < 0.01, "downstream trailing caret stays inside right padding");
+    assert!((p_after - (legacy_after + 2.0 * PAD)).abs() < 0.5, "glyph after box shifts by 2*PAD: {p_after} vs {legacy_after}");
+
+    // Selection rects: exact code range stops at inner glyph edges; spanning range bridges padding.
+    let inner_sel = pf.range_boxes_with_lines(C0, C1, true);
+    assert_eq!(inner_sel.len(), 1, "inner selection is one rect: {inner_sel:?}");
+    assert!((inner_sel[0].0.x0 - p_c0_in).abs() < 0.5);
+    assert!((inner_sel[0].0.x1 - p_c1_in).abs() < 0.5);
+    let full_sel = pf.range_boxes_with_lines(0, BODY.len(), true);
+    assert_eq!(full_sel.len(), 1, "selection across SpanBox bridges padding with no gaps: {full_sel:?}");
+
+    // Hit-testing: left/right padding and shifted trailing glyph all agree with layout.
+    let mid_y = pf.height() * 0.5;
+    let hit_left_pad = pf.hit(p_c0_out + PAD * 0.5, mid_y);
+    assert_eq!((hit_left_pad.index, hit_left_pad.side), (C0, Affinity::Downstream));
+    let hit_right_pad = pf.hit(p_c1_in + PAD * 0.5, mid_y);
+    assert_eq!((hit_right_pad.index, hit_right_pad.side), (C1, Affinity::Upstream));
+    let hit_after = pf.hit(p_after + 0.5, mid_y);
+    assert_eq!(hit_after.index, C1 + 1);
+
+    // Paint: SpanBox rect is emitted with KEY_BG and RING_C border, and no legacy VAL_BG fill.
+    let chip = padded.instances.iter().copied()
+        .find(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, KEY_BG))
+        .expect("padded SpanBox rect painted");
+    assert!(approx_color(&chip.border, RING_C));
+    assert!((chip.rect[2] - ((p_c1_in - p_c0_in) + 2.0 * PAD)).abs() < 1.0, "chip width covers glyphs + 2*PAD: {:?}", chip.rect);
+    assert!(!padded.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, VAL_BG)));
+
+    // Wrapping: a width that fits the unpadded line wraps once 2*PAD is reserved.
+    let tight_w = legacy_w + PAD;
+    let mut wrap_plain = Runtime::new(S { edit: make_edit(), code_box: None, wrap_w: Some(tight_w) }, view, (360.0, 120.0), Env::new(true, 1.0));
+    wrap_plain.frame(0.0);
+    let mut wrap_padded = Runtime::new(S { edit: make_edit(), code_box: Some(padded_box), wrap_w: Some(tight_w) }, view, (360.0, 120.0), Env::new(true, 1.0));
+    wrap_padded.frame(0.0);
+    let plain_h = node_of(&wrap_plain).text_layout().unwrap().view().height();
+    let padded_h = node_of(&wrap_padded).text_layout().unwrap().view().height();
+    assert!(padded_h > plain_h + 1.0, "padded SpanBox should trigger wrap: plain_h={plain_h}, padded_h={padded_h}");
+}
+
+#[test]
+fn text_input_span_box_maps_preedit_conceal_mask_and_rebases_code_mark() {
+    use crate::{Mark, MarkRange};
+
+    let style = TextStyle::new(14.0, 400.0);
+    let box_a = SpanBox::new().bg(KEY_BG).pad_x(4.0, 6.0);
+    let box_b = SpanBox::new().bg(VAL_BG).pad_x(2.0, 2.0);
+
+    // Explicit span_box shifts across preedit before it, splits with open edges around preedit
+    // inside it, maps across concealed ranges, and disappears when masked.
+    let mut e = TextEdit::new("hi code bye");
+    e.focused = true;
+    e.set_caret(0);
+    e.ime(&Ime::Preedit("xyz".into(), Some((3, 3)), Vec::new()));
+    let shifted = text_input(&e, style).span_box(3..7, box_a);
+    let sb = &shifted.text.as_ref().unwrap().cold.span_boxes;
+    assert_eq!(sb.len(), 1);
+    assert_eq!((sb[0].start, sb[0].end, sb[0].style.pad_left(), sb[0].style.pad_right()), (6, 10, 4.0, 6.0));
+
+    e.ime(&Ime::Preedit(String::new(), None, Vec::new()));
+    e.set_caret(5);
+    e.ime(&Ime::Preedit("ZZ".into(), Some((2, 2)), Vec::new()));
+    let split = text_input(&e, style).span_box(3..7, box_a);
+    let sb = &split.text.as_ref().unwrap().cold.span_boxes;
+    assert_eq!(sb.len(), 2);
+    assert_eq!((sb[0].start, sb[0].end, sb[0].style.pad_left(), sb[0].style.pad_right()), (3, 5, 4.0, 0.0));
+    assert!(!sb[0].style.is_open_start() && sb[0].style.is_open_end());
+    assert_eq!((sb[1].start, sb[1].end, sb[1].style.pad_left(), sb[1].style.pad_right()), (7, 9, 0.0, 6.0));
+    assert!(sb[1].style.is_open_start() && !sb[1].style.is_open_end());
+
+    e.ime(&Ime::Preedit(String::new(), None, Vec::new()));
+    let concealed = text_input(&e, style).conceal([0..2]).span_box(3..7, box_a);
+    let sb = &concealed.text.as_ref().unwrap().cold.span_boxes;
+    assert_eq!(sb.len(), 1);
+    assert_eq!((sb[0].start, sb[0].end), (1, 5));
+
+    let masked = text_input(&e, style).span_box(3..7, box_a).secure();
+    assert!(masked.text.as_ref().unwrap().cold.span_boxes.is_empty());
+
+    // Mark::Code + inline_code_box: merges IME preedit inside code into one box, rebases on edit,
+    // and lets an explicit overlapping span_box win.
+    let mut rich = TextEdit::new("hi code bye").rich();
+    rich.set_marks(vec![MarkRange::new(3..7, Mark::Code)]);
+    rich.focused = true;
+    rich.set_caret(5);
+    rich.ime(&Ime::Preedit("ZZ".into(), Some((2, 2)), Vec::new()));
+    let merged = text_input(&rich, style).inline_code_box(box_a);
+    let sb = &merged.text.as_ref().unwrap().cold.span_boxes;
+    assert_eq!(sb.len(), 1, "preedit inheriting Mark::Code merges into one SpanBox: {sb:?}");
+    assert_eq!((sb[0].start, sb[0].end), (3, 9));
+
+    rich.ime(&Ime::Preedit(String::new(), None, Vec::new()));
+    rich.set_caret(0);
+    rich.insert("ok ");
+    let rebased = text_input(&rich, style).inline_code_box(box_a);
+    let sb = &rebased.text.as_ref().unwrap().cold.span_boxes;
+    assert_eq!(sb.len(), 1);
+    assert_eq!((sb[0].start, sb[0].end), (6, 10));
+
+    let overridden = text_input(&rich, style).inline_code_box(box_a).span_box(6..10, box_b);
+    let sb = &overridden.text.as_ref().unwrap().cold.span_boxes;
+    assert_eq!(sb.len(), 1);
+    assert_eq!(sb[0].style.bg_color(), Some(VAL_BG));
 }

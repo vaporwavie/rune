@@ -11,11 +11,14 @@
 //! browser instead of relying on browser-specific decoders such as TIFF, HEIC/HEIF or JPEG 2000.
 use super::{ImageError, ImageLimits, RasterFormat};
 
-mod av1;
+pub(crate) mod av1;
 pub(crate) mod bmff;
 pub(crate) mod exr_probe;
+pub(crate) mod heif_seq;
 pub(crate) mod jxl_probe;
 pub(crate) mod ktx2_probe;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod webm_probe;
 /// Maximum file prefix (in bytes) scanned for AVIF sequence (`avis`) container metadata.
 pub(super) const MAX_AVIS_SCAN_BYTES: usize = 256 * 1024;
 /// Maximum number of frames accepted in a web AVIF sequence (`avis`).
@@ -34,9 +37,9 @@ fn le_u32(bytes: &[u8], at: usize) -> Option<u32> { Some(u32::from_le_bytes(byte
 ///
 /// Web accepts what Chrome decodes (PNG, JPEG, GIF, WebP, BMP, ICO/CUR, AVIF stills and
 /// sequences, and JPEG XL) in every browser, including Safari and Firefox, so format support is
-/// uniform across browsers. Animated GIF, WebP and APNG decode every frame via WebCodecs
-/// `ImageDecoder` where available and fall back to their first frame via `createImageBitmap`
-/// otherwise; animated AVIF and animated JPEG XL show their first frame on the web. Rejects
+/// uniform across browsers. Animated GIF, WebP, APNG and AVIF (`avis`) decode every frame via
+/// WebCodecs `ImageDecoder` where available and fall back to their first frame via
+/// `createImageBitmap` otherwise; animated JPEG XL shows its first frame on the web. Rejects
 /// oversized, zero-sized, malformed and non-Chrome formats so no unvalidated raster reaches
 /// `ImageDecoder` or `createImageBitmap`.
 #[cfg(test)]
@@ -46,21 +49,23 @@ pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
 
 #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(super) fn check_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
-    if exr_probe::is_exr(bytes) || bmff::is_heif(bytes) {
-        return Err(ImageError(
-            "unsupported image format (web accepts only formats Chrome decodes)".into(),
-        ));
-    }
-    probe_dimensions_with_limits(bytes, limits).map(|_| ())
+    probe_web_with_limits(bytes, limits)
+        .unwrap_or_else(|| Err(unsupported_web_format()))
+        .map(|_| ())
 }
 
-/// Validates encoded raster image headers against `limits` and returns the detected container
-/// format family and declared `(width, height)` without decoding pixel buffers.
-pub(crate) fn probe_with_limits(
+fn unsupported_web_format() -> ImageError {
+    ImageError("unsupported image format (web accepts only formats Chrome decodes)".into())
+}
+
+/// Validates headers for the eight Chrome-supported web raster formats without referencing the
+/// HEIF, OpenEXR, or KTX2 header probes so browser `wasm32` builds that only call
+/// `check_with_limits` can dead-strip those probes under LTO.
+fn probe_web_with_limits(
     bytes: &[u8],
     limits: ImageLimits,
-) -> Result<(RasterFormat, (u32, u32)), ImageError> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+) -> Option<Result<(RasterFormat, (u32, u32)), ImageError>> {
+    Some(if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         check_png(bytes, limits).map(|dims| (RasterFormat::Png, dims))
     } else if bytes.starts_with(&[0xff, 0xd8]) {
         check_jpeg(bytes, limits).map(|dims| (RasterFormat::Jpeg, dims))
@@ -80,19 +85,37 @@ pub(crate) fn probe_with_limits(
         .map(|dims| (RasterFormat::Avif, dims))
     } else if jxl_probe::is_jxl(bytes) {
         jxl_probe::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Jxl, dims))
+    } else {
+        return None;
+    })
+}
+
+/// Validates encoded raster image headers against `limits` and returns the detected container
+/// format family and declared `(width, height)` without decoding pixel buffers.
+pub(crate) fn probe_with_limits(
+    bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<(RasterFormat, (u32, u32)), ImageError> {
+    if let Some(res) = probe_web_with_limits(bytes, limits) {
+        res
     } else if bmff::is_heif(bytes) {
-        bmff::heif_dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Heif, dims))
+        heif_seq::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Heif, dims)).map_err(Into::into)
     } else if exr_probe::is_exr(bytes) {
         exr_probe::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Exr, dims))
     } else if ktx2_probe::is_ktx2(bytes) {
         ktx2_probe::probe_ktx2_dimensions(bytes, limits).map(|dims| (RasterFormat::Ktx2, dims))
     } else {
-        Err(ImageError("unsupported image format (web accepts only formats Chrome decodes)".into()))
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if webm_probe::is_webm(bytes) {
+            return webm_probe::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Webm, dims)).map_err(Into::into);
+        }
+        Err(unsupported_web_format())
     }
 }
 
 /// Validates encoded raster image headers against `limits` and returns the declared `(width, height)`
 /// without decoding pixel buffers.
+#[cfg(any(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg", feature = "lottie"))]
 pub(crate) fn probe_dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
     probe_with_limits(bytes, limits).map(|(_, dims)| dims)
 }
@@ -750,6 +773,18 @@ fn check_avis_stbl(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod web_preflight_tests {
+    use super::{ImageLimits, check_with_limits, ktx2_probe};
+
+    #[test]
+    fn check_with_limits_rejects_ktx2_for_chrome_parity() {
+        let err = check_with_limits(&ktx2_probe::KTX2_IDENTIFIER, ImageLimits::new())
+            .expect_err("web header check must reject KTX2");
+        assert!(err.0.contains("Chrome"), "unexpected error: {err}");
+    }
 }
 
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico"))]

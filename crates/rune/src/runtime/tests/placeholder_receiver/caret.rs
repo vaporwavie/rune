@@ -1,13 +1,12 @@
 use super::*;
 use crate::PaintCommand;
-use crate::render::KIND_RECT;
 
 fn focused() -> (Runtime<App>, NodeId) {
     let mut rt = runtime();
     rt.window_focus(true);
     send(&mut rt);
     let id = node(&rt, "docked-card/editor");
-    let path = rt.tree.nodes[rt.tree.node_index[&id]].path.to_string();
+    let path = rt.tree.node(rt.tree.slot_of_id(id).unwrap()).path.to_string();
     rt.set_focus(Some(path), true);
     rt.frame(0.0);
     assert_eq!(rt.motion.launches().placeholder_alpha(id, rt.t, false), 0.0);
@@ -18,7 +17,7 @@ fn focused() -> (Runtime<App>, NodeId) {
 fn painted(rt: &Runtime<App>) -> f32 {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == KIND_RECT && q.rect[2] > 0.0 && q.rect[2] <= 4.0 && q.rect[3] > 6.0)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] > 0.0 && q.rect[2] <= 4.0 && q.rect[3] > 6.0)
         .map(|q| q.fill[3])
         .fold(0.0, f32::max)
 }

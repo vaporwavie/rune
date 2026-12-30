@@ -12,7 +12,7 @@ use super::{AudioInputDevice, AudioInputError};
 pub(super) const PA_INVALID_INDEX: u32 = u32::MAX;
 
 /// `PA_ERR_NOENTITY` (`pulse/def.h` / `pulse/error.h`): requested source/entity does not exist.
-pub(super) const PA_ERR_NOENTITY: i32 = 5;
+pub(in crate::audio) const PA_ERR_NOENTITY: i32 = 5;
 
 /// Snapshot of one PulseAudio / PipeWire `pa_source_info` entry extracted from introspection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,10 +46,10 @@ pub(super) struct PulseQuery {
 
 /// Snapshot of one ALSA `snd_device_name_hint` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AlsaHintRecord {
-    pub(super) name: String,
-    pub(super) description: Option<String>,
-    pub(super) ioid: Option<String>,
+pub(in crate::audio) struct AlsaHintRecord {
+    pub(in crate::audio) name: String,
+    pub(in crate::audio) description: Option<String>,
+    pub(in crate::audio) ioid: Option<String>,
 }
 
 /// Failure details returned by `open_pulse` so callers can distinguish missing explicit devices
@@ -217,4 +217,59 @@ pub(super) fn classify_open_failure(
         "PulseAudio: {}; ALSA: {alsa_err}",
         pulse_err.message
     ))
+}
+
+/// Resolves the PulseAudio / PipeWire `.monitor` source name for system-audio loopback capture.
+///
+/// When `device_id` is explicit, accepts either a monitor source name or an output sink name (mapped
+/// to its matching monitor source when present in `query`). When omitted, prefers the monitor
+/// source attached to `default_sink` (falling back to `<default_sink>.monitor`), and otherwise the
+/// first monitor source reported in `query`.
+pub(super) fn resolve_pulse_loopback_source(
+    device_id: Option<&str>,
+    default_sink: Option<&str>,
+    query: Option<&PulseQuery>,
+) -> Option<String> {
+    let find_by_sink = |sink: &str| {
+        query.and_then(|q| {
+            q.sources.iter().find_map(|src| {
+                if !src.is_monitor() {
+                    return None;
+                }
+                let matches_sink = src
+                    .monitor_of_sink_name
+                    .as_deref()
+                    .is_some_and(|s| clean_device_string(s) == sink);
+                matches_sink
+                    .then(|| clean_device_string(&src.name))
+                    .filter(|n| !n.is_empty())
+            })
+        })
+    };
+
+    if let Some(explicit) = pulse_device_param(device_id) {
+        if let Some(q) = query
+            && q.sources
+                .iter()
+                .any(|src| src.is_monitor() && clean_device_string(&src.name) == explicit)
+        {
+            return Some(explicit);
+        }
+        if let Some(mon) = find_by_sink(&explicit) {
+            return Some(mon);
+        }
+        return Some(explicit);
+    }
+
+    if let Some(sink) = default_sink.map(clean_device_string).filter(|s| !s.is_empty()) {
+        return Some(find_by_sink(&sink).unwrap_or_else(|| format!("{sink}.monitor")));
+    }
+
+    query.and_then(|q| {
+        q.sources
+            .iter()
+            .filter(|src| src.is_monitor())
+            .map(|src| clean_device_string(&src.name))
+            .find(|n| !n.is_empty())
+    })
 }

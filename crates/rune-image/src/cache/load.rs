@@ -2,13 +2,36 @@
 
 use std::sync::Arc;
 
-use super::{Image, ImageCache, ImageId, ImageLimits, Input};
+use super::{Image, ImageCache, ImageId, ImageLimits, Input, SvgFontSnapshot};
 use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
 use crate::mips::ResizeTarget;
-use crate::place::SurfaceFit;
+use crate::place::{SurfaceFit, snap_box_axis};
 
 #[inline]
-const fn fit_tag(fit: SurfaceFit) -> u8 {
+fn capture_for_bytes(bytes: &[u8]) -> SvgFontSnapshot {
+    #[cfg(feature = "svg-text")]
+    if crate::svg::has_default_svg_fonts() && crate::decode::is_svg(bytes) {
+        return SvgFontSnapshot::capture();
+    }
+    #[cfg(not(feature = "svg-text"))]
+    let _ = bytes;
+    SvgFontSnapshot::empty()
+}
+
+/// Converts a logical extent for `load_resized` / `file_resized` to device pixels using the same
+/// resting nearest-pixel snap as `El::pixels_fit` (`place::snap_box_axis`), clamped to
+/// `1..=MAX_SIDE` (non-finite or non-positive inputs clamp to 1 px).
+#[inline]
+pub(super) fn resized_pixels(size_pt: f32, scale: f32) -> u32 {
+    if !size_pt.is_finite() || !scale.is_finite() || size_pt <= 0.0 || scale <= 0.0 {
+        return 1;
+    }
+    let (px, _) = snap_box_axis(size_pt, scale, 1.0);
+    if px.is_finite() { px.clamp(1.0, crate::MAX_SIDE as f32) as u32 } else { 1 }
+}
+
+#[inline]
+pub(super) const fn fit_tag(fit: SurfaceFit) -> u8 {
     match fit {
         SurfaceFit::Fit => 0,
         SurfaceFit::Fill => 1,
@@ -57,11 +80,11 @@ impl ImageCache {
     /// every frame on the worker, and plays only while an element draws it in a shown window.
     /// On web the browser decodes everything but PNG, SVG and ICNS (and PNG/ICNS too when the
     /// `png` feature is disabled), matching the raster formats Chrome decodes (including animated
-    /// AVIF and JPEG XL). Animated GIF, animated WebP and browser-decoded APNG decode every frame
-    /// through WebCodecs `ImageDecoder` where available (Chrome, Edge and Firefox), feeding the
-    /// same timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent
-    /// (such as Safari), they fall back to their first frame through `createImageBitmap`, as do
-    /// animated AVIF and animated JPEG XL.
+    /// AVIF and JPEG XL). Animated GIF, animated WebP, animated AVIF (`avis`) and browser-decoded
+    /// APNG decode every frame through WebCodecs `ImageDecoder` where available, feeding the same
+    /// timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent or
+    /// lacks the format, they fall back to their first frame through `createImageBitmap`, as does
+    /// animated JPEG XL.
     #[inline]
     pub fn load(&self, bytes: impl Into<Arc<[u8]>>) -> Image {
         self.load_arc(bytes.into())
@@ -77,11 +100,13 @@ impl ImageCache {
     }
 
     fn load_unbounded_arc(&self, bytes: Arc<[u8]>) -> Image {
+        let svg_fonts = capture_for_bytes(&bytes);
         let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-encoded\0");
         hash.update(&bytes);
+        svg_fonts.mix_hash(&mut hash);
         let id = *hash.finalize().as_bytes();
-        self.request(id, Input::Encoded(bytes))
+        self.request(id, svg_fonts, Input::Encoded(bytes))
     }
 
     /// Like [`ImageCache::load`], but enforces caller-supplied per-load [`ImageLimits`] (clamped
@@ -102,11 +127,13 @@ impl ImageCache {
         if limits.is_default() {
             return self.load_unbounded_arc(bytes);
         }
+        let svg_fonts = capture_for_bytes(&bytes);
         let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-encoded-limited\0");
         hash_limits(&mut hash, limits);
         hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::EncodedLimited(bytes, Box::new(limits)))
+        svg_fonts.mix_hash(&mut hash);
+        self.request(*hash.finalize().as_bytes(), svg_fonts, Input::EncodedLimited(bytes, Box::new(limits)))
     }
 
     /// Like [`ImageCache::load`], but deduplicates by a caller-supplied 32-byte `key` instead of
@@ -149,7 +176,7 @@ impl ImageCache {
         hash.update(b"rune-blocks\0");
         hash.update(&key);
         let id = *hash.finalize().as_bytes();
-        self.request_lazy(id, || Input::Blocks(Box::new(blocks)))
+        self.request_lazy(id, SvgFontSnapshot::empty(), || Input::Blocks(Box::new(blocks)))
     }
 
     pub fn load_keyed(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
@@ -161,11 +188,13 @@ impl ImageCache {
     }
 
     fn load_keyed_unbounded(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
+        let svg_fonts = SvgFontSnapshot::capture();
         let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-keyed\0");
         hash.update(&key);
+        svg_fonts.mix_hash(&mut hash);
         let id = *hash.finalize().as_bytes();
-        self.request_lazy(id, || Input::Encoded(bytes.into()))
+        self.request_lazy(id, svg_fonts, || Input::Encoded(bytes.into()))
     }
 
     fn load_keyed_limited(
@@ -174,12 +203,14 @@ impl ImageCache {
         bytes: impl Into<Arc<[u8]>>,
         limits: ImageLimits,
     ) -> Image {
+        let svg_fonts = SvgFontSnapshot::capture();
         let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-keyed-limited\0");
         hash_limits(&mut hash, limits);
         hash.update(&key);
+        svg_fonts.mix_hash(&mut hash);
         let id = *hash.finalize().as_bytes();
-        self.request_lazy(id, || Input::EncodedLimited(bytes.into(), Box::new(limits)))
+        self.request_lazy(id, svg_fonts, || Input::EncodedLimited(bytes.into(), Box::new(limits)))
     }
 
     /// Like [`ImageCache::load_keyed`], but enforces caller-supplied per-load [`ImageLimits`]
@@ -200,6 +231,52 @@ impl ImageCache {
             return self.load_keyed_unbounded(key, bytes);
         }
         self.load_keyed_limited(key, bytes, limits)
+    }
+
+    /// Like [`ImageCache::rgba`], but deduplicates by a caller-supplied 32-byte `key` instead of
+    /// hashing the pixel buffer on the calling thread.
+    ///
+    /// Use this when an app decodes images itself and already knows a stable identity for the
+    /// pixels (such as the file's SHA-256/BLAKE3 digest or a path and version). The cache hashes
+    /// `key` under a dedicated domain prefix so keys never collide with [`ImageCache::rgba`],
+    /// [`ImageCache::load_keyed`], or other cache methods, and checks for a live entry before
+    /// calling `bytes.into()`: a cache hit returns in O(1) without converting or reading `bytes`.
+    /// On a miss, `bytes` are converted once and validated, premultiplied, and mipmapped just like
+    /// [`ImageCache::rgba`] (inline for small images up to 64 × 64 px and off-thread for larger
+    /// ones on native; async/sync on `wasm32`).
+    ///
+    /// Callers must ensure different pixel buffers use different keys, or drop all existing
+    /// [`Image`] handles for `key` (or call [`ImageCache::evict`]) before reusing a key.
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let key = [7u8; 32];
+    /// let first = cache.rgba_keyed(key, 4, 4, vec![200u8; 4 * 4 * 4]);
+    /// let hit = cache.rgba_keyed(key, 4, 4, Vec::new());
+    /// assert_eq!(first.id(), hit.id());
+    /// assert_eq!(first.wait(), Ok([4, 4]));
+    /// ```
+    #[inline]
+    pub fn rgba_keyed(
+        &self,
+        key: ImageId,
+        width: u32,
+        height: u32,
+        bytes: impl Into<Arc<[u8]>>,
+    ) -> Image {
+        let id = Self::rgba_keyed_id(key);
+        self.request_lazy(id, SvgFontSnapshot::empty(), || Input::Rgba(width, height, bytes.into()))
+    }
+
+    fn rgba_keyed_id(key: ImageId) -> ImageId {
+        let mut hash = rune_core::blake3::Hasher::new();
+        hash.update(b"rune-rgba8-keyed\0");
+        hash.update(&key);
+        *hash.finalize().as_bytes()
     }
 
     /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
@@ -246,11 +323,13 @@ impl ImageCache {
 
     fn load_scaled_unbounded(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
         let max_px = scaled_pixels(size_pt, scale);
+        let svg_fonts = capture_for_bytes(&bytes);
         let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-encoded-scaled\0");
         hash.update(&max_px.to_le_bytes());
         hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::EncodedScaled(bytes, max_px))
+        svg_fonts.mix_hash(&mut hash);
+        self.request(*hash.finalize().as_bytes(), svg_fonts, Input::EncodedScaled(bytes, max_px))
     }
 
     /// Like [`ImageCache::load_scaled`], but enforces caller-supplied per-load [`ImageLimits`]
@@ -272,12 +351,14 @@ impl ImageCache {
     /// Non-generic body of [`ImageCache::load_scaled_with_limits`] for non-default `limits`.
     fn load_scaled_limited(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
         let max_px = scaled_pixels(size_pt, scale);
+        let svg_fonts = capture_for_bytes(&bytes);
         let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-encoded-scaled-limited\0");
         hash.update(&max_px.to_le_bytes());
         hash_limits(&mut hash, limits);
         hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::EncodedScaledLimited(bytes, max_px, Box::new(limits)))
+        svg_fonts.mix_hash(&mut hash);
+        self.request(*hash.finalize().as_bytes(), svg_fonts, Input::EncodedScaledLimited(bytes, max_px, Box::new(limits)))
     }
 
     /// Like [`ImageCache::load_scaled`], but targets a rectangular logical box `size_pt`
@@ -286,7 +367,10 @@ impl ImageCache {
     /// to exact Retina physical dimensions while preserving the oriented source dimensions on
     /// [`Image::intrinsic_size`].
     ///
-    /// Never upscales rasters whose dimensions are already at or below the target box. Use this
+    /// Each axis rounds to the nearest device pixel using the same resting snap as `El::pixels_fit`
+    /// and clamps to `1..=8192` px (non-finite or non-positive inputs clamp to 1 px), so decoded
+    /// images match their drawn size 1:1 instead of rounding 1 px up. Never upscales rasters whose
+    /// dimensions are already at or below the target box. Use this
     /// for non-square shelf cards and media tiles so decoded textures pack cleanly onto shared
     /// shelf pages (`<= 512 px`) instead of decoding oversized axes. Streaming animations
     /// (`with_stream_animations_over`) and `wasm32` browser-decoded formats fit within the
@@ -339,8 +423,8 @@ impl ImageCache {
         fit: SurfaceFit,
         limits: ImageLimits,
     ) -> Image {
-        let target_w = scaled_pixels(size_pt[0], scale);
-        let target_h = scaled_pixels(size_pt[1], scale);
+        let target_w = resized_pixels(size_pt[0], scale);
+        let target_h = resized_pixels(size_pt[1], scale);
         let target = ResizeTarget::exact(target_w, target_h, fit);
         let mut hash = rune_core::blake3::Hasher::new();
         if limits.is_default() {
@@ -351,9 +435,11 @@ impl ImageCache {
         }
         hash.update(&target_w.to_le_bytes());
         hash.update(&target_h.to_le_bytes());
+        let svg_fonts = capture_for_bytes(&bytes);
         hash.update(&[fit_tag(fit)]);
         hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::EncodedResized(Box::new((bytes, target, limits))))
+        svg_fonts.mix_hash(&mut hash);
+        self.request(*hash.finalize().as_bytes(), svg_fonts, Input::EncodedResized(Box::new((bytes, target, limits))))
     }
 
     /// SVG or SVGZ bytes rasterized to fit `size_pt` points square at `scale` device pixels per
@@ -368,12 +454,14 @@ impl ImageCache {
     /// Non-generic body of [`ImageCache::svg`], applying [`ImageCache::default_limits`].
     fn svg_arc(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
         let px = icon_pixels(size_pt, scale);
+        let svg_fonts = SvgFontSnapshot::capture();
         if self.default_limits.is_default() {
             let mut hash = rune_core::blake3::Hasher::new();
             hash.update(b"rune-svg\0");
             hash.update(&px.to_le_bytes());
             hash.update(&bytes);
-            self.request(*hash.finalize().as_bytes(), Input::Svg(bytes, px))
+            svg_fonts.mix_hash(&mut hash);
+            self.request(*hash.finalize().as_bytes(), svg_fonts, Input::Svg(bytes, px))
         } else {
             let limits = self.default_limits;
             let mut hash = rune_core::blake3::Hasher::new();
@@ -381,7 +469,8 @@ impl ImageCache {
             hash.update(&px.to_le_bytes());
             hash_limits(&mut hash, limits);
             hash.update(&bytes);
-            self.request(*hash.finalize().as_bytes(), Input::SvgLimited(Box::new((bytes, px, limits))))
+            svg_fonts.mix_hash(&mut hash);
+            self.request(*hash.finalize().as_bytes(), svg_fonts, Input::SvgLimited(Box::new((bytes, px, limits))))
         }
     }
 
@@ -416,15 +505,17 @@ impl ImageCache {
         let path = path.to_path_buf();
         let px = icon_pixels(size_pt, scale);
         let mut hash = rune_core::blake3::Hasher::new();
+        let svg_fonts = SvgFontSnapshot::capture();
         hash.update(b"rune-file\0");
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
         hash.update(&px.to_le_bytes());
+        svg_fonts.mix_hash(&mut hash);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let input = Input::Url(path.to_string_lossy().into_owned(), px);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let input = Input::File(path, px);
-        self.request(*hash.finalize().as_bytes(), input)
+        self.request(*hash.finalize().as_bytes(), svg_fonts, input)
     }
 
     /// Like [`ImageCache::file`], but enforces caller-supplied per-load [`ImageLimits`] (including
@@ -452,16 +543,18 @@ impl ImageCache {
         let path = path.to_path_buf();
         let px = icon_pixels(size_pt, scale);
         let mut hash = rune_core::blake3::Hasher::new();
+        let svg_fonts = SvgFontSnapshot::capture();
         hash.update(b"rune-file-limited\0");
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
         hash.update(&px.to_le_bytes());
         hash_limits(&mut hash, limits);
+        svg_fonts.mix_hash(&mut hash);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let input = Input::UrlLimited(Box::new((path.to_string_lossy().into_owned(), px, limits)));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let input = Input::FileLimited(Box::new((path, px, limits)));
-        self.request(*hash.finalize().as_bytes(), input)
+        self.request(*hash.finalize().as_bytes(), svg_fonts, input)
     }
 
     /// Like [`ImageCache::file`], but also downsamples raster files to fit `size_pt` points square
@@ -520,7 +613,9 @@ impl ImageCache {
     /// to exact Retina physical dimensions while preserving the oriented source dimensions on
     /// [`Image::intrinsic_size`].
     ///
-    /// Applies [`ImageCache::default_limits`] (for example `with_gpu_only(true)` +
+    /// Each axis rounds to the nearest device pixel using the same resting snap as `El::pixels_fit`
+    /// and clamps to `1..=8192` px (non-finite or non-positive inputs clamp to 1 px). Applies
+    /// [`ImageCache::default_limits`] (for example `with_gpu_only(true)` +
     /// `with_first_frame_only(true)` on media-heavy caches). On `wasm32`, browser-fetched URLs
     /// scale to fit `max(target_w, target_h)`. Use [`ImageCache::file_resized_with_limits`] to
     /// override limits per call.
@@ -558,8 +653,8 @@ impl ImageCache {
         limits: ImageLimits,
     ) -> Image {
         let path = path.to_path_buf();
-        let target_w = scaled_pixels(size_pt[0], scale);
-        let target_h = scaled_pixels(size_pt[1], scale);
+        let target_w = resized_pixels(size_pt[0], scale);
+        let target_h = resized_pixels(size_pt[1], scale);
         let target = ResizeTarget::exact(target_w, target_h, fit);
         let mut hash = rune_core::blake3::Hasher::new();
         if limits.is_default() {
@@ -571,13 +666,15 @@ impl ImageCache {
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
         hash.update(&target_w.to_le_bytes());
+        let svg_fonts = SvgFontSnapshot::capture();
         hash.update(&target_h.to_le_bytes());
         hash.update(&[fit_tag(fit)]);
+        svg_fonts.mix_hash(&mut hash);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let input = Input::UrlResized(Box::new((path.to_string_lossy().into_owned(), target, limits)));
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let input = Input::FileResized(Box::new((path, target, limits)));
-        self.request(*hash.finalize().as_bytes(), input)
+        self.request(*hash.finalize().as_bytes(), svg_fonts, input)
     }
 
     fn file_scaled_dispatch(
@@ -608,8 +705,10 @@ impl ImageCache {
                     hash_limits(&mut hash, limits);
                 }
             }
+            let svg_fonts = SvgFontSnapshot::capture();
+            svg_fonts.mix_hash(&mut hash);
             let input = Input::UrlScaled(Box::new((path.to_string_lossy().into_owned(), max_px, eff_limits)));
-            return self.request(*hash.finalize().as_bytes(), input);
+            return self.request(*hash.finalize().as_bytes(), svg_fonts, input);
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
@@ -662,8 +761,10 @@ impl ImageCache {
                     hash_limits(&mut hash, limits);
                 }
             }
+            let svg_fonts = SvgFontSnapshot::capture();
+            svg_fonts.mix_hash(&mut hash);
             let input = Input::FileScaled(Box::new((path, max_px, eff_limits)));
-            self.request_with_ktx2(*hash.finalize().as_bytes(), input, Some(reg))
+            self.request_with_ktx2(*hash.finalize().as_bytes(), svg_fonts, input, Some(reg))
         }
     }
 }

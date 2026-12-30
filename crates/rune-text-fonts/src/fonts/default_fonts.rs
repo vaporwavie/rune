@@ -116,53 +116,116 @@ const DEFAULT_FONTS_CAPACITY: usize =
     (if cfg!(any(any(test, feature = "test-hooks"), feature = "embedded-sans")) { 3 } else { 0 })
         + (if cfg!(any(any(test, feature = "test-hooks"), feature = "embedded-mono")) { 1 } else { 0 });
 
+// Back each embedded font payload with a single `static` byte array so every `const` reference
+// across CGUs and crates shares one `.rodata` symbol without altering `pub const` signatures.
+#[cfg(any(
+    any(test, feature = "test-hooks"),
+    feature = "embedded-sans",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono"),
+))]
+#[allow(unused_macros)]
+macro_rules! static_bytes {
+    ($name:ident, $bytes:expr) => {
+        static $name: [u8; $bytes.len()] = *$bytes;
+    };
+}
+
+// macOS keeps the full `assets/Inter-*.ttf` faces because CoreGraphics' y-autohinter looks up
+// `'o'` and `'X'` by `post` format 2 glyph name. Every other native/WASI target embeds the
+// unhinted `assets/web/Inter-*.ttf` copies (identical cmap, metrics, advances, shaping, and design
+// outlines, without TrueType hints or glyph names) so `WindfoilChromium`, `WindfoilRgb`, and
+// DirectWrite draw Inter's design outlines instead of stretching small sizes vertically (#13540).
+#[cfg(all(target_os = "macos", feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_REGULAR, include_bytes!("../../assets/Inter-Regular.ttf.deflate"));
+#[cfg(all(target_os = "macos", feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_MEDIUM, include_bytes!("../../assets/Inter-Medium.ttf.deflate"));
+#[cfg(all(target_os = "macos", feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_SEMIBOLD, include_bytes!("../../assets/Inter-SemiBold.ttf.deflate"));
+
+#[cfg(all(not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_REGULAR, include_bytes!("../../assets/web/Inter-Regular.ttf.deflate"));
+#[cfg(all(not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_MEDIUM, include_bytes!("../../assets/web/Inter-Medium.ttf.deflate"));
+#[cfg(all(not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_SEMIBOLD, include_bytes!("../../assets/web/Inter-SemiBold.ttf.deflate"));
+
 /// Pre-packed raw RFC 1951 DEFLATE level-9 payloads of the three native bundled Inter faces
 /// (Regular, Medium, SemiBold).
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
 pub const PACKED_NATIVE_INTER: [&[u8]; 3] = [
-    include_bytes!("../../assets/Inter-Regular.ttf.deflate"),
-    include_bytes!("../../assets/Inter-Medium.ttf.deflate"),
-    include_bytes!("../../assets/Inter-SemiBold.ttf.deflate"),
+    &PACKED_NATIVE_INTER_REGULAR,
+    &PACKED_NATIVE_INTER_MEDIUM,
+    &PACKED_NATIVE_INTER_SEMIBOLD,
 ];
 
 /// Exact uncompressed byte lengths of [`PACKED_NATIVE_INTER`] (Regular, Medium, SemiBold), kept in
-/// sync with `assets/Inter-*.ttf` by
-/// `packed_native_inter_inflates_byte_for_byte_and_shrinks_binary_payload`.
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+/// sync with `assets/Inter-*.ttf` (macOS) and `assets/web/Inter-*.ttf` (other native/WASI targets)
+/// by `packed_native_inter_inflates_byte_for_byte_and_shrinks_binary_payload`.
+#[cfg(all(target_os = "macos", feature = "embedded-sans"))]
 pub const UNPACKED_NATIVE_INTER_LENS: [usize; 3] = [411_640, 417_300, 419_744];
+#[cfg(all(not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+pub const UNPACKED_NATIVE_INTER_LENS: [usize; 3] = [292_856, 297_888, 297_952];
+
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
+static_bytes!(DEFAULT_INTER_REGULAR, include_bytes!("../../assets/Inter-Regular.ttf"));
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
+static_bytes!(DEFAULT_INTER_MEDIUM, include_bytes!("../../assets/Inter-Medium.ttf"));
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
+static_bytes!(DEFAULT_INTER_SEMIBOLD, include_bytes!("../../assets/Inter-SemiBold.ttf"));
+
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static_bytes!(DEFAULT_INTER_REGULAR, include_bytes!("../../assets/web/Inter-Regular.ttf"));
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static_bytes!(DEFAULT_INTER_MEDIUM, include_bytes!("../../assets/web/Inter-Medium.ttf"));
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "macos"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static_bytes!(DEFAULT_INTER_SEMIBOLD, include_bytes!("../../assets/web/Inter-SemiBold.ttf"));
 
 /// Raw uncompressed native Inter bytes for unit tests that pass `&'static [u8]` font slices
 /// directly (`measure/tests.rs`, `layout/shaper_tests.rs`, `default_fonts_tests.rs`). Never
 /// compiled into non-test binaries.
 #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub const DEFAULT_FONTS: &[&[u8]] = &[
-    include_bytes!("../../assets/Inter-Regular.ttf"),
-    include_bytes!("../../assets/Inter-Medium.ttf"),
-    include_bytes!("../../assets/Inter-SemiBold.ttf"),
+    &DEFAULT_INTER_REGULAR,
+    &DEFAULT_INTER_MEDIUM,
+    &DEFAULT_INTER_SEMIBOLD,
 ];
 
 // Inter without TrueType hinting or glyph names (`scripts/web-fonts.sh`): the web rasterizes
 // with Rune's own pipeline, which reads neither. Cut to Latin, Greek and Cyrillic text, under
 // half the full faces, which the app fetches on demand once shaped text actually uses them
 // (`full_faces`).
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), any(test, feature = "test-hooks")))]
-const EMBEDDED_INTER_BYTES: [&[u8]; EMBEDDED_INTER_COUNT] = [
-    include_bytes!("../../assets/web/first/Inter-Regular.ttf"),
-    include_bytes!("../../assets/web/first/Inter-Medium.ttf"),
-    include_bytes!("../../assets/web/first/Inter-SemiBold.ttf"),
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
+static_bytes!(EMBEDDED_INTER_REGULAR, include_bytes!("../../assets/web/first/Inter-Regular.ttf"));
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
+static_bytes!(EMBEDDED_INTER_MEDIUM, include_bytes!("../../assets/web/first/Inter-Medium.ttf"));
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
+static_bytes!(EMBEDDED_INTER_SEMIBOLD, include_bytes!("../../assets/web/first/Inter-SemiBold.ttf"));
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
+static EMBEDDED_INTER_BYTES: [&[u8]; EMBEDDED_INTER_COUNT] = [
+    &EMBEDDED_INTER_REGULAR,
+    &EMBEDDED_INTER_MEDIUM,
+    &EMBEDDED_INTER_SEMIBOLD,
 ];
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", feature = "web-platform-text", not(any(test, feature = "test-hooks"))))]
+static EMBEDDED_INTER_BYTES: [&[u8]; EMBEDDED_INTER_COUNT] = [&[], &[], &[]];
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
+static_bytes!(EMBEDDED_MONO_REGULAR, include_bytes!("../../assets/IBMPlexMono-Regular.ttf"));
 
 /// Bundled web monospace face (`IBMPlexMono-Regular.ttf`, ~152 KiB), gated on `embedded-mono` so
 /// web apps using bundled Inter with a custom or browser monospace font omit these bytes.
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono"), any(test, feature = "test-hooks")))]
-const EMBEDDED_MONO_BYTES: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
+static EMBEDDED_MONO_BYTES: &[u8] = &EMBEDDED_MONO_REGULAR;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono", feature = "web-platform-text", not(any(test, feature = "test-hooks"))))]
+static EMBEDDED_MONO_BYTES: &[u8] = &[];
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", any(test, feature = "test-hooks")))]
 pub const DEFAULT_FONTS: &[&[u8]] = &[
-    EMBEDDED_INTER_BYTES[0],
-    EMBEDDED_INTER_BYTES[1],
-    EMBEDDED_INTER_BYTES[2],
-    EMBEDDED_MONO_BYTES,
+    &EMBEDDED_INTER_REGULAR,
+    &EMBEDDED_INTER_MEDIUM,
+    &EMBEDDED_INTER_SEMIBOLD,
+    &EMBEDDED_MONO_REGULAR,
 ];
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
@@ -284,6 +347,9 @@ pub fn register_web_boot_fonts_with(
     embed_inter: bool,
     embed_mono: bool,
 ) -> (Vec<FamilyId>, bool) {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return (Vec::new(), false);
+    }
     let mut registered = Vec::with_capacity(if fonts.is_empty() {
         (if embed_inter { 3 } else { 0 }) + (if embed_mono { 1 } else { 0 })
     } else {

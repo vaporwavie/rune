@@ -7,6 +7,7 @@
 
 use super::state::{TextTrackRegistry, TextTrackSpec, TrackMode};
 use super::super::Shared;
+use super::super::text_track::{TextTrackKind, count_webvtt_cues};
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -16,6 +17,45 @@ use wasm_bindgen::closure::Closure;
 const MAX_ACTIVE_CUES: u32 = 4096;
 
 type TrackListener = (&'static str, Closure<dyn FnMut(web_sys::Event)>);
+
+/// Revokes `blob:` object URLs allocated for inline WebVTT tracks on replace, remove, clear, or drop.
+#[derive(Default)]
+pub(super) struct OwnedTrackUrls(Vec<(u64, String)>);
+
+impl OwnedTrackUrls {
+    fn insert(&mut self, id: u64, url: String) {
+        self.remove(id);
+        self.0.push((id, url));
+    }
+
+    pub(super) fn remove(&mut self, id: u64) {
+        if let Some(pos) = self.0.iter().position(|(track_id, _)| *track_id == id) {
+            let (_, url) = self.0.swap_remove(pos);
+            web_sys::Url::revoke_object_url(&url).ok();
+        }
+    }
+
+    fn clear(&mut self) {
+        for (_, url) in self.0.drain(..) {
+            web_sys::Url::revoke_object_url(&url).ok();
+        }
+    }
+}
+
+impl Drop for OwnedTrackUrls {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn create_vtt_blob_url(vtt: &str) -> Option<String> {
+    count_webvtt_cues(vtt).ok()?;
+    let parts = js_sys::Array::of1(&JsValue::from_str(vtt));
+    let bag = web_sys::BlobPropertyBag::new();
+    bag.set_type("text/vtt;charset=utf-8");
+    let blob = web_sys::Blob::new_with_str_sequence_and_options(parts.as_ref(), &bag).ok()?;
+    web_sys::Url::create_object_url_with_blob(&blob).ok()
+}
 
 /// An attached `<track kind="subtitles">` element and its owned event listeners.
 pub(super) struct DomTrack {
@@ -142,6 +182,9 @@ pub(super) fn sync_dom_tracks(
 
     if let Some(document) = web_sys::window().and_then(|w| w.document()) {
         for spec in registry.tracks() {
+            if spec.kind != TextTrackKind::WebVtt {
+                continue;
+            }
             if !dom_tracks.iter().any(|dt| dt.id == spec.id)
                 && let Some(dt) = DomTrack::new(&document, media, spec, shared)
             {
@@ -160,6 +203,9 @@ pub(super) fn sync_dom_tracks(
 /// Reads `activeCues` from the currently selected `<track>` into `registry`.
 /// Returns `true` when the cached active cue list changed.
 pub(super) fn refresh_dom_cues(dom_tracks: &[DomTrack], registry: &mut TextTrackRegistry) -> bool {
+    if registry.active_kind() == Some(TextTrackKind::Ass) {
+        return false;
+    }
     let cues = registry
         .active()
         .and_then(|id| dom_tracks.iter().find(|dt| dt.id == id))
@@ -238,7 +284,7 @@ fn try_lock<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> 
     }
 }
 
-fn notify_view_change(shared: &Shared) {
+pub(super) fn notify_view_change(shared: &Shared) {
     {
         let mut ctl = crate::lock::lock(&shared.ctl);
         ctl.generation = ctl.generation.wrapping_add(1);
@@ -253,7 +299,7 @@ fn apply_dom_track_modes(native: &super::Native) {
     }
 }
 
-fn sync_if_attached(native: &mut super::Native, shared: &Arc<Shared>) -> bool {
+pub(super) fn sync_if_attached(native: &mut super::Native, shared: &Arc<Shared>) -> bool {
     if let Some(el) = &mut native.element {
         sync_dom_tracks(
             &el.media,
@@ -285,8 +331,15 @@ pub(super) fn on_track_event(shared: &Arc<Shared>, track_id: u64, revision: u64)
 pub(super) fn refresh_active_cues(shared: &Arc<Shared>) {
     let changed = {
         let Some(mut native) = try_lock(&shared.native) else { return };
-        let super::Native { element: Some(el), tracks, .. } = &mut *native else { return };
-        refresh_dom_cues(&el.dom_tracks, tracks)
+        if native.tracks.active_kind() == Some(TextTrackKind::Ass) {
+            let Some(ctl) = try_lock(&shared.ctl) else { return };
+            let time = super::ass_tracks::current_time(&native, &ctl);
+            drop(ctl);
+            super::ass_tracks::sync_active(&mut native, time)
+        } else {
+            let super::Native { element: Some(el), tracks, .. } = &mut *native else { return };
+            refresh_dom_cues(&el.dom_tracks, tracks)
+        }
     };
     if changed {
         notify_view_change(shared);
@@ -358,6 +411,34 @@ pub(in super::super) fn add_text_track(
     Some(id)
 }
 
+pub(in super::super) fn add_text_track_webvtt(
+    shared: &Arc<Shared>,
+    vtt: &str,
+    language: &str,
+    label: Option<&str>,
+) -> Option<u64> {
+    let (id, view_dirty) = {
+        let mut native = crate::lock::lock(&shared.native);
+        if crate::lock::lock(&shared.ctl).failed() {
+            return None;
+        }
+        let url = create_vtt_blob_url(vtt)?;
+        let Some((id, mut dirty)) = native.tracks.add(&url, language, label) else {
+            web_sys::Url::revoke_object_url(&url).ok();
+            return None;
+        };
+        native.owned_track_urls.insert(id, url);
+        if sync_if_attached(&mut native, shared) {
+            dirty = true;
+        }
+        (id, dirty)
+    };
+    if view_dirty {
+        notify_view_change(shared);
+    }
+    Some(id)
+}
+
 pub(in super::super) fn replace_text_track(
     shared: &Arc<Shared>,
     id: u64,
@@ -373,6 +454,47 @@ pub(in super::super) fn replace_text_track(
         let Some(outcome) = native.tracks.replace(id, url, language, label) else {
             return false;
         };
+        if outcome.dom_dirty {
+            native.owned_track_urls.remove(id);
+            native.ass_tracks.remove(id);
+        }
+        let mut dirty = outcome.view_dirty;
+        if outcome.dom_dirty && sync_if_attached(&mut native, shared) {
+            dirty = true;
+        }
+        dirty
+    };
+    if view_dirty {
+        notify_view_change(shared);
+    }
+    true
+}
+
+pub(in super::super) fn replace_text_track_webvtt(
+    shared: &Arc<Shared>,
+    id: u64,
+    vtt: &str,
+    language: &str,
+    label: Option<&str>,
+) -> bool {
+    let view_dirty = {
+        let mut native = crate::lock::lock(&shared.native);
+        if crate::lock::lock(&shared.ctl).failed() || !native.tracks.contains(id) {
+            return false;
+        }
+        let Some(url) = create_vtt_blob_url(vtt) else {
+            return false;
+        };
+        let Some(outcome) = native.tracks.replace(id, &url, language, label) else {
+            web_sys::Url::revoke_object_url(&url).ok();
+            return false;
+        };
+        if outcome.dom_dirty {
+            native.owned_track_urls.insert(id, url);
+            native.ass_tracks.remove(id);
+        } else {
+            web_sys::Url::revoke_object_url(&url).ok();
+        }
         let mut dirty = outcome.view_dirty;
         if outcome.dom_dirty && sync_if_attached(&mut native, shared) {
             dirty = true;
@@ -391,6 +513,8 @@ pub(in super::super) fn remove_text_track(shared: &Arc<Shared>, id: u64) -> bool
         let Some(mut dirty) = native.tracks.remove(id) else {
             return false;
         };
+        native.owned_track_urls.remove(id);
+        native.ass_tracks.remove(id);
         if sync_if_attached(&mut native, shared) {
             dirty = true;
         }
@@ -406,6 +530,8 @@ pub(in super::super) fn clear_text_tracks(shared: &Arc<Shared>) {
     let view_dirty = {
         let mut native = crate::lock::lock(&shared.native);
         let (dom_dirty, mut dirty) = native.tracks.clear();
+        native.owned_track_urls.clear();
+        native.ass_tracks.clear();
         if dom_dirty && sync_if_attached(&mut native, shared) {
             dirty = true;
         }
@@ -422,8 +548,15 @@ pub(in super::super) fn select_text_track(shared: &Arc<Shared>, id: Option<u64>)
         let Some(mut dirty) = native.tracks.select(id) else {
             return false;
         };
-        if dirty && sync_if_attached(&mut native, shared) {
-            dirty = true;
+        if dirty {
+            native.ass_tracks.reset_active();
+            if sync_if_attached(&mut native, shared) {
+                dirty = true;
+            }
+            if native.tracks.active_kind() == Some(TextTrackKind::Ass) {
+                let time = super::ass_tracks::current_time(&native, &crate::lock::lock(&shared.ctl));
+                let _ = super::ass_tracks::sync_active(&mut native, time);
+            }
         }
         dirty
     };
@@ -438,11 +571,26 @@ pub(in super::super) fn active_text_track(shared: &Shared) -> Option<u64> {
 }
 
 pub(in super::super) fn active_text_cues(shared: &Shared) -> Vec<String> {
-    crate::lock::lock(&shared.native).tracks.active_cues().to_vec()
+    let native = crate::lock::lock(&shared.native);
+    if let (Some(id), Some(TextTrackKind::Ass)) =
+        (native.tracks.active(), native.tracks.active_kind())
+    {
+        let time = super::ass_tracks::current_time(&native, &crate::lock::lock(&shared.ctl));
+        return native.ass_tracks.active_texts_at(id, time);
+    }
+    native.tracks.active_cues().to_vec()
 }
 
 pub(in super::super) fn active_text_cue(shared: &Shared) -> Option<String> {
-    super::state::join_active_cues(crate::lock::lock(&shared.native).tracks.active_cues())
+    let native = crate::lock::lock(&shared.native);
+    if let (Some(id), Some(TextTrackKind::Ass)) =
+        (native.tracks.active(), native.tracks.active_kind())
+    {
+        let time = super::ass_tracks::current_time(&native, &crate::lock::lock(&shared.ctl));
+        let cues = native.ass_tracks.active_texts_at(id, time);
+        return super::state::join_active_cues(&cues);
+    }
+    super::state::join_active_cues(native.tracks.active_cues())
 }
 
 fn has_request_pip_method(video: Option<&web_sys::HtmlVideoElement>, window: &web_sys::Window) -> bool {

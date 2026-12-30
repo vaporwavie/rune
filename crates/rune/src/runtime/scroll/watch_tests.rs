@@ -579,7 +579,7 @@ fn on_scroll_offset_state_receives_exact_scroll_pos_mutates_state_and_commits() 
     struct State { seen: Vec<ScrollPos>, last_y: f32, unrelated: u32 }
 
     fn label_text(rt: &Runtime<State>) -> String {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("label"))
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("label"))
             .and_then(|n| n.text()).map(|t| t.content.clone().into_string()).unwrap()
     }
 
@@ -598,7 +598,7 @@ fn on_scroll_offset_state_receives_exact_scroll_pos_mutates_state_and_commits() 
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104);
         assert!(std::mem::size_of::<crate::el::Handlers>() <= 128);
     }
     assert!(el().on_press(|_: &mut ()| {}).handlers.get().unwrap().rare.is_empty());
@@ -712,7 +712,7 @@ fn on_scroll_offset_handler_delivers_state_access_and_live_only_skips_commit() {
     assert_eq!(rt.state.calls, 3);
     assert_eq!(rt.state.last_pos.unwrap().offset, [0.0, 100.0]);
     assert_eq!(rt.stats.commits, commits0 + 1);
-    let label = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("label"))
+    let label = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("label"))
         .and_then(|n| n.text()).map(|t| t.content.clone().into_string()).unwrap();
     assert_eq!(label, "y=100");
 }
@@ -876,15 +876,21 @@ fn follow_keeps_delivers_identical_post_keep_scroll_pos_to_sync_and_stateful_obs
     // Growing above a kept row triggers `follow_keeps()` across multiple animation frames.
     rt.update(|s, tx| { s.grow_h = 130.0; tx.keep_on_screen("tail"); });
     let mut moved_frames = 0usize;
+    let mut prev_offset = 300.0_f32;
     for _ in 0..80 {
         let prev_len = rt.state.tx_log.len();
         rt.frame(1.0 / 120.0);
         if rt.state.tx_log.len() > prev_len {
-            moved_frames += 1;
             let last_sync = sync_log.borrow().last().copied().unwrap();
             let last_tx = *rt.state.tx_log.last().unwrap();
             assert_eq!(last_sync, last_tx, "sync and stateful observers must match post-follow_keeps()");
-            assert_eq!(last_tx.source, ScrollSource::Programmatic);
+            if (last_tx.offset[1] - prev_offset).abs() > 1e-4 {
+                moved_frames += 1;
+                assert_eq!(last_tx.source, ScrollSource::Programmatic);
+            } else {
+                assert_eq!(last_tx.source, ScrollSource::None);
+            }
+            prev_offset = last_tx.offset[1];
             assert!((y(&rt, "marker") + last_tx.offset[1]).abs() < 0.05);
         }
     }

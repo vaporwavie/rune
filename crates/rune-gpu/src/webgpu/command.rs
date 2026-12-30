@@ -9,20 +9,23 @@ use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use core::ops::{Range, RangeBounds};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use js_sys::{Array, Object, Uint32Array};
 use wasm_bindgen::prelude::*;
 
+use crate::bundle::PassContext;
+use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferAddress, BufferAsyncError, BufferTransition, Color, CommandEncoderDescriptor,
-    DynamicOffset, Extent3d, IndexFormat, Label, LoadOp, MapMode, Operations,
-    StoreOp, TexelCopyBufferInfo, TexelCopyTextureInfo, TextureTransition,
+    BufferAddress, BufferAsyncError, BufferTransition, Color, CommandEncoderDescriptor, DeviceKey,
+    DynamicOffset, Extent3d, IndexFormat, Label, LoadOp, MapMode, Operations, StoreOp,
+    TexelCopyBufferInfo, TexelCopyTextureInfo, TextureTransition,
 };
 
 use super::bindings::{
-    GpuBindGroup, GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder,
-    GpuRenderPassEncoder, hot, js_obj, set_atom, set_bool,
-    set_f64, set_label, set_prop, set_u32,
+    GpuBindGroup, GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder, GpuComputePipeline,
+    GpuRenderPassEncoder, GpuRenderPipeline, hot, js_obj, set_atom, set_bool, set_f64, set_label,
+    set_prop, set_u32,
 };
 use super::cache::{
     Atom, index_format_atom, store_op_atom, texture_aspect_atom, with_atom, with_cached_str,
@@ -30,12 +33,15 @@ use super::cache::{
 use super::device::WebGpuDevice;
 use super::pipeline::{WebGpuBindGroup, WebGpuComputePipeline, WebGpuRenderPipeline};
 use super::resources::{
-    QueueInner, WebGpuBuffer, WebGpuBufferSlice, WebGpuQuerySet, WebGpuTexture, WebGpuTextureView,
-    clamp_buffer_range,
+    BufferInner, QueueInner, WebGpuBuffer, WebGpuBufferSlice, WebGpuQuerySet, WebGpuTexture,
+    WebGpuTextureView, clamp_buffer_range,
 };
 use super::{
     next_encoder_identity, release_unsubmitted_retained, retain_slice_stamped, retain_stamped,
 };
+
+pub(super) mod cache;
+use self::cache::{BgProbe, ComputePassCache, RenderPassCache};
 
 pub(crate) struct PendingBufferMap {
     pub(crate) buffer: WebGpuBuffer,
@@ -149,7 +155,9 @@ impl Drop for WebGpuCommandBuffer {
 /// buffer `.destroy()` tracking.
 pub struct WebGpuCommandEncoder {
     id: NonZeroU64,
+    device_key: DeviceKey,
     raw: GpuCommandEncoder,
+    error_hub: Arc<ErrorHub>,
     pending_maps: RefCell<Vec<PendingBufferMap>>,
     work_done: RefCell<Vec<WorkDoneCallback>>,
     retained_buffers: RetainedList,
@@ -246,28 +254,47 @@ impl WebGpuCommandEncoder {
             }
             self.raw.begin_render_pass(&obj)
         };
+        let context = PassContext::from_attachments(
+            desc.color_attachments.len(),
+            desc.color_attachments.iter().map(|a| a.as_ref().map(|c| (c.view.format(), c.view.texture().sample_count()))),
+            desc.depth_stencil_attachment.as_ref().map(|d| (d.view.format(), d.view.texture().sample_count(), d.depth_ops.is_some(), d.stencil_ops.is_some())),
+            desc.multiview_mask,
+        );
         WebGpuRenderPass {
             raw: Some(raw),
             encoder_id: self.id,
             retained: Some(Rc::clone(&self.retained_buffers)),
+            error_hub: Some(Arc::clone(&self.error_hub)),
+            bundle_target: (self.device_key, context),
+            has_pipeline: false,
+            has_index_buffer: false,
+            bound_bind_groups: 0,
+            bound_vertex_buffers: 0,
+            cache: RenderPassCache::default(),
             _marker: PhantomData,
         }
     }
 
     #[must_use] pub fn begin_compute_pass<'a>(&'a mut self, desc: &ComputePassDescriptor<'_>) -> WebGpuComputePass<'a> {
-        let obj = js_obj();
-        set_label(&obj, desc.label);
-        if let Some(ts) = &desc.timestamp_writes {
-            set_prop(
-                &obj,
-                Atom::TimestampWrites,
-                build_timestamp_writes(ts.query_set, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index).as_ref(),
-            );
-        }
+        let raw = if desc.label.is_none() && desc.timestamp_writes.is_none() {
+            self.raw.begin_compute_pass_empty()
+        } else {
+            let obj = js_obj();
+            set_label(&obj, desc.label);
+            if let Some(ts) = &desc.timestamp_writes {
+                set_prop(
+                    &obj,
+                    Atom::TimestampWrites,
+                    build_timestamp_writes(ts.query_set, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index).as_ref(),
+                );
+            }
+            self.raw.begin_compute_pass(&obj)
+        };
         WebGpuComputePass {
-            raw: Some(self.raw.begin_compute_pass(&obj)),
+            raw: Some(raw),
             encoder_id: self.id,
             retained: Some(Rc::clone(&self.retained_buffers)),
+            cache: ComputePassCache::default(),
             _marker: PhantomData,
         }
     }
@@ -403,6 +430,13 @@ impl WebGpuCommandEncoder {
     }
 }
 
+#[inline] fn retain_bind_group(id: NonZeroU64, retained: Option<&RetainedList>, bg: Option<&WebGpuBindGroup>) {
+    if let (Some(bg), Some(retained)) = (bg, retained) {
+        let buffers = bg.buffers();
+        if !buffers.is_empty() { retain_slice_stamped(id, retained, buffers); }
+    }
+}
+
 enum RawPass<'a> {
     Render(&'a GpuRenderPassEncoder),
     Compute(&'a GpuComputePassEncoder),
@@ -442,15 +476,63 @@ pub struct WebGpuRenderPass<'a> {
     raw: Option<GpuRenderPassEncoder>,
     encoder_id: NonZeroU64,
     retained: Option<RetainedList>,
+    error_hub: Option<Arc<ErrorHub>>,
+    bundle_target: (DeviceKey, PassContext),
+    has_pipeline: bool,
+    has_index_buffer: bool,
+    bound_bind_groups: u32,
+    bound_vertex_buffers: u32,
+    cache: RenderPassCache<GpuRenderPipeline, GpuBindGroup, BufferInner>,
     _marker: PhantomData<&'a mut WebGpuCommandEncoder>,
 }
 
 impl fmt::Debug for WebGpuRenderPass<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("WebGpuRenderPass").finish() } }
-impl Drop for WebGpuRenderPass<'_> { fn drop(&mut self) { if let Some(raw) = self.raw.take() { raw.end(); } } }
+impl Drop for WebGpuRenderPass<'_> { fn drop(&mut self) { if let Some(raw) = self.raw.take() { raw.end(); } self.cache.reset(); } }
 
 impl WebGpuRenderPass<'_> {
     #[inline] fn raw(&self) -> &GpuRenderPassEncoder {
         self.raw.as_ref().expect("WebGpuRenderPass already transferred")
+    }
+
+    fn check_draw(&self, call_name: &str, indexed: bool) -> bool {
+        if !self.has_pipeline {
+            self.report_bundle_error(format!("{call_name}: no render pipeline bound"));
+            return false;
+        }
+        if indexed && !self.has_index_buffer {
+            self.report_bundle_error(format!("{call_name}: no index buffer bound"));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn bundle_target(&self) -> Option<(DeviceKey, PassContext)> {
+        self.raw.is_some().then_some(self.bundle_target)
+    }
+
+    pub(crate) fn reset_bundle_state(&mut self) {
+        self.has_pipeline = false;
+        self.has_index_buffer = false;
+        self.cache.reset();
+        let mut bgs = core::mem::take(&mut self.bound_bind_groups);
+        let mut vbs = core::mem::take(&mut self.bound_vertex_buffers);
+        let Some(raw) = self.raw.as_ref() else { return };
+        while bgs != 0 {
+            let slot = bgs.trailing_zeros();
+            bgs &= bgs - 1;
+            raw.set_bind_group(slot, None);
+        }
+        while vbs != 0 {
+            let slot = vbs.trailing_zeros();
+            vbs &= vbs - 1;
+            raw.set_vertex_buffer(slot, None, 0.0, 0.0);
+        }
+    }
+
+    pub(crate) fn report_bundle_error(&self, msg: String) {
+        if let Some(hub) = &self.error_hub {
+            hub.report_validation(msg);
+        }
     }
 
     /// Transfers ownership into `'static` without cloning or leaking JS handles or `Rc` counts.
@@ -459,60 +541,92 @@ impl WebGpuRenderPass<'_> {
             raw: self.raw.take(),
             encoder_id: self.encoder_id,
             retained: self.retained.take(),
+            error_hub: self.error_hub.take(),
+            bundle_target: self.bundle_target,
+            has_pipeline: self.has_pipeline,
+            has_index_buffer: self.has_index_buffer,
+            bound_bind_groups: self.bound_bind_groups,
+            bound_vertex_buffers: self.bound_vertex_buffers,
+            cache: core::mem::take(&mut self.cache),
             _marker: PhantomData,
         }
     }
 
-    pub fn set_pipeline(&mut self, pipeline: &WebGpuRenderPipeline) { self.raw().set_pipeline(pipeline.raw()); }
+    pub fn set_pipeline(&mut self, pipeline: &WebGpuRenderPipeline) {
+        if self.cache.common.same_pipeline(&pipeline.raw) { return; }
+        self.has_pipeline = true;
+        self.raw().set_pipeline(pipeline.raw());
+        self.cache.common.set_pipeline(&pipeline.raw);
+    }
 
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
         let bg_opt = bind_group.into();
-        if let (Some(bg), Some(retained)) = (bg_opt, self.retained.as_ref()) {
-            let buffers = bg.buffers();
-            if !buffers.is_empty() {
-                retain_slice_stamped(self.encoder_id, retained, buffers);
-            }
+        let raw_bg = bg_opt.map(|bg| &bg.raw);
+        match self.cache.common.probe_bg(index, raw_bg, offsets) {
+            BgProbe::Hit => return,
+            BgProbe::SameGroupNewOffsets => {}
+            BgProbe::Miss => retain_bind_group(self.encoder_id, self.retained.as_ref(), bg_opt),
         }
-        set_bind_group_raw(
-            RawPass::Render(self.raw()),
-            index,
-            bg_opt.map(WebGpuBindGroup::raw),
-            offsets,
-        );
+        if index < 32 {
+            let bit = 1u32 << index;
+            if bg_opt.is_some() { self.bound_bind_groups |= bit; } else { self.bound_bind_groups &= !bit; }
+        }
+        set_bind_group_raw(RawPass::Render(self.raw()), index, bg_opt.map(WebGpuBindGroup::raw), offsets);
+        self.cache.common.set_bg(index, raw_bg, offsets);
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: WebGpuBufferSlice<'_>) {
-        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buffer_slice.buffer()); }
-        self.raw().set_vertex_buffer(
-            slot, Some(buffer_slice.buffer().raw()), buffer_slice.offset() as f64, buffer_slice.byte_len() as f64,
-        );
+        let (buf, off, len) = (buffer_slice.buffer(), buffer_slice.offset(), buffer_slice.byte_len());
+        if self.cache.same_vb(slot, &buf.inner, off, len) { return; }
+        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buf); }
+        if slot < 32 { self.bound_vertex_buffers |= 1u32 << slot; }
+        self.raw().set_vertex_buffer(slot, Some(buf.raw()), off as f64, len as f64);
+        self.cache.set_vb(slot, &buf.inner, off, len);
     }
 
     pub fn set_index_buffer(&mut self, buffer_slice: WebGpuBufferSlice<'_>, index_format: IndexFormat) {
-        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buffer_slice.buffer()); }
-        with_atom(index_format_atom(index_format), |fmt| {
-            self.raw().set_index_buffer(
-                buffer_slice.buffer().raw(),
-                fmt,
-                buffer_slice.offset() as f64,
-                buffer_slice.byte_len() as f64,
-            );
-        });
+        let (buf, off, len) = (buffer_slice.buffer(), buffer_slice.offset(), buffer_slice.byte_len());
+        if self.cache.same_ib(&buf.inner, index_format, off, len) { return; }
+        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, buf); }
+        self.has_index_buffer = true;
+        with_atom(index_format_atom(index_format), |fmt| self.raw().set_index_buffer(buf.raw(), fmt, off as f64, len as f64));
+        self.cache.set_ib(&buf.inner, index_format, off, len);
     }
 
-    pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) { self.raw().draw(vertices.end.saturating_sub(vertices.start), instances.end.saturating_sub(instances.start), vertices.start, instances.start); }
+    pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        if !self.check_draw("RenderPass::draw", false) { return; }
+        self.raw().draw(vertices.end.saturating_sub(vertices.start), instances.end.saturating_sub(instances.start), vertices.start, instances.start);
+    }
 
-    pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) { self.raw().draw_indexed(indices.end.saturating_sub(indices.start), instances.end.saturating_sub(instances.start), indices.start, base_vertex, instances.start); }
+    pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        if !self.check_draw("RenderPass::draw_indexed", true) { return; }
+        self.raw().draw_indexed(indices.end.saturating_sub(indices.start), instances.end.saturating_sub(instances.start), indices.start, base_vertex, instances.start);
+    }
 
     pub fn draw_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress) {
+        if !self.check_draw("RenderPass::draw_indirect", false) { return; }
         if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, indirect_buffer); }
         self.raw().draw_indirect(indirect_buffer.raw(), indirect_offset as f64);
     }
 
     pub fn draw_indexed_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress) {
+        if !self.check_draw("RenderPass::draw_indexed_indirect", true) { return; }
         if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, indirect_buffer); }
         self.raw().draw_indexed_indirect(indirect_buffer.raw(), indirect_offset as f64);
     }
+
+    pub fn multi_draw_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress, count: u32) {
+        if !self.check_draw("RenderPass::multi_draw_indirect", false) || count == 0 { return; }
+        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, indirect_buffer); }
+        for i in 0..u64::from(count) { self.raw().draw_indirect(indirect_buffer.raw(), (indirect_offset + i * 16) as f64); }
+    }
+    pub fn multi_draw_indexed_indirect(&mut self, indirect_buffer: &WebGpuBuffer, indirect_offset: BufferAddress, count: u32) {
+        if !self.check_draw("RenderPass::multi_draw_indexed_indirect", true) || count == 0 { return; }
+        if let Some(retained) = self.retained.as_ref() { retain_stamped(self.encoder_id, retained, indirect_buffer); }
+        for i in 0..u64::from(count) { self.raw().draw_indexed_indirect(indirect_buffer.raw(), (indirect_offset + i * 20) as f64); }
+    }
+    pub fn multi_draw_indirect_count(&mut self, _b: &WebGpuBuffer, _o: BufferAddress, _cb: &WebGpuBuffer, _co: BufferAddress, _n: u32) { self.report_bundle_error("RenderPass::multi_draw_indirect_count requires Features::MULTI_DRAW_INDIRECT_COUNT".to_owned()); }
+    pub fn multi_draw_indexed_indirect_count(&mut self, _b: &WebGpuBuffer, _o: BufferAddress, _cb: &WebGpuBuffer, _co: BufferAddress, _n: u32) { self.report_bundle_error("RenderPass::multi_draw_indexed_indirect_count requires Features::MULTI_DRAW_INDIRECT_COUNT".to_owned()); }
 
     /// Browser WebGPU does not support `Features::IMMEDIATES` (push constants); rejected silently
     /// when called so callers can share pass code across native and browser targets.
@@ -521,7 +635,11 @@ impl WebGpuRenderPass<'_> {
     pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
         self.raw().set_viewport(x, y, w, h, min_depth, max_depth);
     }
-    pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) { self.raw().set_scissor_rect(x, y, w, h); }
+    pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if self.cache.scissor == Some((x, y, w, h)) { return; }
+        self.raw().set_scissor_rect(x, y, w, h);
+        self.cache.scissor = Some((x, y, w, h));
+    }
     pub fn set_blend_constant(&mut self, color: Color) { self.raw().set_blend_constant(&build_color(color)); }
     pub fn set_stencil_reference(&mut self, reference: u32) { self.raw().set_stencil_reference(reference); }
     pub fn begin_occlusion_query(&mut self, query_index: u32) { self.raw().begin_occlusion_query(query_index); }
@@ -537,11 +655,12 @@ pub struct WebGpuComputePass<'a> {
     raw: Option<GpuComputePassEncoder>,
     encoder_id: NonZeroU64,
     retained: Option<RetainedList>,
+    cache: ComputePassCache<GpuComputePipeline, GpuBindGroup>,
     _marker: PhantomData<&'a mut WebGpuCommandEncoder>,
 }
 
 impl fmt::Debug for WebGpuComputePass<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("WebGpuComputePass").finish() } }
-impl Drop for WebGpuComputePass<'_> { fn drop(&mut self) { if let Some(raw) = self.raw.take() { raw.end(); } } }
+impl Drop for WebGpuComputePass<'_> { fn drop(&mut self) { if let Some(raw) = self.raw.take() { raw.end(); } self.cache.reset(); } }
 
 impl WebGpuComputePass<'_> {
     #[inline] fn raw(&self) -> &GpuComputePassEncoder {
@@ -553,26 +672,27 @@ impl WebGpuComputePass<'_> {
             raw: self.raw.take(),
             encoder_id: self.encoder_id,
             retained: self.retained.take(),
+            cache: core::mem::take(&mut self.cache),
             _marker: PhantomData,
         }
     }
 
-    pub fn set_pipeline(&mut self, pipeline: &WebGpuComputePipeline) { self.raw().set_pipeline(pipeline.raw()); }
+    pub fn set_pipeline(&mut self, pipeline: &WebGpuComputePipeline) {
+        if self.cache.same_pipeline(&pipeline.raw) { return; }
+        self.raw().set_pipeline(pipeline.raw());
+        self.cache.set_pipeline(&pipeline.raw);
+    }
 
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
         let bg_opt = bind_group.into();
-        if let (Some(bg), Some(retained)) = (bg_opt, self.retained.as_ref()) {
-            let buffers = bg.buffers();
-            if !buffers.is_empty() {
-                retain_slice_stamped(self.encoder_id, retained, buffers);
-            }
+        let raw_bg = bg_opt.map(|bg| &bg.raw);
+        match self.cache.probe_bg(index, raw_bg, offsets) {
+            BgProbe::Hit => return,
+            BgProbe::SameGroupNewOffsets => {}
+            BgProbe::Miss => retain_bind_group(self.encoder_id, self.retained.as_ref(), bg_opt),
         }
-        set_bind_group_raw(
-            RawPass::Compute(self.raw()),
-            index,
-            bg_opt.map(WebGpuBindGroup::raw),
-            offsets,
-        );
+        set_bind_group_raw(RawPass::Compute(self.raw()), index, bg_opt.map(WebGpuBindGroup::raw), offsets);
+        self.cache.set_bg(index, raw_bg, offsets);
     }
 
     /// Browser WebGPU does not support `Features::IMMEDIATES` (push constants).
@@ -599,7 +719,9 @@ impl WebGpuDevice {
         let queue = &self.inner.queue.inner;
         WebGpuCommandEncoder {
             id: next_encoder_identity(),
+            device_key: self.key(),
             raw,
+            error_hub: Arc::clone(&self.inner.error_hub),
             pending_maps: RefCell::new(Vec::new()),
             work_done: RefCell::new(Vec::new()),
             retained_buffers: Rc::new(RefCell::new(Some(queue.pop_retained_scratch()))),
@@ -669,4 +791,126 @@ fn build_depth_attachment(ds: &RenderPassDepthStencilAttachment<'_>) -> Object {
         set_bool(&obj, Atom::StencilReadOnly, true);
     }
     obj
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache::{BgProbe, CACHED_SLOTS, ComputePassCache, RenderPassCache};
+    use super::{IndexFormat, Rc};
+
+    fn bind_bg(cache: &mut ComputePassCache<u32, u32>, slot: u32, bg: Option<&Rc<u32>>, offsets: &[u32]) -> bool {
+        if cache.probe_bg(slot, bg, offsets) == BgProbe::Hit { return false; }
+        cache.set_bg(slot, bg, offsets);
+        true
+    }
+
+    #[test]
+    fn compute_cache_dedups_pipeline_and_bind_groups_and_drops_refs() {
+        let (p1, p2) = (Rc::new(1u32), Rc::new(2u32));
+        let (g1, g2) = (Rc::new(10u32), Rc::new(20u32));
+        let mut c: ComputePassCache<u32, u32> = ComputePassCache::default();
+
+        assert!(!c.same_pipeline(&p1));
+        c.set_pipeline(&p1);
+        assert!(c.same_pipeline(&p1));
+        assert!(!c.same_pipeline(&p2));
+        assert_eq!(Rc::strong_count(&p1), 2);
+        c.set_pipeline(&p2);
+        assert_eq!(Rc::strong_count(&p1), 1);
+        assert_eq!(Rc::strong_count(&p2), 2);
+
+        // Bind group dedup, independent slots, dynamic-offset invalidation, and None clear.
+        assert!(bind_bg(&mut c, 0, Some(&g1), &[]));
+        assert!(!bind_bg(&mut c, 0, Some(&g1), &[]));
+        assert!(bind_bg(&mut c, 1, Some(&g1), &[]));
+        assert_eq!(Rc::strong_count(&g1), 3);
+
+        // Dynamic offsets (including [0]) cache inline per slot and retain the group in place.
+        assert_eq!(c.probe_bg(0, Some(&g1), &[0]), BgProbe::SameGroupNewOffsets);
+        assert!(bind_bg(&mut c, 0, Some(&g1), &[0]));
+        assert_eq!(Rc::strong_count(&g1), 3);
+        assert!(!bind_bg(&mut c, 0, Some(&g1), &[0]));
+        assert!(bind_bg(&mut c, 0, Some(&g1), &[]));
+        assert!(!bind_bg(&mut c, 1, Some(&g1), &[]));
+
+        // Switching bind group and clearing with None release prior Rc; None always forwards.
+        assert!(bind_bg(&mut c, 0, Some(&g2), &[]));
+        assert_eq!(Rc::strong_count(&g2), 2);
+        assert!(bind_bg(&mut c, 0, None, &[]));
+        assert_eq!(Rc::strong_count(&g2), 1);
+        assert!(bind_bg(&mut c, 0, None, &[]));
+
+        // Slots >= CACHED_SLOTS bypass cache without retaining or clobbering 0..CACHED_SLOTS.
+        for slot in [CACHED_SLOTS as u32, u32::MAX] {
+            assert!(bind_bg(&mut c, slot, Some(&g2), &[]));
+            assert_eq!(c.probe_bg(slot, Some(&g2), &[]), BgProbe::Miss);
+            assert_eq!(Rc::strong_count(&g2), 1);
+        }
+        assert!(!bind_bg(&mut c, 1, Some(&g1), &[]));
+
+        c.reset();
+        assert!(!c.same_pipeline(&p2));
+        assert_eq!(c.probe_bg(1, Some(&g1), &[]), BgProbe::Miss);
+        assert_eq!((Rc::strong_count(&p2), Rc::strong_count(&g1)), (1, 1));
+    }
+
+    #[test]
+    fn render_cache_dedups_vb_ib_scissor_transfers_and_resets() {
+        let (p, g) = (Rc::new(1u32), Rc::new(2u32));
+        let (b1, b2) = (Rc::new(100u32), Rc::new(200u32));
+        let mut c: RenderPassCache<u32, u32, u32> = RenderPassCache::default();
+
+        c.common.set_pipeline(&p);
+        c.common.set_bg(3, Some(&g), &[]);
+        assert_eq!(c.common.probe_bg(3, Some(&g), &[]), BgProbe::Hit);
+
+        // Vertex buffer: exact (buffer, offset, len) match; slot >= 4 bypasses.
+        assert!(!c.same_vb(0, &b1, 0, 64));
+        c.set_vb(0, &b1, 0, 64);
+        assert!(c.same_vb(0, &b1, 0, 64));
+        assert!(!c.same_vb(0, &b1, 4, 64));
+        assert!(!c.same_vb(0, &b1, 0, 0));
+        assert!(!c.same_vb(0, &b2, 0, 64));
+        assert!(!c.same_vb(1, &b1, 0, 64));
+        c.set_vb(0, &b1, 0, 0);
+        assert!(c.same_vb(0, &b1, 0, 0));
+        c.set_vb(CACHED_SLOTS as u32, &b2, 0, 16);
+        c.set_vb(u32::MAX, &b2, 0, 16);
+        assert!(!c.same_vb(CACHED_SLOTS as u32, &b2, 0, 16));
+        assert_eq!(Rc::strong_count(&b2), 1);
+
+        // Index buffer: exact (buffer, format, offset, len) match.
+        assert!(!c.same_ib(&b1, IndexFormat::Uint16, 8, 32));
+        c.set_ib(&b1, IndexFormat::Uint16, 8, 32);
+        assert!(c.same_ib(&b1, IndexFormat::Uint16, 8, 32));
+        assert!(!c.same_ib(&b1, IndexFormat::Uint32, 8, 32));
+        assert!(!c.same_ib(&b1, IndexFormat::Uint16, 16, 32));
+        assert!(!c.same_ib(&b1, IndexFormat::Uint16, 8, 64));
+        assert!(!c.same_ib(&b2, IndexFormat::Uint16, 8, 32));
+        assert_eq!(Rc::strong_count(&b1), 3);
+
+        // Scissor starts None so the first set always forwards.
+        assert_eq!(c.scissor, None);
+        c.scissor = Some((1, 2, 3, 4));
+        assert_eq!(c.scissor, Some((1, 2, 3, 4)));
+        assert_ne!(c.scissor, Some((1, 2, 3, 5)));
+
+        // forget_lifetime moves via mem::take without bumping Rc counts.
+        let mut moved = core::mem::take(&mut c);
+        assert!(!c.common.same_pipeline(&p));
+        assert_eq!(c.scissor, None);
+        assert!(moved.common.same_pipeline(&p));
+        assert!(moved.same_vb(0, &b1, 0, 0));
+        assert!(moved.same_ib(&b1, IndexFormat::Uint16, 8, 32));
+        assert_eq!(moved.scissor, Some((1, 2, 3, 4)));
+        assert_eq!(Rc::strong_count(&b1), 3);
+
+        moved.reset();
+        assert_eq!(moved.scissor, None);
+        assert!(!moved.common.same_pipeline(&p));
+        assert_eq!(moved.common.probe_bg(3, Some(&g), &[]), BgProbe::Miss);
+        assert!(!moved.same_vb(0, &b1, 0, 0));
+        assert!(!moved.same_ib(&b1, IndexFormat::Uint16, 8, 32));
+        assert_eq!((Rc::strong_count(&p), Rc::strong_count(&g), Rc::strong_count(&b1)), (1, 1, 1));
+    }
 }

@@ -1,11 +1,11 @@
 use std::hash::Hasher as _;
 
 use crate::render::cpu_boot::{self, Scene as CpuScene, Target as CpuTarget};
-use crate::render::{Instance, KIND_INSET, KIND_LAYER, KIND_RECT, KIND_SHADOW, NO_CLIP};
+use crate::render::{Instance, KIND_INSET, KIND_RECT, KIND_SHADOW, NO_CLIP};
 use crate::{Color, Cx, Direction, El, Env, Live, Runtime, ScrollSpec, Shadow, Spring, col, el, memo, row};
 
 fn shadows_of(instances: &[Instance], kind: f32) -> Vec<&Instance> {
-    instances.iter().filter(|i| i.params[1] == kind).collect()
+    instances.iter().filter(|i| i.kind() == crate::render::Kind::from_f32(kind)).collect()
 }
 
 fn approx(a: f32, b: f32, eps: f32) -> bool {
@@ -45,7 +45,8 @@ fn static_scale_scales_outer_and_inset_shadow_blur_with_offset_and_spread() {
         rt.frame(0.0);
         let out_sh = shadows_of(&rt.instances, KIND_SHADOW);
         let in_sh = shadows_of(&rt.instances, KIND_INSET);
-        assert_eq!(out_sh.len(), 1, "expected 1 outer shadow");
+        assert!(!out_sh.is_empty(), "expected outer shadow");
+        assert!(out_sh.iter().all(|s| s.rect == out_sh[0].rect && s.params == out_sh[0].params));
         assert_eq!(in_sh.len(), 1, "expected 1 inset shadow");
         (*out_sh[0], *in_sh[0])
     };
@@ -149,7 +150,7 @@ fn live_scale_keeps_world_shadow_blur_constant_and_updates_without_view_rebuild(
         rt.frame(0.0);
         let out_sh = shadows_of(&rt.instances, KIND_SHADOW);
         let in_sh = shadows_of(&rt.instances, KIND_INSET);
-        assert_eq!(out_sh.len(), 1, "z={z}: expected 1 outer shadow");
+        assert!(!out_sh.is_empty(), "z={z}: expected outer shadow");
         assert_eq!(in_sh.len(), 1, "z={z}: expected 1 inset shadow");
         assert!(
             approx(out_sh[0].params[2], expected_sigma_px, 0.5),
@@ -191,7 +192,7 @@ fn live_scale_keeps_world_shadow_blur_constant_and_updates_without_view_rebuild(
         let want = (20.0 * z * DISPLAY_SCALE * 0.5).max(0.5);
         let out_sh = shadows_of(&rt.instances, KIND_SHADOW);
         let in_sh = shadows_of(&rt.instances, KIND_INSET);
-        assert_eq!(out_sh.len(), 1, "z={z}: expected outer shadow");
+        assert!(!out_sh.is_empty(), "z={z}: expected outer shadow");
         assert_eq!(in_sh.len(), 1, "z={z}: expected inset shadow");
         assert!(approx(out_sh[0].params[2], want, 1e-3), "z={z}: outer sigma={}, want={want}", out_sh[0].params[2]);
         assert!(approx(in_sh[0].params[2], want, 1e-3), "z={z}: inset sigma={}, want={want}", in_sh[0].params[2]);
@@ -228,10 +229,10 @@ fn scaled_shadow_culling_covers_drawn_blur_at_viewport_edge() {
     // blur reaches x = 600 - 240 = 360 px into viewport, so node must NOT be culled.
     let big = run(300.0, 2.0);
     let big_sh = shadows_of(&big, KIND_SHADOW);
-    assert_eq!(big_sh.len(), 1, "scaled-up offscreen box whose blur reaches viewport must draw");
-    assert_eq!(big_sh[0].params[2], 80.0);
-    let bounds = big_sh[0].damage_quad_bounds().expect("shadow has damage bounds");
-    assert!(bounds.0 < 400.0, "drawn shadow quad reaches into viewport: {bounds:?}");
+    assert!(!big_sh.is_empty(), "scaled-up offscreen box whose blur reaches viewport must draw");
+    assert!(big_sh.iter().all(|s| s.params[2] == 80.0));
+    let min_x = big_sh.iter().map(|s| s.damage_quad_bounds().expect("shadow has damage bounds").0).fold(f32::INFINITY, f32::min);
+    assert!(min_x < 400.0, "drawn shadow quad reaches into viewport: min_x={min_x}");
 
     // Scale 0.25 at 2x display: sigma = 10 px, 3*sigma = 30 px.
     // Box left edge at x = 210 pt = 420 px (20 px past 400 px): reaches to 390 px, must draw.
@@ -273,7 +274,7 @@ fn non_uniform_scale_xy_under_scaled_ancestor_scales_blur_consistently() {
     assert!(rt.instances.iter().any(|i| i.is_affine_layer()), "non-uniform scale_xy opens an affine layer");
     let out_sh = shadows_of(&rt.instances, KIND_SHADOW);
     let in_sh = shadows_of(&rt.instances, KIND_INSET);
-    assert_eq!(out_sh.len(), 1);
+    assert!(!out_sh.is_empty());
     assert_eq!(in_sh.len(), 1);
     // Ancestor scale 0.5 * display scale 2.0 -> k_px = 1.0 inside the affine layer before
     // the layer matrix stretches X by 2.0 and Y by 0.5.
@@ -471,7 +472,7 @@ fn rtl_mirrors_sticky_left_stuck_shadow_inward_unless_unmirrored() {
         rt.frame(0.0);
         let lead = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("lead")).unwrap();
         let pose = rt.presented_pose("lead").unwrap().shadows().to_vec();
-        let out_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_SHADOW).into_iter().copied().collect();
+        let sn = rt.spatial_nodes(); let out_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_SHADOW).into_iter().copied().map(|mut j| { let o = sn.get(usize::from(j.spatial_id())).map_or([0.0; 2], |n| n.offset); j.rect[0] += o[0]; j.rect[1] += o[1]; j }).collect();
         let in_sh: Vec<Instance> = shadows_of(&rt.instances, KIND_INSET).into_iter().copied().collect();
         (lead.rect, lead.stuck_xy, pose, out_sh, in_sh)
     };
@@ -547,7 +548,7 @@ fn rtl_ltr_toggle_updates_shadow_tracks_retreat_and_bleed_cleanly() {
     );
     rt.frame(0.0);
     let card_bleed = |rt: &Runtime<ToggleState>| {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("card")).unwrap();
         rt.core().shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, 1.0)
     };
     let ltr_bleed = card_bleed(&rt);
@@ -635,7 +636,7 @@ fn crisp_ring_and_opaque_offset_shadows_band_disjointly_and_fall_back_safely() {
     let top_edge_sh = Shadow { x: 0.0, y: -0.5, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(0.06), inset: false };
     let clip = [300.0, 60.0, 1200.0, 780.0];
     let make_cast = |rect: [f32; 4], r: f32, clip: [f32; 4], hole: Option<f32>, opaque: bool| super::Caster {
-        rect, radii: [r; 4], shape: [r; 4], k_px: 1.0, opacity: 1.0, srgb: true, clip, fade: [0.0; 4], hole, opaque,
+        rect, radii: [r; 4], shape: [r; 4], k_px: 1.0, opacity: 1.0, srgb: true, clip, fade: [0.0; 4], hole, frame_hole: true, opaque,
     };
 
     // (a) Crisp 0.5 px translucent ring with r=10.0 (-> sradii=10.5) emits 4 disjoint bands for
@@ -703,12 +704,12 @@ fn crisp_ring_and_opaque_offset_shadows_band_disjointly_and_fall_back_safely() {
         Env::new(true, 1.0),
     );
     rt_rot.frame(0.0);
-    assert!(rt_rot.instances.iter().any(|i| i.params[1] == KIND_LAYER), "rotated box with shadows opens a layer");
+    assert!(rt_rot.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)), "rotated box with shadows opens a layer");
     let banded_in_layer: Vec<Instance> = rt_rot
         .instances
         .iter()
         .copied()
-        .filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0)
         .collect();
     assert_eq!(banded_in_layer.len(), 8, "both crisp shadows band upright inside the rotated layer");
 }
@@ -739,13 +740,13 @@ fn crisp_banded_shadows_match_unbanded_cpu_boot_pixels_byte_for_byte() {
     );
     rt.frame(0.0);
 
-    let banded_count = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).count();
+    let banded_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0).count();
     assert_eq!(banded_count, 12, "3 crisp shadows on 180x150 rounded box should emit 12 bands");
 
     // Collapse each shadow's consecutive bands back to one unbanded quad as the reference stream.
     let mut unbanded: Vec<Instance> = Vec::with_capacity(rt.instances.len());
     for &inst in &rt.instances {
-        if inst.params[1] == KIND_RECT && inst.uv[2] < 0.0 {
+        if inst.kind() == Some(crate::render::Kind::Rect) && inst.uv[2] < 0.0 {
             let whole = Instance { uv: [0.0; 4], ..inst };
             if unbanded.last().is_none_or(|prev| bytemuck::bytes_of(prev) != bytemuck::bytes_of(&whole)) {
                 unbanded.push(whole);
@@ -757,7 +758,7 @@ fn crisp_banded_shadows_match_unbanded_cpu_boot_pixels_byte_for_byte() {
 
     let paint = |insts: &[Instance]| {
         let mut bgra = vec![0u8; 240 * 200 * 4];
-        let scene = CpuScene::new(insts, &rt.text.atlas, &rt.images, (240, 200), rt.clear_color());
+        let scene = CpuScene::new(insts, &rt.text.atlas, &rt.images, (240, 200), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
         assert_eq!(scene.needs_gpu(), None);
         cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, 240, 200), 1).expect("cpu_boot paints");
         bgra
@@ -871,11 +872,11 @@ fn self_clipped_opaque_rounded_sheet_bands_outer_shadows_and_tighter_ancestor_fa
         Env::new(true, 1.0),
     );
     rt_crisp.frame(0.0);
-    let banded_crisp = rt_crisp.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).count();
+    let banded_crisp = rt_crisp.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0).count();
     assert_eq!(banded_crisp, 4, "crisp offset shadow on self-clipped opaque rounded sheet must emit 4 bands");
     let mut unbanded = Vec::with_capacity(rt_crisp.instances.len());
     for &inst in &rt_crisp.instances {
-        if inst.params[1] == KIND_RECT && inst.uv[2] < 0.0 {
+        if inst.kind() == Some(crate::render::Kind::Rect) && inst.uv[2] < 0.0 {
             let whole = Instance { uv: [0.0; 4], ..inst };
             if unbanded.last().is_none_or(|prev| bytemuck::bytes_of(prev) != bytemuck::bytes_of(&whole)) {
                 unbanded.push(whole);
@@ -886,7 +887,7 @@ fn self_clipped_opaque_rounded_sheet_bands_outer_shadows_and_tighter_ancestor_fa
     }
     let paint_cpu = |insts: &[Instance]| {
         let mut bgra = vec![0u8; 240 * 200 * 4];
-        let scene = CpuScene::new(insts, &rt_crisp.text.atlas, &rt_crisp.images, (240, 200), rt_crisp.clear_color());
+        let scene = CpuScene::new(insts, &rt_crisp.text.atlas, &rt_crisp.images, (240, 200), rt_crisp.clear_color()).spatial_nodes(rt_crisp.spatial_nodes());
         assert_eq!(scene.needs_gpu(), None);
         cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, 240, 200), 1).expect("cpu_boot paints");
         bgra

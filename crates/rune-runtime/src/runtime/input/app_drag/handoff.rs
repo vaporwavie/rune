@@ -76,6 +76,16 @@ impl AppDragState {
     }
 
     #[inline]
+    pub(crate) fn push_handoff_fallbacks(
+        &mut self,
+        path: &str,
+        on_start: Option<crate::el::PressFn>,
+        on_end: Option<crate::el::DragEndFn>,
+    ) {
+        self.fallbacks.push(path, on_start, on_end);
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn take_handoff_drag_start(&mut self, path: &str) -> Option<crate::el::PressFn> {
         self.fallbacks.take_start(path)
     }
@@ -103,7 +113,7 @@ impl RuntimeCore {
         origin: (f32, f32),
         grab_offset: [f32; 2],
     ) -> DualDragOut {
-        let n = &self.tree.nodes[node_idx];
+        let n = self.tree.node(node_idx);
         let bounds = self.offset_xywh_for_presented(node_idx, self.paint.drawn.get(node_idx).copied().unwrap_or_else(|| self.target_rect_in_window(node_idx)));
         let clip = self.presented_clip_for(node_idx, self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale), false);
         let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
@@ -150,7 +160,7 @@ impl RuntimeCore {
             return false;
         }
         let drag_out_fn = match self.live_index(&source_path) {
-            Some(i) => self.tree.nodes[i].handlers.drag_out.clone(),
+            Some(i) => self.tree.node(i).handlers.drag_out.clone(),
             None => dual.drag_out.clone(),
         };
         let Some(f) = drag_out_fn else {
@@ -198,7 +208,7 @@ impl RuntimeCore {
         for effect in effects {
             if let AppDragEffect::Finish { source_path: end_path, outcome, .. } = effect {
                 self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                    path: String::from(end_path),
+                    path: end_path,
                     outcome,
                 })));
             }
@@ -207,7 +217,7 @@ impl RuntimeCore {
         let live = self.live_index(&source_path);
         let (rect, orig_bounds, grab_offset, on_start, on_end) = match live {
             Some(i) => {
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let bounds = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
                 let clip = self.presented_clip_for(i, self.screen_clip_of_parent(n.parent()).map(|v| v / self.env.scale), false);
                 let (x0, y0) = (bounds[0].max(clip[0]), bounds[1].max(clip[1]));
@@ -238,7 +248,7 @@ impl RuntimeCore {
         log_event!(self, "drag-out {source_path}");
         let node_path = live.map_or_else(
             || source_path.clone(),
-            |i| self.tree.nodes[i].path.clone(),
+            |i| self.tree.node(i).path.clone(),
         );
         self.drop_drag_out_request();
         self.frame.queue.push(Action::DragStart(node_path));
@@ -296,5 +306,53 @@ impl RuntimeCore {
             }
             self.run_pick_reads(app, tx);
         }
+    }
+
+    /// Executes a pending [`crate::Tx::start_drag_out`] request immediately after the calling
+    /// handler finishes: delivers the cancelled `Phase::Up` to the owning `on_drag` handler in
+    /// this frame while leaving `Action::DragStart` queued for the next frame (after the host
+    /// takes `drag_out_request`). Returns `true` when a held `on_drag` was handed off so any
+    /// remaining queued moves for that press are skipped.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn flush_start_drag_out(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+        handler_ran: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) -> bool {
+        let Some(item) = tx.take_cold(|cold| &mut cold.start_drag_out) else { return false };
+        let start = self.frame.queue.len();
+        if !self.start_drag_out_from_held_drag(item) {
+            return false;
+        }
+        let queued = self.frame.queue.split_off(start);
+        for q in queued {
+            if !matches!(q.action, Action::Drag(..)) {
+                self.frame.queue.push_queued(q);
+                continue;
+            }
+            let _input = crate::input::time::scope(q.at);
+            #[cfg(debug_assertions)]
+            let checks = self.frame.live_checks();
+            let res = self.run_action(app, q.action, q.press_activation, q.mods_snapshot, tx);
+            #[cfg(debug_assertions)]
+            let non_live = res.ran && checks == self.frame.live_checks();
+            #[cfg(not(debug_assertions))]
+            let non_live = res.ran;
+            #[cfg(debug_assertions)]
+            { *ran_other |= non_live; }
+            *handler_ran |= non_live;
+            *ran_shared |= res.shared;
+            if res.ran {
+                *ran = true;
+                *why |= if q.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
+            }
+            self.run_pick_reads(app, tx);
+        }
+        true
     }
 }

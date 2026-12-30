@@ -11,10 +11,11 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use rune_a11y::{Affine, Node as AkNode};
 use rune_core::fx::FxHasher;
 
 use super::runs::Line;
-use crate::a11y::tree::{Walk, round};
+use crate::a11y::tree::{Walk, WalkFlags, rect, round};
 use crate::el::TextSpec;
 use crate::runtime::semantic::SemanticView;
 use crate::runtime::{HashMap, Node};
@@ -126,6 +127,7 @@ impl LineCacheKey {
             && spec.cold.a11y_replacements.is_empty()
             && spec.cold.links.is_empty()
             && !super::lang::has_span_lang(&spec.cold.span_styles)
+            && (spec.redacted || !super::lang::has_marked_highlight(&spec.cold.highlights))
         {
             0
         } else {
@@ -145,6 +147,7 @@ impl LineCacheKey {
                 }
             }
             for s in &spec.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } }
+            if !spec.redacted { super::lang::hash_marked_highlights(&spec.cold.highlights, &mut h); }
             h.finish()
         };
         Self {
@@ -295,7 +298,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
 ) -> u64 {
     let mut h = FxHasher::default();
     1u8.hash(&mut h);
-    let d = view.drawn()[i];
+    let d = view.drawn_at(i);
     let base = [
         round(f64::from(d[0]) + w.shift[0]),
         round(f64::from(d[1]) + w.shift[1]),
@@ -323,7 +326,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     input: &crate::el::InputSpec,
     h: &mut FxHasher,
 ) {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let e = &input.edit;
     let read_only = view.is_node_read_only(i);
     let effective_secure = view.node_is_secure(i);
@@ -359,6 +362,73 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     }
 }
 
+/// Whether text element `i` emits its owned sub-nodes (`Role::TextRun`, heading blocks, inline
+/// links, and named inline icons) around local origin `[0.0, 0.0]` while placing its rounded
+/// parent-space origin on `Node::transform`, keeping `text_sub_print` invariant to rigid moves.
+#[inline]
+#[doc(hidden)] pub fn text_uses_local_origin(
+    view: SemanticView<'_>,
+    i: usize,
+    w: &Walk,
+    long_field: bool,
+) -> bool {
+    if w.clip.is_some()
+        || w.flags.has(WalkFlags::IN_STICKY)
+        || w.flags.has(WalkFlags::IN_LEAF_CONTROL)
+        || w.flags.has(WalkFlags::GONE)
+        || w.flags.has(WalkFlags::MODAL_GONE)
+        || long_field
+    {
+        return false;
+    }
+    let n = view.node(i);
+    if n.is_secure()
+        || n.role() == "list-marker"
+        || n.vis.grid.is_some()
+        || (n.scroll.is_some() && view.has_scroll(n.id))
+        || n.a11y
+            .more
+            .as_deref()
+            .is_some_and(|m| m.proxy.omit_bounds || m.proxy.scroll_y.is_some())
+        || crate::a11y::has_present_child(view, i)
+    {
+        return false;
+    }
+    super::emits_text_runs(view, i)
+}
+
+/// Re-roots a [`text_uses_local_origin`] parent `node` at `(0, 0)` with
+/// `Affine::translate((base[0], base[1]))` and returns the [`Walk`] to pass into
+/// `super::text_nodes` so owned sub-nodes are emitted directly around `[0.0, 0.0]`.
+#[inline]
+#[doc(hidden)] pub fn localize_text_node(
+    view: SemanticView<'_>,
+    i: usize,
+    w: &Walk,
+    has_sub_print: bool,
+    node: &mut AkNode,
+) -> Walk {
+    if !has_sub_print || !text_uses_local_origin(view, i, w, false) {
+        return *w;
+    }
+    let d = view.drawn_at(i);
+    let base = [
+        round(f64::from(d[0]) + w.shift[0]),
+        round(f64::from(d[1]) + w.shift[1]),
+    ];
+    if base[0] != 0.0 || base[1] != 0.0 {
+        node.set_transform(Affine::translate((base[0], base[1])));
+    }
+    let local_shift = [-f64::from(d[0]), -f64::from(d[1])];
+    if node.bounds().is_some() {
+        node.set_bounds(rect(d, local_shift));
+    }
+    Walk {
+        shift: local_shift,
+        ..*w
+    }
+}
+
 #[doc(hidden)] pub fn text_sub_print(
     view: SemanticView<'_>,
     i: usize,
@@ -366,7 +436,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     long_field: bool,
     text_content_hash: u64,
 ) -> u64 {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure() || n.role() == "list-marker" {
         return 0;
     }
@@ -379,7 +449,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     let Some(t) = n.text_spec() else {
         return 0;
     };
-    let runs = n.input.is_some() || t.selectable;
+    let runs = super::emits_text_runs(view, i);
     let has_links = !t.redacted && !t.cold.links.is_empty();
     let has_icons = !t.redacted
         && t.cold.pills.iter().any(|p| {
@@ -390,13 +460,18 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     if !runs && !has_links && !has_icons {
         return 0;
     }
+    let local_origin = runs && text_uses_local_origin(view, i, w, long_field);
     let mut h = FxHasher::default();
-    (2u8, n.input.is_some(), runs, t.redacted, text_content_hash).hash(&mut h);
-    let d = view.drawn()[i];
-    let base = [
-        round(f64::from(d[0]) + w.shift[0]),
-        round(f64::from(d[1]) + w.shift[1]),
-    ];
+    (2u8, n.input.is_some(), runs, t.redacted, local_origin, text_content_hash).hash(&mut h);
+    let d = view.drawn_at(i);
+    let base = if local_origin {
+        [0.0, 0.0]
+    } else {
+        [
+            round(f64::from(d[0]) + w.shift[0]),
+            round(f64::from(d[1]) + w.shift[1]),
+        ]
+    };
     (
         base.map(f64::to_bits),
         d[2].to_bits(),
@@ -435,7 +510,10 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     (&t.cold.a11y_replacements, &t.cold.source_a11y_replacements).hash(&mut h);
     t.cold.blocks.hash(&mut h);
     t.cold.soft_breaks.hash(&mut h);
-    if !t.redacted { for s in &t.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } } }
+    if !t.redacted {
+        for s in &t.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } }
+        super::lang::hash_marked_highlights(&t.cold.highlights, &mut h);
+    }
     for p in &t.cold.pills {
         if let Some(b) = p.bare.as_deref() {
             (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h);
@@ -446,11 +524,20 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     }
     if has_links || has_icons {
         let db = view.drawn_box(i);
-        let box_base = [
-            round(f64::from(db[0]) + w.shift[0]),
-            round(f64::from(db[1]) + w.shift[1]),
-        ];
-        (db.map(f32::to_bits), box_base.map(f64::to_bits)).hash(&mut h);
+        if local_origin {
+            let box_rel = [
+                round(f64::from(db[0]) - f64::from(d[0])),
+                round(f64::from(db[1]) - f64::from(d[1])),
+            ];
+            let box_size = [db[2] - db[0], db[3] - db[1]];
+            (box_rel.map(f64::to_bits), box_size.map(f32::to_bits)).hash(&mut h);
+        } else {
+            let box_base = [
+                round(f64::from(db[0]) + w.shift[0]),
+                round(f64::from(db[1]) + w.shift[1]),
+            ];
+            (db.map(f32::to_bits), box_base.map(f64::to_bits)).hash(&mut h);
+        }
     }
     if has_links {
         (

@@ -9,7 +9,12 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
+#[cfg(feature = "fast-diff")]
+use std::num::NonZeroUsize;
 use std::path::Path;
+
+#[cfg(feature = "fast-diff")]
+use zstd::stream::raw::CParameter;
 
 use super::symlink::SymlinkTracker;
 use super::unpack::safe_component;
@@ -17,6 +22,14 @@ use super::{Error, MAX_WINDOW_LOG};
 
 const PACK_IO_BUF_BYTES: usize = 64 * 1024;
 const MAX_USTAR_OCTAL_SIZE: u64 = 0o77_777_777_777;
+#[cfg(feature = "fast-diff")]
+const MAX_PACK_WORKERS: u32 = 8;
+/// Fixed `zstdmt` job size (32 MiB = 4x the 8 MiB `MAX_WINDOW_LOG`) and full-window overlap so
+/// `fast-diff` output stays byte-for-byte deterministic regardless of host CPU count.
+#[cfg(feature = "fast-diff")]
+const PACK_ZSTD_MT_JOB_BYTES: u32 = 32 * 1024 * 1024;
+#[cfg(feature = "fast-diff")]
+const PACK_ZSTD_MT_OVERLAP_LOG: u32 = 9;
 
 /// Options controlling deterministic `.tar.zst` archive creation.
 #[derive(Clone, Debug)]
@@ -69,7 +82,7 @@ pub fn pack_dir(
     let file =
         File::create(archive_path).map_err(|e| Error::write("could not create archive file", e))?;
     let mut writer = BufWriter::with_capacity(PACK_IO_BUF_BYTES, file);
-    let stats = pack_dir_to_writer(src_dir, &mut writer, opts)?;
+    let stats = pack_dir_to_writer_inner(src_dir, &mut writer, opts)?;
     writer
         .flush()
         .map_err(|e| Error::write("could not flush archive file", e))?;
@@ -79,8 +92,43 @@ pub fn pack_dir(
 /// Deterministically packs `src_dir` into any [`Write`] sink as a `.tar.zst` stream.
 pub fn pack_dir_to_writer<W: Write>(
     src_dir: &Path,
-    writer: W,
+    mut writer: W,
     opts: &PackOptions<'_>,
+) -> Result<PackStats, Error> {
+    pack_dir_to_writer_inner(src_dir, &mut writer, opts)
+}
+
+#[cfg(feature = "fast-diff")]
+fn default_pack_workers() -> u32 {
+    std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .try_into()
+        .unwrap_or(MAX_PACK_WORKERS)
+        .clamp(1, MAX_PACK_WORKERS)
+}
+
+#[inline(never)]
+fn pack_dir_to_writer_inner(
+    src_dir: &Path,
+    writer: &mut dyn Write,
+    opts: &PackOptions<'_>,
+) -> Result<PackStats, Error> {
+    #[cfg(feature = "fast-diff")]
+    {
+        pack_dir_to_writer_with_workers(src_dir, writer, opts, default_pack_workers())
+    }
+    #[cfg(not(feature = "fast-diff"))]
+    {
+        pack_dir_to_writer_with_workers(src_dir, writer, opts, 1)
+    }
+}
+
+#[inline(never)]
+pub(crate) fn pack_dir_to_writer_with_workers(
+    src_dir: &Path,
+    writer: &mut dyn Write,
+    opts: &PackOptions<'_>,
+    workers: u32,
 ) -> Result<PackStats, Error> {
     let meta = fs::symlink_metadata(src_dir)
         .map_err(|e| Error::write("could not inspect pack source dir", e))?;
@@ -93,20 +141,50 @@ pub fn pack_dir_to_writer<W: Write>(
         return Err(Error::format(format!("invalid pack root prefix: {root:?}")));
     }
 
-    // Match libzstd's convention where level 0 selects the default level rather than raw/RLE.
-    let level = if opts.zstd_level == 0 {
-        rune_zstd::DEFAULT_LEVEL
+    // Resolve `window_log == 0` explicitly so high levels (e.g. 22) can never exceed
+    // `MAX_WINDOW_LOG` (8 MiB) under libzstd's per-level defaults.
+    let wlog = if opts.window_log == 0 {
+        rune_zstd::DEFAULT_WINDOW_LOG
     } else {
-        opts.zstd_level
+        opts.window_log.min(MAX_WINDOW_LOG)
     };
-    let mut encoder = rune_zstd::Encoder::new(writer, level);
-    let wlog = opts.window_log.min(MAX_WINDOW_LOG);
-    encoder
-        .window_log(wlog)
-        .map_err(|e| Error::format(format!("could not set zstd window_log: {e}")))?;
-    encoder
-        .include_checksum(true)
-        .map_err(|e| Error::format(format!("could not enable zstd checksum: {e}")))?;
+
+    #[cfg(feature = "fast-diff")]
+    let mut encoder = {
+        let mut enc = zstd::stream::write::Encoder::new(writer, opts.zstd_level)
+            .map_err(|e| Error::format(format!("could not create zstd encoder: {e}")))?;
+        enc.window_log(wlog)
+            .map_err(|e| Error::format(format!("could not set zstd window_log: {e}")))?;
+        enc.include_checksum(true)
+            .map_err(|e| Error::format(format!("could not enable zstd checksum: {e}")))?;
+        // Always enable `zstdmt` with `>= 1` worker and fixed `OverlapSizeLog` / `JobSize` so
+        // 1-core and multi-core hosts share identical job boundaries and emit identical bytes.
+        let mt_workers = workers.clamp(1, MAX_PACK_WORKERS);
+        enc.multithread(mt_workers)
+            .map_err(|e| Error::format(format!("could not enable {mt_workers} zstd threads: {e}")))?;
+        enc.set_parameter(CParameter::OverlapSizeLog(PACK_ZSTD_MT_OVERLAP_LOG))
+            .map_err(|e| Error::format(format!("could not set zstd overlap log: {e}")))?;
+        enc.set_parameter(CParameter::JobSize(PACK_ZSTD_MT_JOB_BYTES))
+            .map_err(|e| Error::format(format!("could not set zstd job size: {e}")))?;
+        enc
+    };
+
+    #[cfg(not(feature = "fast-diff"))]
+    let mut encoder = {
+        let _ = workers;
+        // Match libzstd's convention where level 0 selects the default level rather than raw/RLE.
+        let level = if opts.zstd_level == 0 {
+            rune_zstd::DEFAULT_LEVEL
+        } else {
+            opts.zstd_level
+        };
+        let mut enc = rune_zstd::Encoder::new(writer, level);
+        enc.window_log(wlog)
+            .map_err(|e| Error::format(format!("could not set zstd window_log: {e}")))?;
+        enc.include_checksum(true)
+            .map_err(|e| Error::format(format!("could not enable zstd checksum: {e}")))?;
+        enc
+    };
 
     let mut stats = PackStats::default();
     let mut io_buf = vec![0u8; PACK_IO_BUF_BYTES];
@@ -136,7 +214,7 @@ pub fn pack_dir_to_writer<W: Write>(
     encoder
         .write_all(&eof)
         .map_err(|e| Error::write("could not write tar EOF blocks", e))?;
-    let mut inner = encoder
+    let inner = encoder
         .finish()
         .map_err(|e| Error::write("could not finish zstd stream", e))?;
     inner
@@ -145,12 +223,12 @@ pub fn pack_dir_to_writer<W: Write>(
     Ok(stats)
 }
 
-fn walk_and_pack<W: Write>(
+fn walk_and_pack(
     dir: &Path,
     prefix: &str,
     opts: &PackOptions<'_>,
     symlinks: &mut SymlinkTracker,
-    out: &mut W,
+    out: &mut dyn Write,
     io_buf: &mut [u8],
     stats: &mut PackStats,
 ) -> Result<(), Error> {
@@ -235,10 +313,10 @@ fn normalized_file_mode(_meta: &fs::Metadata) -> u32 {
     0o644
 }
 
-fn stream_file<W: Write>(
+fn stream_file(
     path: &Path,
     expected_size: u64,
-    out: &mut W,
+    out: &mut dyn Write,
     buf: &mut [u8],
 ) -> Result<(), Error> {
     let mut file = File::open(path)
@@ -271,7 +349,7 @@ fn stream_file<W: Write>(
     Ok(())
 }
 
-fn write_padding<W: Write>(out: &mut W, size: u64) -> Result<(), Error> {
+fn write_padding(out: &mut dyn Write, size: u64) -> Result<(), Error> {
     let pad = ((512 - size % 512) % 512) as usize;
     if pad > 0 {
         let zeros = [0u8; 512];
@@ -312,8 +390,8 @@ fn format_pax_record(key: &str, val: &str) -> String {
     }
 }
 
-fn write_entry_header<W: Write>(
-    out: &mut W,
+fn write_entry_header(
+    out: &mut dyn Write,
     path: &str,
     linkpath: &str,
     mode: u32,

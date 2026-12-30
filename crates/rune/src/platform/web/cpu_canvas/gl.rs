@@ -1,9 +1,10 @@
 //! WebGL2 `texSubImage2D` upload backend for [`super::CpuCanvas`] (`cpu_canvas_gl.js`).
 //!
-//! Keeps all WebGL2 calls in JS so `rune` needs zero extra `web-sys` features and works even when
-//! the optional `webgl` renderer feature is disabled. Only [`super::CpuCanvas::under`] sibling
-//! canvases promote to WebGL2; the host/GPU canvas (`over`) and in-place [`super::CpuCanvas::on`]
-//! canvases are never touched with `getContext("webgl2")`.
+//! This is solely a dirty-rect uploader for CPU-rendered frames, distinct from the retired WebGL2
+//! GPU renderer (`rune/webgl` is now a deprecated no-op alias). Keeps all WebGL2 calls in JS so
+//! `rune` needs zero extra `web-sys` features. Only [`super::CpuCanvas::under`] sibling canvases
+//! promote to WebGL2; the host/GPU canvas (`over`) and in-place [`super::CpuCanvas::on`] canvases
+//! are never touched with `getContext("webgl2")`.
 
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::*};
 
@@ -132,7 +133,7 @@ fn create_underlay_canvas(
         .owner_document()
         .or_else(|| over.owner_document())?;
     let canvas: web_sys::HtmlCanvasElement =
-        document.create_element("canvas").ok()?.dyn_into().ok()?;
+        document.create_element("canvas").ok()?.unchecked_into();
     let css = template.style().css_text();
     if css.is_empty() {
         canvas.style().set_css_text(&format!(

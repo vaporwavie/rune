@@ -247,6 +247,10 @@ impl CyclePaint {
     #[inline(always)]
     #[doc(hidden)] pub fn other_deadline(&mut self) {}
     #[inline(always)]
+    #[doc(hidden)] pub fn has_deferrable_ambient_loops(&self) -> bool {
+        false
+    }
+    #[inline(always)]
     #[doc(hidden)] pub fn record(
         &mut self,
         _node: usize,
@@ -330,16 +334,6 @@ impl CyclePaint {
     #[doc(hidden)] pub fn open_slide_owns(&self, _node: usize) -> bool {
         false
     }
-    #[inline(always)]
-    #[doc(hidden)] pub fn begin_retained_capture(&mut self) {}
-    #[inline(always)]
-    #[doc(hidden)] pub fn end_retained_capture(
-        &mut self,
-        _allow_stationary_direct: bool,
-    ) {
-    }
-    #[inline(always)]
-    #[doc(hidden)] pub fn mark_retained_conflict(&mut self) {}
 }
 
 #[inline(always)]

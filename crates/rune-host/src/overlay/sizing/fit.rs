@@ -19,9 +19,15 @@ impl crate::overlay::OverlayCore {
     ) -> (Option<(f32, f32)>, f32) {
         #[cfg(target_os = "macos")]
         {
-            let scale = self
-                .live_window()
-                .map(|w| crate::window::backing_scale(w))
+            let target_scale = (!self.presence.shown() && self.position_owner.is_managed())
+                .then(|| {
+                    let prev = self.panel.as_ref().and_then(|p| p.pinned_or_panel_screen());
+                    crate::platform::macos::geometry::overlay_screen_scale_on(&self.options, prev)
+                })
+                .flatten();
+            let scale = target_scale
+                .or(self.pending_scale)
+                .or_else(|| self.live_window().map(|w| crate::window::backing_scale(w)))
                 .or_else(|| {
                     crate::overlay::placement::monitor(event_loop, &self.options.display)
                         .map(|m| m.scale_factor() as f32)
@@ -42,15 +48,24 @@ impl crate::overlay::OverlayCore {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let prefer_target = !self.presence.shown() && self.position_owner.is_managed();
             let monitor = self
                 .pinned_monitor
                 .as_ref()
                 .and_then(|p| event_loop.available_monitors().find(|m| crate::overlay::options::same_monitor(m, p)))
-                .or_else(|| self.live_window().and_then(|w| w.current_monitor()))
+                .or_else(|| {
+                    if prefer_target {
+                        crate::overlay::placement::monitor(event_loop, &self.options.display)
+                    } else {
+                        self.live_window().and_then(|w| w.current_monitor())
+                    }
+                })
                 .or_else(|| crate::overlay::placement::monitor(event_loop, &self.options.display));
-            let scale = self
-                .live_window()
-                .map(|w| crate::window::backing_scale(w))
+            let scale = prefer_target
+                .then(|| monitor.as_ref().map(|m| m.scale_factor() as f32))
+                .flatten()
+                .or(self.pending_scale)
+                .or_else(|| self.live_window().map(|w| crate::window::backing_scale(w)))
                 .or_else(|| self.live_scale())
                 .or_else(|| monitor.as_ref().map(|m| m.scale_factor() as f32))
                 .unwrap_or(1.0);
@@ -110,7 +125,7 @@ impl crate::overlay::OverlayCore {
                 if area.is_some() { self.last_work_area = area; }
                 (self.last_work_area, scale)
             }
-            None => (self.last_work_area, self.live_scale().unwrap_or_else(|| app.rt().window_scale())),
+            None => (self.last_work_area, self.effective_scale(app.rt())),
         };
         #[cfg(target_os = "windows")]
         let cpu_failed = self.cpu_layered_failed;
@@ -283,9 +298,9 @@ impl crate::overlay::OverlayCore {
         self.surface.live().is_some()
     }
 
-    /// Wayland layer-shell: sends `layer.place(...)` + `layer.commit()` at the requested size
-    /// without mutating `self.at.size`, and enters `PendingConfigure` so the previous frame stays
-    /// on screen until the compositor confirms via `configure`.
+    /// Wayland layer-shell: sends only the size-configure request (keeping margins and scale
+    /// staged for the post-configure buffer) without mutating `self.at.size`, and enters
+    /// `PendingConfigure` so the previous frame stays on screen until `configure` arrives.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn wayland_request_content_resize(&mut self, next: (f32, f32)) -> WaylandContentResize {
         let Some(crate::overlay::Backing::Layer(layer)) = self.surface.live().map(|l| &l.backing) else {
@@ -298,9 +313,9 @@ impl crate::overlay::OverlayCore {
         let (action, commit_target) = plan_wayland_content_resize(&mut self.wayland_resize, self.at.size, next);
         if let Some(target) = commit_target {
             if let Some(crate::overlay::Live { backing: crate::overlay::Backing::Layer(layer), .. }) = self.surface.live_mut() {
-                layer.place(crate::overlay::Placement { size: (target.0 as f32, target.1 as f32), ..self.at });
+                layer.request_size_configure(crate::overlay::Placement { size: (target.0 as f32, target.1 as f32), ..self.at });
             }
-            self.commit_live_layer();
+            self.commit_live_layer_without_staged();
         }
         action
     }

@@ -16,12 +16,20 @@ pub mod external;
 pub mod pipeline;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod resources;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+mod staged_write;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod surface;
 
 #[cfg(test)]
+#[path = "staged_write_tests.rs"]
+mod staged_write_tests;
+#[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[path = "resources/mapped.rs"]
+mod mapped_native_tests;
 
 use core::cell::{Cell, RefCell};
 use core::num::NonZeroU64;
@@ -764,13 +772,10 @@ pub mod exports {
                     usage: descriptor.usage,
                     mapped_at_creation: true,
                 });
-                if padded > 0 {
-                    let mut view = buffer
-                        .slice(..padded)
-                        .get_mapped_range_mut()
+                if !descriptor.contents.is_empty() {
+                    buffer
+                        .write_mapped_at_creation(descriptor.contents)
                         .expect("mapped_at_creation buffer range must be mappable");
-                    view[..descriptor.contents.len()].copy_from_slice(descriptor.contents);
-                    view[descriptor.contents.len()..].fill(0);
                 }
                 buffer.unmap();
                 buffer

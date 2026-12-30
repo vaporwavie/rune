@@ -16,7 +16,7 @@ use super::tree::{
 
 #[doc(hidden)] pub mod contrast;
 
-pub use crate::runtime::semantic::hooks::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+pub use crate::runtime::semantic::hooks::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation};
 
 /// Runs the accessibility audit over `view` with `options`.
 #[doc(hidden)] pub fn audit(view: SemanticView<'_>, options: &A11yAuditOptions) -> Vec<A11yIssue> {
@@ -130,6 +130,7 @@ impl AuditCx<'_> {
         rule: A11yAuditRule,
         detail: String,
         in_secure: bool,
+        rt: Option<usize>,
     ) {
         if self.options.allows_key(key.as_deref()) {
             return;
@@ -139,7 +140,8 @@ impl AuditCx<'_> {
         } else {
             detail
         };
-        self.issues.push(A11yIssue { key, role, rule, detail });
+        let location = rt.and_then(|i| self.view.node_key_source(i));
+        self.issues.push(A11yIssue::from_parts(key, role, rule, detail, location));
     }
 
     fn composite_manages_items(&self, id: AkId, n: &AkNode) -> bool {
@@ -155,47 +157,56 @@ impl AuditCx<'_> {
     }
 
     fn subtree_has_active_descendant(&self, n: &AkNode) -> bool {
-        for &cid in n.children() {
-            if self.active_descendants.contains(&cid.0) {
-                return true;
-            }
-            if let Some(&child) = self.ak_map.get(&cid.0)
-                && matches!(child.role(), Role::GenericContainer | Role::Group | Role::RowGroup)
-                && self.subtree_has_active_descendant(child)
-            {
-                return true;
+        let mut visited: HashSet<u64> = HashSet::default();
+        let mut stack: Vec<&AkNode> = vec![n];
+        while let Some(cur) = stack.pop() {
+            for &cid in cur.children() {
+                if self.active_descendants.contains(&cid.0) {
+                    return true;
+                }
+                if let Some(&child) = self.ak_map.get(&cid.0)
+                    && matches!(child.role(), Role::GenericContainer | Role::Group | Role::RowGroup)
+                    && visited.insert(cid.0)
+                {
+                    stack.push(child);
+                }
             }
         }
         false
     }
 
-    fn walk_ak(&mut self, id: AkId, in_composite: bool, ancestor_secure: bool) {
-        let Some(&n) = self.ak_map.get(&id.0) else { return };
-        if n.role() == Role::TextRun
-            || matches!(n.class_name(), Some(LINES_BOX_CLASS | LINE_CLASS))
-        {
-            return;
-        }
-        let rt_info = self.rt_index(id);
-        let rt_own = rt_info.and_then(|(i, sub)| (sub == 0).then_some(i));
-        let rt_host = rt_info.map(|(i, _)| i);
-        let in_secure = self.is_secure_node(rt_host, ancestor_secure);
-        let modal_inert = self.modal_active
-            && rt_host.is_some_and(|i| !self.view.modal_member(i));
-        let synthetic = id == ROOT || id == TOOLTIP || id == ANNOUNCER;
-        let child_in_composite = in_composite || self.composite_manages_items(id, n);
-
-        if !synthetic && !modal_inert && !n.is_hidden() {
-            self.check_ak_node(id, n, rt_own, in_composite, in_secure);
-            if self.options.is_enabled(A11yAuditRule::DuplicateSiblingName)
-                && is_sibling_dedup_container(n.role())
+    fn walk_ak(&mut self, root: AkId, in_composite: bool, ancestor_secure: bool) {
+        let mut visited: HashSet<u64> = HashSet::default();
+        let mut stack = vec![(root, in_composite, ancestor_secure)];
+        while let Some((id, in_composite, ancestor_secure)) = stack.pop() {
+            if !visited.insert(id.0) { continue; }
+            let Some(&n) = self.ak_map.get(&id.0) else { continue };
+            if n.role() == Role::TextRun
+                || matches!(n.class_name(), Some(LINES_BOX_CLASS | LINE_CLASS))
             {
-                self.check_duplicate_siblings(n, child_in_composite, in_secure);
+                continue;
             }
-        }
+            let rt_info = self.rt_index(id);
+            let rt_own = rt_info.and_then(|(i, sub)| (sub == 0).then_some(i));
+            let rt_host = rt_info.map(|(i, _)| i);
+            let in_secure = self.is_secure_node(rt_host, ancestor_secure);
+            let modal_inert = self.modal_active
+                && rt_host.is_some_and(|i| !self.view.modal_member(i));
+            let synthetic = id == ROOT || id == TOOLTIP || id == ANNOUNCER;
+            let child_in_composite = in_composite || self.composite_manages_items(id, n);
 
-        for &child in n.children() {
-            self.walk_ak(child, child_in_composite, in_secure);
+            if !synthetic && !modal_inert && !n.is_hidden() {
+                self.check_ak_node(id, n, rt_own, in_composite, in_secure);
+                if self.options.is_enabled(A11yAuditRule::DuplicateSiblingName)
+                    && is_sibling_dedup_container(n.role())
+                {
+                    self.check_duplicate_siblings(n, child_in_composite, in_secure);
+                }
+            }
+
+            for &child in n.children().iter().rev() {
+                stack.push((child, child_in_composite, in_secure));
+            }
         }
     }
 
@@ -212,7 +223,7 @@ impl AuditCx<'_> {
         let key = n.author_id().map(str::to_owned);
         let inline_link = sub_link(split_id(id).1).is_some();
         let is_caret_host = rt_own.is_some_and(|i| {
-            let rn = &self.view.nodes()[i];
+            let rn = self.view.node(i);
             self.view.is_caret_browsing_node(rn) || self.view.is_caret_row_stops_host(rn)
         });
 
@@ -226,6 +237,7 @@ impl AuditCx<'_> {
                     A11yAuditRule::UnnamedControl,
                     format!("{role_name} has no accessible name"),
                     in_secure,
+                    rt_own,
                 );
             }
         }
@@ -237,7 +249,7 @@ impl AuditCx<'_> {
                 let caret_or_link_host = is_caret_host
                     || rt_own.is_some_and(|i| {
                         role == Role::Label
-                            && self.view.nodes()[i]
+                            && self.view.node(i)
                                 .text_spec()
                                 .is_some_and(|t| !t.cold.links.is_empty())
                     });
@@ -248,6 +260,7 @@ impl AuditCx<'_> {
                         A11yAuditRule::FocusRoleMismatch,
                         format!("focusable element has non-interactive role {role_name:?}"),
                         in_secure,
+                        rt_own,
                     );
                 }
             } else if !focusable && is_control_role(role) && !n.is_disabled() {
@@ -263,6 +276,7 @@ impl AuditCx<'_> {
                         A11yAuditRule::FocusRoleMismatch,
                         format!("interactive {role_name} is not focusable"),
                         in_secure,
+                        rt_own,
                     );
                 }
             }
@@ -277,7 +291,7 @@ impl AuditCx<'_> {
             let inline_link_host = role == Role::Label
                 && !n.supports_action(Ak::Click)
                 && rt_own.is_some_and(|i| {
-                    self.view.nodes()[i]
+                    self.view.node(i)
                         .text_spec()
                         .is_some_and(|t| !t.cold.links.is_empty())
                 });
@@ -292,13 +306,22 @@ impl AuditCx<'_> {
                 let h = b.height() as f32;
                 let min = self.options.min_target_size;
                 if w > 0.0 && h > 0.0 && (w < min || h < min) {
-                    self.push_issue(
-                        key.clone(),
-                        role_name.clone(),
-                        A11yAuditRule::SmallTarget,
-                        format!("hit target {w:.1}x{h:.1} pt is smaller than {min:.0}x{min:.0} pt"),
-                        in_secure,
-                    );
+                    let (w, h) = match rt_own {
+                        Some(i) => expand_hit_target_size(self.view, i, w, h, self.modal_active),
+                        None => (w, h),
+                    };
+                    if w < min || h < min {
+                        self.push_issue(
+                            key.clone(),
+                            role_name.clone(),
+                            A11yAuditRule::SmallTarget,
+                            format!(
+                                "hit target {w:.1}x{h:.1} pt is smaller than {min:.0}x{min:.0} pt"
+                            ),
+                            in_secure,
+                            rt_own,
+                        );
+                    }
                 }
             }
         }
@@ -313,6 +336,7 @@ impl AuditCx<'_> {
                     A11yAuditRule::UnnamedImage,
                     "image has no accessible name".into(),
                     in_secure,
+                    rt_own,
                 );
             }
         }
@@ -321,7 +345,7 @@ impl AuditCx<'_> {
         if self.options.is_enabled(A11yAuditRule::DanglingControls)
             && !inline_link
             && let Some(i) = rt_own
-            && let Some(target_key) = self.view.nodes()[i]
+            && let Some(target_key) = self.view.node(i)
                 .a11y
                 .more
                 .as_deref()
@@ -340,6 +364,7 @@ impl AuditCx<'_> {
                 A11yAuditRule::DanglingControls,
                 format!("controls target {target_key:?} is not mounted{state}"),
                 in_secure,
+                rt_own,
             );
         }
 
@@ -348,30 +373,67 @@ impl AuditCx<'_> {
             && is_control_role(role)
             && !inline_link
             && let Some(i) = rt_own
-            && let Some(explicit_label) = self.view.nodes()[i]
+            && let Some(explicit_label) = self.view.node(i)
                 .label
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            let visible = visible_descendant_text(&self.ak_map, n, self.secure_ids.as_ref())
-                .or_else(|| visible_runtime_text(self.view, i));
+            let value_bearing = is_value_bearing_role(role);
+            let visible = if value_bearing {
+                self.labelled_by_visible_text(i)
+            } else {
+                visible_descendant_text(&self.ak_map, n, self.secure_ids.as_ref())
+                    .or_else(|| visible_runtime_text(self.view, i))
+            };
             if let Some(vis) = visible.as_deref().map(str::trim)
-                && vis.chars().any(char::is_alphanumeric)
+                && !vis.is_empty()
             {
-                let norm_label = normalize_words(explicit_label);
-                let norm_vis = normalize_words(vis);
-                if !norm_label.starts_with(&norm_vis) {
-                    self.push_issue(
-                        key,
-                        role_name,
-                        A11yAuditRule::LabelInNameMismatch,
-                        format!("label {explicit_label:?} does not start with visible text {vis:?}"),
-                        in_secure,
-                    );
+                let mut needed = count_alnum_words(vis);
+                if !value_bearing
+                    && let Some(val) = n.value().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    subtract_alnum_words(&mut needed, val);
+                }
+                if needed.values().any(|&c| c > 0) {
+                    let avail = count_alnum_words(explicit_label);
+                    if needed
+                        .iter()
+                        .any(|(w, &need)| avail.get(w).copied().unwrap_or(0) < need)
+                    {
+                        self.push_issue(
+                            key,
+                            role_name,
+                            A11yAuditRule::LabelInNameMismatch,
+                            format!(
+                                "label {explicit_label:?} does not contain visible text {vis:?}"
+                            ),
+                            in_secure,
+                            rt_own,
+                        );
+                    }
                 }
             }
         }
+    }
+
+    fn labelled_by_visible_text(&self, i: usize) -> Option<String> {
+        let raw = self.view.node(i)
+            .a11y
+            .more
+            .as_deref()
+            .and_then(|m| m.labelled_by.as_deref())?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let j = self.relations.keyed(self.view, i, raw)?;
+        if !in_tree_visible(self.view, j)
+            || self.view.node_is_secure(j)
+            || (self.modal_active && !self.view.modal_member(j))
+        {
+            return None;
+        }
+        visible_runtime_text(self.view, j)
     }
 
     fn check_duplicate_siblings(&mut self, container: &AkNode, in_composite: bool, ancestor_secure: bool) {
@@ -411,52 +473,54 @@ impl AuditCx<'_> {
                         roles::name(container.role())
                     ),
                     in_secure,
+                    rt_host,
                 );
             }
         }
     }
 
     fn audit_unkeyed_pressables(&mut self) {
-        let nodes = self.view.nodes();
-        let drawn = self.view.drawn();
+        let view = self.view;
         let min = self.options.min_target_size;
-        for (i, n) in nodes.iter().enumerate() {
+        crate::a11y::for_each_preorder_all(view, |i| {
+            let n = view.node(i);
             if self.checked_rt_targets.contains(&i) {
-                continue;
+                return;
             }
             if n.handlers.get().is_none_or(|h| h.on_press.is_none()) {
-                continue;
+                return;
             }
             if n.inert()
-                || self.view.node_disabled(i)
-                || self.view.node_press_disabled(i)
-                || !in_tree_visible(self.view, i)
-                || (self.modal_active && !self.view.modal_member(i))
+                || view.node_disabled(i)
+                || view.node_press_disabled(i)
+                || !in_tree_visible(view, i)
+                || (self.modal_active && !view.modal_member(i))
             {
-                continue;
+                return;
             }
-            let Some(&r) = drawn.get(i) else { continue };
-            let w = r[2] - r[0];
-            let h = r[3] - r[1];
-            if w > 0.0 && h > 0.0 && (w < min || h < min) {
-                let role_name = node_role(self.view, i)
+            let Some(r) = view.drawn_get(i) else { return };
+            let (rw, rh) = (r[2], r[3]);
+            let slop = n.handlers.get().and_then(|hs| hs.rare_get()).map_or([0.0; 4], |hr| hr.hit_slop);
+            let (w, h) = (rw + slop[1] + slop[3], rh + slop[0] + slop[2]);
+            if rw.is_finite() && rh.is_finite() && rw > 0.0 && rh > 0.0 && (w < min || h < min) {
+                let role_name = node_role(view, i)
                     .map_or_else(|| n.role().to_owned(), roles::name);
                 self.push_issue(
                     n.key.as_deref().map(str::to_owned),
                     role_name,
                     A11yAuditRule::SmallTarget,
                     format!("hit target {w:.1}x{h:.1} pt is smaller than {min:.0}x{min:.0} pt"),
-                    self.view.node_is_secure(i),
+                    view.node_is_secure(i),
+                    Some(i),
                 );
             }
-        }
+        });
     }
 
 }
 
 fn visible_runtime_text(view: SemanticView<'_>, i: usize) -> Option<String> {
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     if n.input.is_none()
         && let Some(spec) = n.text_spec()
         && !spec.redacted
@@ -468,32 +532,17 @@ fn visible_runtime_text(view: SemanticView<'_>, i: usize) -> Option<String> {
         }
     }
     let mut out = String::new();
-    let mut j = i + 1;
-    let mut inside = vec![i];
-    let mut skip: Option<usize> = None;
-    while j < nodes.len() {
-        let Some(p) = nodes[j].parent() else { break };
-        while inside.last().is_some_and(|&a| a != p) {
-            inside.pop();
-        }
-        if inside.is_empty() {
-            break;
-        }
-        inside.push(j);
-        if skip.is_some_and(|s| inside.contains(&s)) {
-            j += 1;
-            continue;
-        }
-        skip = None;
-        let child = &nodes[j];
+    let mut visit = |j: usize| -> bool {
+        let child = view.node(j);
         if child.hidden()
             || child.a11y.hidden
             || child.role() == "list-marker"
             || child.vis.opacity <= 0.01
             || child.is_secure()
         {
-            skip = Some(j);
-        } else if child.input.is_none()
+            return false;
+        }
+        if child.input.is_none()
             && let Some(spec) = child.text_spec()
             && !spec.redacted
         {
@@ -506,7 +555,32 @@ fn visible_runtime_text(view: SemanticView<'_>, i: usize) -> Option<String> {
                 out.push_str(t);
             }
         }
-        j += 1;
+        true
+    };
+    if view.topo_is_synced() {
+        let rp = view.is_present(i);
+        let mut cur = view.walk_preorder_skip(i);
+        cur.next();
+        while let Some(j) = cur.next() {
+            if (rp && view.is_slot_exiting(j)) || !visit(j) {
+                cur.skip_subtree(j);
+            }
+        }
+    } else {
+        let slot_cap = view.slot_cap();
+        let mut j = i + 1;
+        let mut inside = vec![i];
+        let mut skip: Option<usize> = None;
+        while j < slot_cap {
+            let Some(nj) = view.get_node(j) else { j += 1; continue; };
+            let Some(p) = nj.parent() else { break };
+            while inside.last().is_some_and(|&a| a != p) { inside.pop(); }
+            if inside.is_empty() { break; }
+            inside.push(j);
+            if skip.is_some_and(|s| inside.contains(&s)) { j += 1; continue; }
+            skip = if visit(j) { None } else { Some(j) };
+            j += 1;
+        }
     }
     (!out.is_empty()).then_some(out)
 }
@@ -524,6 +598,96 @@ fn normalize_words(s: &str) -> String {
         }
     }
     out
+}
+
+fn count_alnum_words(s: &str) -> HashMap<String, usize> {
+    let mut counts = HashMap::default();
+    for word in s.split(|c: char| !c.is_alphanumeric()) {
+        if !word.is_empty() {
+            let lower: String = word.chars().flat_map(char::to_lowercase).collect();
+            *counts.entry(lower).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn subtract_alnum_words(counts: &mut HashMap<String, usize>, s: &str) {
+    for word in s.split(|c: char| !c.is_alphanumeric()) {
+        if !word.is_empty() {
+            let lower: String = word.chars().flat_map(char::to_lowercase).collect();
+            if let Some(c) = counts.get_mut(&lower) {
+                *c = c.saturating_sub(1);
+            }
+        }
+    }
+}
+
+fn expand_hit_target_size(
+    view: SemanticView<'_>,
+    i: usize,
+    w: f32,
+    h: f32,
+    modal_active: bool,
+) -> (f32, f32) {
+    let rn = view.node(i);
+    let visible_anc = |anc: usize| {
+        in_tree_visible(view, anc) && (!modal_active || view.modal_member(anc))
+    };
+    let own_slop = rn.handlers.get().and_then(|hs| hs.rare_get()).map_or([0.0; 4], |hr| hr.hit_slop);
+    let (mut best_w, mut best_h) = (w + own_slop[1] + own_slop[3], h + own_slop[0] + own_slop[2]);
+    let mut consider = |r: [f32; 4]| {
+        let (aw, ah) = (r[2], r[3]);
+        if !aw.is_finite() || !ah.is_finite() || aw <= 0.0 || ah <= 0.0 {
+            return;
+        }
+        let best_min = best_w.min(best_h);
+        let cand_min = aw.min(ah);
+        if cand_min > best_min || (cand_min == best_min && aw * ah > best_w * best_h) {
+            best_w = aw;
+            best_h = ah;
+        }
+    };
+    // Both `AkNode::bounds()` and `SemanticView::drawn_get` (`[x, y, w, h]`) are in logical points.
+    if rn.input.is_some() {
+        let mut p = rn.parent();
+        while let Some(anc) = p {
+            if visible_anc(anc)
+                && view.textbox_input(anc) == Some(i)
+                && let Some(r) = view.drawn_get(anc)
+            {
+                consider(r);
+            }
+            p = view.node(anc).parent();
+        }
+    }
+    let has_own_press = rn.handlers.get().is_some_and(|handlers| handlers.on_press.is_some());
+    if !has_own_press {
+        let mut p = rn.parent();
+        while let Some(anc) = p {
+            if view.node(anc).a11y.is_hit_box() && visible_anc(anc) {
+                if let Some(r) = view.drawn_get(anc) {
+                    consider(r);
+                }
+                break;
+            }
+            p = view.node(anc).parent();
+        }
+    }
+    (best_w, best_h)
+}
+
+fn is_value_bearing_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::ComboBox
+            | Role::EditableComboBox
+            | Role::TextInput
+            | Role::MultilineTextInput
+            | Role::SearchInput
+            | Role::PasswordInput
+            | Role::SpinButton
+            | Role::Slider
+    )
 }
 
 fn is_control_role(role: Role) -> bool {
@@ -575,7 +739,9 @@ fn is_allowed_focus_role(role: Role) -> bool {
         || matches!(
             role,
             Role::Window
+                | Role::Application
                 | Role::Document
+                | Role::RootWebArea
                 | Role::ScrollView
                 | Role::Dialog
                 | Role::AlertDialog

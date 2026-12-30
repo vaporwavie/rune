@@ -1,5 +1,4 @@
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{KIND_GLYPH, KIND_TRIANGLE};
 use crate::shape::{DiagramPaintKind, DiagramPathSpec, FillRule, PathBudget, PathCommand};
 use crate::text::outline::Support;
 use crate::{Color, Env, Runtime, Shape, canvas, el};
@@ -25,12 +24,23 @@ fn rgba_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 fn outline_instances<S: 'static>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
     rt.instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH && i.radii[3] > 0.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.radii[3] > 0.0)
         .collect()
 }
 
 fn triangle_count<S: 'static>(rt: &Runtime<S>) -> usize {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).count()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count()
+}
+
+fn mask_count<S: 'static>(rt: &Runtime<S>) -> usize {
+    use crate::render::shader_consts::IMAGE_FLAG_TINT;
+    rt.instances
+        .iter()
+        .filter(|i| {
+            i.kind() == Some(crate::render::Kind::Image)
+                && (i.params[2] as u32 & IMAGE_FLAG_TINT) != 0
+        })
+        .count()
 }
 
 #[test]
@@ -215,8 +225,15 @@ fn unsupported_constructs_and_adversarial_bands_fall_back_to_triangles() {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        assert!(outline_instances(&rt).is_empty(), "{name}: expected triangulated fallback, got analytic outline");
-        assert!(triangle_count(&rt) > 0, "{name}: fallback must still draw triangulated fill");
+        assert!(outline_instances(&rt).is_empty(), "{name}: expected fallback, got analytic outline");
+        if name == "concentrated_band" {
+            // 80 contours exceed `MASK_FALLBACK_MIN_CONTOURS`, so the fallback uses a cached AAA mask.
+            assert_eq!(mask_count(&rt), 1, "{name}: expected cached AAA coverage-mask fallback");
+            let px = cpu_render(&rt, 240.0, 120.0, 1.0);
+            assert_eq!(rgba_at(&px, 240, 0, 15), [255, 0, 0, 255], "{name}: mask fallback must paint bar 0");
+        } else {
+            assert!(triangle_count(&rt) > 0, "{name}: fallback must still draw triangulated fill");
+        }
         assert!(!rt.text.atlas.outlines.has_records(), "{name}: rejected fill must not populate OutlineStore");
     }
 }

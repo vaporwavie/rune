@@ -3,10 +3,10 @@
 
 use crate::text::BrokenParagraph;
 use super::super::{FIT_SLACK, Rc, TextSpec, TextSystem};
-use super::{Elision, cut_bounds, last_line_width, spec_elide_keys, spec_middle_options};
+use super::{Elision, cut_bounds, last_line_width, spec_elide_keys, spec_ellipsis_str, spec_middle_options};
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static CLAMP_MAX_LAYOUT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CLAMP_MAX_CUT_BOUNDS_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -665,8 +665,7 @@ fn layout_clamped_probe(
     live: bool,
 ) -> (Rc<BrokenParagraph>, Option<Elision>) {
     let lines = spec.max_lines as usize;
-    let mt = spec_middle_options(spec);
-    let ellipsis_len = mt.map_or(Elision::ELLIPSIS.len(), |m| m.ellipsis_str().len());
+    let ellipsis_len = spec_ellipsis_str(spec).len();
     let keys = (!live)
         .then(|| spec_elide_keys(spec, content, scale, 1 + spec.elide() as u8, lines, max_w, align))
         .flatten();

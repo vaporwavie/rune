@@ -9,7 +9,7 @@ use crate::color::Color;
 use crate::edit::TextEdit;
 use crate::growth::{GROWTH, StreamEdge, edge};
 use crate::shape::Shape;
-use crate::states::{downcast, edit_fn};
+use crate::states::downcast;
 use crate::text::{IconSource, Link, Span};
 use crate::tok::TextStyle;
 
@@ -60,7 +60,7 @@ mod text;
 pub fn text(content: impl IntoTextStr) -> El {
     text_inner(content.into_text_str())
 }
-#[doc(hidden)] pub fn text_inner(content: TextStr) -> El {
+#[inline] #[doc(hidden)] pub fn text_inner(content: TextStr) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
     e.text = Some(pool::alloc_text_spec(content));
@@ -74,8 +74,9 @@ pub mod virtual_list;
 mod visual;
 #[doc(hidden)] pub mod visuals;
 
+pub use crate::a11y::A11yTextAction;
 pub use a11y::{AutoComplete, Current, HasPopup, LargeContentSpec, LiveRegion, Orientation};
-#[doc(hidden)] pub use a11y::{A11y, A11yMore, Checked};
+#[doc(hidden)] pub use a11y::{A11y, A11yIndex, A11yMore, A11yMoreBox, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
 #[doc(hidden)] pub use crate::clipboard::tx::{
     CopyImageCallback, CopyImageFn, FormatReadFn, FormatsFn, PendingClipboardRead, PrimaryReadFn,
@@ -86,8 +87,8 @@ pub use crate::states::{StateAccess, StateRef};
 pub use direction::Direction;
 #[doc(hidden)] pub use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 #[cfg(any(feature = "a11y-tree", feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use direction::flatten_lang_ranges;
-pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
+#[doc(hidden)] pub use direction::{flatten_lang_ranges, flatten_mark_ranges, has_marked_highlight};
+pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, DropOffer, DropReadError, DropReadRequest, FileDragId};
 #[doc(hidden)] pub use drop::{DropHoverFn, DropSpec};
 pub use focus::{FocusGroupAxis, FocusGroupMove};
 #[doc(hidden)] pub use focus::{FocusFollows, FocusSpec, ModalSpec, PressFocus};
@@ -109,14 +110,14 @@ pub use handlers::{
     SwipeEdge, SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TouchHandler,
     TxHandler, ValueHandler, VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
 };
-#[doc(hidden)] pub use handlers::{A11yActionFn, ActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SelectionMenuBuildFn, SelectionMenuPickFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
+#[doc(hidden)] pub use handlers::{A11yActionFn, A11yTextActionFn, ActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SelectionMenuBuildFn, SelectionMenuPickFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
 #[cfg(any(any(test, feature = "test-helpers"), target_os = "ios"))]
 #[doc(hidden)] pub use handlers::altitude_azimuth_to_tilt;
 #[cfg(any(any(test, feature = "test-helpers"), target_os = "android"))]
 #[doc(hidden)] pub use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 #[doc(hidden)] pub use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
-pub use input::{Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, auto_grow, edit_access, text_input};
+pub use input::{AdaptiveGlyph, Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, WritingTools, auto_grow, edit_access, text_input};
 pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_fmt, text_static};
 #[doc(hidden)] pub use input::InputModelFlags;
 pub use items::VirtualItems;
@@ -126,32 +127,32 @@ pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 #[doc(hidden)] pub use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
-#[doc(hidden)]
-pub use rare::{AsHostedNativeView, HostedNativeView, HostedNativeViewSlot};
+pub use rare::AsHostedNativeView;
+#[doc(hidden)] pub use rare::{HostedNativeView, HostedNativeViewSlot};
 #[doc(hidden)] pub use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
-pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
+pub use scroll::{DragAutoScroll, FocusReveal, HostMomentum, HostTrackpadScrollPhysics, KeyScroll, KeyboardDismissMode, MaintainVisibleContentPosition, OverscrollBehavior, ScrollFade, ScrollMotion, ScrollPhysics, ScrollPhysicsBounds, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, SharedScrollPhysics, TouchScrollPhysics, TrackpadScrollPhysics, VisibleRows, WebTrackpadScrollPhysics};
 #[doc(hidden)] pub use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsDetailFn, VisibleRowsFn};
 pub use selection_scope::{apply_selection_off, freeze_selected, selection_off};
-pub use selection_style::{CaretStyle, SelectionStyle};
+pub use selection_style::{CaretShape, CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms};
 #[doc(hidden)] pub use sticky::{Sticky, StickyEdge};
-pub use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
+pub use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, TextCold, TextDir, TextDirEvent, TextExtra, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
 pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextAnchor, TextPath, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use tx::PreparedRequest;
 #[doc(hidden)]
-pub use tx::{SharedWindowOpen, SharedWindowRequest};
-#[doc(hidden)] pub use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
-pub use tx::{AppHideRequest, InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
+pub use tx::{SharedWindowOpen, SharedWindowRequest, WindowTxRequest};
+#[doc(hidden)] pub use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, LinksReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualGuard, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, SubtreeCaptureTarget, TraceCalls, innermost_hover_key, normalize_wake_deadline};
+pub use tx::{AppHideRequest, DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, InputCause, PressActivation, ScrollAlign, ScrollFling, ScrollGlide, Shell, StandardUndoItem, StandardUndoState, SubtreeCaptureOptions, Tx, WakeKey, WheelForward};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::{ScrollAnchor, VirtualFill};
 pub use virtual_rows::{GridSection, GridSectionItem};
 #[doc(hidden)] pub use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
-pub use visual::{Visual, VisualCold, VisualRare};
+pub use visual::{Visual, VisualCold, VisualRare, VisualRareExtra};
 #[doc(hidden)] pub use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
-pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
+pub use visuals::{BlurStyle, ColorFilter, DotCycle, DotCycleDot, GlyphRun, LayerFilter, Outline, RadialRadius, RenderEffect, RenderEffectChain, ScaleMode, ScreenScale, Shadow, TileMode, glyph_run, lottie, lottie_fit, lottie_static, radius_to_sigma, sigma_to_radius};
 
 /// Transparent glyph-less text layer backed by app-placed character boxes
 /// ([`PositionedText`](crate::PositionedText)), for selectable, copyable, and accessible text over
@@ -164,6 +165,25 @@ pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, Scree
 /// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at), inline [`Link`] spans, AccessKit
 /// `Role::TextRun` / `SetTextSelection` publication (AT-SPI, UI Automation, NSAccessibility), and
 /// positioned web DOM mirror runs.
+///
+/// # Accessibility-only layer over an app-drawn editor
+///
+/// When a surface draws its own caret and selection, call `.selectable(false)` to turn off Rune's
+/// selection, copy, and synthesized [`Cursor::Text`] (inline [`Link`] spans still handle pointer
+/// presses when attached; without links or handlers, pointer input passes through to the surface
+/// underneath).
+///
+/// On AccessKit, `.selectable(false)` drops `Role::TextRun` children by default while keeping the
+/// node in the tree with its plain text value. To keep `Role::TextRun` geometry (for non-empty,
+/// non-secure, non-redacted text up to 64 KiB when a screen reader or text-pattern client enables
+/// static text-run expansion) without competing selection, wrap the layer in an ancestor with
+/// `.role("document")` outside leaf controls, text inputs, and terminals. On the web DOM mirror,
+/// per-line positioned runs remain published with `.selectable(false)`.
+///
+/// Alternatively, leaving `selectable(true)` and adding [`El::inert`] passes all pointer and
+/// keyboard input (including inline links) through while keeping `Role::TextRun` children, at the
+/// cost of reporting the node as disabled/inert and omitting accessibility actions such as
+/// `SetTextSelection` and `Focus`.
 ///
 /// ```
 /// use rune::{PositionedText, col, el, positioned_text};
@@ -376,6 +396,7 @@ impl PillStyle {
 #[doc(hidden)] pub type InputPressFn = Rc<dyn Fn(crate::states::States<'_>, &InputPress, &mut Tx) -> bool>;
 pub type InputPasteFn = Rc<dyn Fn(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx) -> bool>;
 #[doc(hidden)] pub type InputCopyFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx) -> Option<crate::ClipboardContent>>;
+#[doc(hidden)] pub type InputAdaptiveGlyphFn = Rc<dyn Fn(crate::states::States<'_>, AdaptiveGlyph, &mut Tx)>;
 pub type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu>;
 #[doc(hidden)] pub type FieldMenuPickFn = Rc<dyn Fn(crate::states::States<'_>, &str, &crate::FieldMenuContext, &mut Tx)>;
 /// What an `El::selection_copy` element copies for a selection inside it.

@@ -30,8 +30,7 @@ impl<S: 'static> App<S> {
     ///
     /// [`FramePresented::seq`](crate::FramePresented::seq) matches
     /// [`FrameEncoded::seq`](crate::FrameEncoded::seq) for the same `Drawn` frame, and
-    /// `on_frame_encoded` always runs before `on_frame_presented` for a given sequence number
-    /// (including frames drained from an opt-in macOS Metal pose lease).
+    /// `on_frame_encoded` always runs before `on_frame_presented` for a given sequence number.
     /// Pair them to measure real input-to-photon latency or detect missed vsyncs against
     /// [`FrameEncoded::presents_at`](crate::FrameEncoded::presents_at).
     ///
@@ -193,6 +192,39 @@ impl<S: 'static> App<S> {
     /// `Handler`) — never dynamic element keys, text, or input content. Zero-cost when unset.
     pub fn on_window_pointer(mut self, f: impl FnMut(&crate::WindowPointerEvent) + 'static) -> Self {
         self.runtime.core.on_window_pointer = Some(std::rc::Rc::new(std::cell::RefCell::new(f)) as crate::frame::stage::SharedWindowPointer);
+        self
+    }
+
+    /// Sets a process-wide programmatic commit duration threshold (`Duration::ZERO` disables it).
+    ///
+    /// When an outer commit exceeds `budget` (rate-limited to at most once per second), Rune emits
+    /// [`DiagnosticCode::CommitOverBudget`](crate::DiagnosticCode::CommitOverBudget) under
+    /// [`DiagnosticSubsystem::Runtime`](crate::DiagnosticSubsystem::Runtime) with phase timings
+    /// (`view`, `layout`, `text`, `apply`), commit cause, and window key without writing to
+    /// `stderr`. Setting the `RUNE_COMMIT_BUDGET_MS` environment variable to a positive value
+    /// overrides this threshold and continues printing the summary line to `stderr` as well.
+    /// No-op on `wasm32`.
+    pub fn commit_budget(self, budget: std::time::Duration) -> Self {
+        rune_runtime::runtime::watchdog::set_commit_budget(budget);
+        self
+    }
+
+    /// Enables an opt-in native UI-thread stall watchdog for this app's desktop event loop
+    /// (`Duration::ZERO` disables it).
+    ///
+    /// When omitted or zero, no helper thread is spawned. When set to a positive duration on
+    /// macOS, Windows, or Linux, a single `"rune-stall-watchdog"` thread parks on a condition
+    /// variable while the UI thread is idle between frames (zero polling wakeups) and watches an
+    /// atomic phase slot (`view`, `poll`, `handler`, `update`, `layout`, `paint`, `present`) while
+    /// a turn is running. If a single turn runs past `threshold`, it emits
+    /// [`DiagnosticCode::UiStalled`](crate::DiagnosticCode::UiStalled) once from the watchdog
+    /// thread while the UI thread is still blocked (naming the phase, window, elapsed
+    /// milliseconds, and UI thread ID), and emits
+    /// [`DiagnosticCode::UiResumed`](crate::DiagnosticCode::UiResumed) with the total elapsed
+    /// duration once that turn completes. The thread shuts down and joins cleanly when the event
+    /// loop exits. No-op on `wasm32`, iOS, Android, and headless runs.
+    pub fn stall_watchdog(mut self, threshold: std::time::Duration) -> Self {
+        self.stall_watchdog = (!threshold.is_zero()).then_some(threshold);
         self
     }
 }

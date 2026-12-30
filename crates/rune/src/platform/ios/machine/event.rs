@@ -24,11 +24,16 @@ pub(crate) enum Event {
     ResignActive,
     /// `UIApplicationDidBecomeActiveNotification`.
     BecomeActive,
-    /// `UIApplicationWillEnterForegroundNotification` (or explicit host resume).
+    /// `UIApplicationWillEnterForegroundNotification`.
     Foregrounded,
-    /// `UIApplicationDidEnterBackgroundNotification` (or explicit host pause).
+    /// `UIApplicationDidEnterBackgroundNotification`.
     /// Metal forbids acquiring drawables in the background.
     Backgrounded,
+    /// Explicit host pause (`rune_ios_view_pause` / `RuneViewHandle.pause()`), such as an
+    /// off-screen `RuneViewController` or backgrounded SwiftUI scene. Preserves app foreground state.
+    HostPaused,
+    /// Explicit host resume (`rune_ios_view_resume` / `RuneViewHandle.resume()`).
+    HostResumed,
     /// `UIApplicationDidReceiveMemoryWarningNotification` (or `didReceiveMemoryWarning`).
     MemoryWarning,
     /// `NSSystemTimeZoneDidChangeNotification`, `NSSystemClockDidChangeNotification`, or
@@ -85,6 +90,9 @@ pub(crate) enum Event {
     LargeContentViewerEnabledChanged(bool),
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     ScrollToTop,
+    /// `UIApplicationUserDidTakeScreenshotNotification` fired while subscribed.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    Screenshot,
     /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
     DisplayLinkTick {
         target_timestamp: Option<f64>,
@@ -198,6 +206,7 @@ pub(crate) enum Effect {
         memory_warning: bool,
     },
     ScrollToTop,
+    Screenshot,
     WillTerminate,
     Touch {
         id: u64,

@@ -59,6 +59,7 @@ fn list_window_range<S: 'static>(rt: &Runtime<S>, list_key: &str) -> std::ops::R
 
 #[test]
 fn virtual_rows_window_moves_copy_surviving_rows_and_match_fresh_across_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROW_H: f32 = 128.0;
     const VIEW_H: f32 = 512.0;
     const ROWS: usize = 200;
@@ -69,6 +70,7 @@ fn virtual_rows_window_moves_copy_surviving_rows_and_match_fresh_across_scales()
             .key("rows")
             .w_full()
             .growth(GrowthSpec::default())
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 ROWS,
                 ROW_H,
@@ -227,6 +229,8 @@ fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves
             .key("rows")
             .w_full()
             .growth(GrowthSpec::default())
+            // Keep the 2.0 vp window this test's >=50% surviving-node copy ratio expects.
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 ROWS,
                 ROW_H,
@@ -326,6 +330,7 @@ fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves
 
 #[test]
 fn virtual_rows_prepend_remove_and_dynamic_height_keep_anchor_and_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const VIEW_H: f32 = 400.0;
 
     #[derive(Clone)]
@@ -353,6 +358,7 @@ fn virtual_rows_prepend_remove_and_dynamic_height_keep_anchor_and_match_fresh() 
             .w_full()
             .growth(GrowthSpec::default())
             .instant_changes()
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 s.ids.len(),
                 64.0,
@@ -643,6 +649,7 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
 
 #[test]
 fn virtual_rows_fractional_scales_shift_copy_with_nonzero_origin_and_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROW_H: f32 = 48.0;
     const VIEW_H: f32 = 480.0;
     const ROWS: usize = 4_000; // 192,000 pt > VIRTUAL_REBASE_THRESHOLD (131,072 pt)

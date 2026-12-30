@@ -16,7 +16,7 @@ use crate::render::upload::prefix::{
     MAX_UPLOAD_CLEAN_SPANS, PrefixExclusionRanges, UploadCleanSpan, span_disjoint_from_ranges,
 };
 
-use super::certify::{exported_inh_exact_eq, has_layer_or_effect_inst};
+use super::certify::{exported_inh_exact_eq, has_layer_or_effect_inst, pass0_inst_end};
 use super::*;
 
 /// Minimum contiguous instance count required to emit an interior clean span (`32` instances).
@@ -77,7 +77,7 @@ impl CertifiedUploadRanges {
 #[derive(Clone, Copy)]
 struct WalkFrame {
     node: usize,
-    parent_end: usize,
+    parent: Option<usize>,
     parent_old: u32,
     in_layer_depth: usize,
     layer_end_limit: usize,
@@ -313,31 +313,19 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         let k = self.paint.keep.or_init();
         let mut note = |idx: u32| {
             let i = idx as usize;
-            if coord_shift > 0
-                && let Some((ret_start, ret_end, ret_at_depth_zero)) = retained_slot
-            {
-                if i >= ret_end {
-                    let base_i = i - coord_shift;
-                    if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(base_i) {
-                        out.push(lo + coord_shift, (hi + coord_shift).max(i + 1));
-                    } else if k.has_lifted {
-                        out.mark_overflow();
-                    } else {
-                        out.push(i, i + 1);
-                    }
-                } else if i >= ret_start {
-                    if ret_at_depth_zero {
-                        out.push(ret_start, ret_end);
-                    } else {
-                        out.mark_overflow();
-                    }
-                } else if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i) {
-                    let hi_comp = if hi > ret_start { hi + coord_shift } else { hi };
-                    out.push(lo, hi_comp.max(i + 1));
-                } else if k.has_lifted {
-                    out.mark_overflow();
+            if coord_shift > 0 {
+                if let Some((ret_start, ret_end, ret_at_depth_zero)) = retained_slot {
+                    if i >= ret_end {
+                        if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i - coord_shift) {
+                            out.push(lo + coord_shift, (hi + coord_shift).max(i + 1));
+                        } else if k.has_lifted { out.mark_overflow(); } else { out.push(i, i + 1); }
+                    } else if i >= ret_start {
+                        if ret_at_depth_zero { out.push(ret_start, ret_end); } else { out.mark_overflow(); }
+                    } else if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i) {
+                        out.push(lo, (if hi > ret_start { hi + coord_shift } else { hi }).max(i + 1));
+                    } else if k.has_lifted { out.mark_overflow(); } else { out.push(i, i + 1); }
                 } else {
-                    out.push(i, i + 1);
+                    out.mark_overflow();
                 }
                 return;
             }
@@ -362,6 +350,9 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
             note(d.layer_instance);
         }
         for d in &self.paint.layer_drop_shadows {
+            note(d.layer_instance);
+        }
+        for d in &self.paint.layer_render_effects {
             note(d.layer_instance);
         }
         for d in &self.paint.backdrop_filters {
@@ -419,20 +410,17 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         let Some(root_first) = self.first_paint_child(tree_order, None, n) else {
             return (out_spans, 0, false);
         };
-        let live = self
-            .paint
-            .present
-            .as_deref()
-            .filter(|b| b.has_base_stream())
-            .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
+        let live = self.instances.as_slice();
 
         let custom_exclusions = self.collect_custom_draw_exclusions(coord_shift, retained_slot);
         let custom_exact = custom_exclusions.as_exact_slice();
-        let (custom_lo, mut custom_hi) = custom_bounds;
+        let (mut custom_lo, mut custom_hi) = custom_bounds;
         if custom_exact.is_none() && custom_hi > 0 && custom_lo < custom_hi {
             if coord_shift > 0 {
-                if k.has_lifted || retained_slot.is_some_and(|(rs, _, _)| custom_hi > rs) {
-                    custom_hi = self.instances.len();
+                if let Some((rs, _, _)) = retained_slot {
+                    if k.has_lifted || custom_hi > rs { custom_hi = self.instances.len(); }
+                } else {
+                    (custom_lo, custom_hi) = (0, self.instances.len());
                 }
             } else if let Some((_, hi)) = self.enclosing_layer_bounds_for_instance(custom_hi - 1) {
                 custom_hi = custom_hi.max(hi);
@@ -451,20 +439,20 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
             hits_custom || (has_loop_dirty && start < loop_hi && end > loop_lo)
         };
         let is_lifted_root = |idx: usize| -> bool {
-            self.tree.nodes[idx].vis_flags.raise()
+            self.tree.node(idx).vis_flags.raise()
                 || (tree_order && self.paint.is_lifted_anchor(idx))
         };
 
         let mut stack = [WalkFrame {
             node: 0,
-            parent_end: 0,
+            parent: None,
             parent_old: NONE,
             in_layer_depth: 0,
             layer_end_limit: 0,
         }; MAX_SPAN_WALK_DEPTH];
         stack[0] = WalkFrame {
             node: root_first,
-            parent_end: n,
+            parent: None,
             parent_old: NONE,
             in_layer_depth: 0,
             layer_end_limit: win_end,
@@ -481,14 +469,13 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
             let frame = stack[depth - 1];
             let i = frame.node;
             let now = k.recs[i];
-            let end = now.end as usize;
-            if let Some(next_sib) = self.next_paint_sibling(tree_order, i, end, frame.parent_end) {
+            if let Some(next_sib) = self.next_paint_sibling(tree_order, i, frame.parent, n) {
                 stack[depth - 1].node = next_sib;
             } else {
                 depth -= 1;
             }
 
-            if end <= i || end > n {
+            if now.subtree_len == 0 || (now.subtree_len as usize) > n {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             }
@@ -501,7 +488,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
             if i0 == i1 || i1 <= win_start || i0 >= frame.layer_end_limit {
                 continue;
             }
-            if (self.tree.has_above && self.tree.nodes[i].above.is_some())
+            if (self.tree.has_above && self.tree.node(i).above.is_some())
                 || (k.has_lifted && is_lifted_root(i))
             {
                 flush_open_span(&mut open, &mut best, &mut best_len);
@@ -517,12 +504,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             };
-            if (frame.parent_old == NONE && was.up != 0)
-                || (frame.parent_old != NONE
-                    && (was.up == 0
-                        || o < was.up as usize
-                        || o - was.up as usize != frame.parent_old as usize))
-            {
+            if was.parent_slot != frame.parent_old {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             }
@@ -571,7 +553,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
                             .min((was.inst_end(&k.prev_rec_extras) as usize).saturating_sub(opened_layers));
                         stack[depth] = WalkFrame {
                             node: first_child,
-                            parent_end: end,
+                            parent: Some(i),
                             parent_old: o_raw,
                             in_layer_depth: frame.in_layer_depth + opened_layers,
                             layer_end_limit: child_end_limit,
@@ -631,7 +613,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
                     }
                     stack[depth] = WalkFrame {
                         node: first_child,
-                        parent_end: end,
+                        parent: Some(i),
                         parent_old: o_raw,
                         in_layer_depth: frame.in_layer_depth,
                         layer_end_limit: frame.layer_end_limit,
@@ -655,15 +637,15 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         (out_spans, best_len as u8, any_layers)
     }
 
-    /// Scans post-retained base ranges `[ret_end..suffix_start)` when `cur_s.inserted == prev_s.inserted`
-    /// and merges any certified stationary spans into `clean_spans`.
+    /// Scans a matched post-retained base segment `(seg_b0, seg_b1, shift)` clipped to
+    /// `comp_window` and merges any certified stationary spans into `clean_spans`.
     #[allow(clippy::too_many_arguments)]
     fn merge_post_retained_clean_spans(
         &self,
         n: usize,
         tree_order: bool,
-        base_len: usize,
-        ret_slot: (usize, usize, bool),
+        seg: (usize, usize, usize),
+        retained_slot: Option<(usize, usize, bool)>,
         comp_window: (usize, usize),
         custom_bounds: (usize, usize),
         loop_dirty_bounds: (usize, usize),
@@ -672,43 +654,31 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         prefix_has_layers: &mut bool,
         proof_compared: &mut u64,
     ) {
-        let (ret_start, inserted, ret_at_depth_zero) = ret_slot;
-        let ret_end = ret_start + inserted;
-        let post_comp_start = comp_window.0.max(ret_end);
-        let post_comp_end = comp_window.1;
+        let (seg_b0, seg_b1, shift) = seg;
+        let post_comp_start = comp_window.0.max(seg_b0.saturating_add(shift));
+        let post_comp_end = comp_window.1.min(seg_b1.saturating_add(shift));
         if post_comp_end.saturating_sub(post_comp_start) < MIN_CLEAN_SPAN_INSTANCES {
             return;
         }
         let k = self.paint.keep.or_init();
-        let post_base_start = post_comp_start - inserted;
+        let post_base_start = post_comp_start - shift;
         let post_base_cap = if k.has_lifted {
-            k.recs.first().map_or(0, |r| r.inst_end(&k.rec_extras) as usize)
+            pass0_inst_end(self, n, tree_order).unwrap_or(0)
         } else {
-            base_len
+            seg_b1
         };
-        let post_base_end = (post_comp_end - inserted)
-            .min(post_base_cap)
-            .min(base_len)
-            .min(k.instances.len());
+        let post_base_end = (post_comp_end - shift).min(post_base_cap).min(seg_b1).min(k.instances.len());
         let (post_spans, post_count, post_has_layers) = self.collect_interior_clean_spans_shifted(
-            n,
-            tree_order,
-            post_base_start,
-            post_base_end,
-            inserted,
-            Some((ret_start, ret_end, ret_at_depth_zero)),
-            custom_bounds,
-            loop_dirty_bounds,
-            proof_compared,
+            n, tree_order, post_base_start, post_base_end, shift, retained_slot,
+            custom_bounds, loop_dirty_bounds, proof_compared,
         );
         for &sp in &post_spans[..post_count as usize] {
-            merge_clean_span(
-                clean_spans,
-                span_count,
-                sp,
-                post_has_layers,
-                prefix_has_layers,
-            );
+            #[cfg(debug_assertions)]
+            debug_assert!(crate::render::upload::same(
+                &self.instances[sp.start as usize..sp.end as usize],
+                &k.instances[sp.start as usize - shift..sp.end as usize - shift],
+            ));
+            merge_clean_span(clean_spans, span_count, sp, post_has_layers, prefix_has_layers);
         }
     }
 }
@@ -718,5 +688,5 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
     fn collect_custom_draw_exclusions(&self, coord_shift: usize, retained_slot: Option<(usize, usize, bool)>) -> PrefixExclusionRanges;
     fn collect_interior_clean_spans(&self, n: usize, tree_order: bool, win_start: usize, win_end: usize, custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), proof_compared: &mut u64) -> ([UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS], u8, bool);
     fn collect_interior_clean_spans_shifted(&self, n: usize, tree_order: bool, win_start: usize, win_end: usize, coord_shift: usize, retained_slot: Option<(usize, usize, bool)>, custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), proof_compared: &mut u64) -> ([UploadCleanSpan; MAX_UPLOAD_CLEAN_SPANS], u8, bool);
-    fn merge_post_retained_clean_spans(&self, n: usize, tree_order: bool, base_len: usize, ret_slot: (usize, usize, bool), comp_window: (usize, usize), custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), clean_spans: &mut [UploadCleanSpan; MAX_INTERIOR_CLEAN_SPANS], span_count: &mut u8, prefix_has_layers: &mut bool, proof_compared: &mut u64);
+    fn merge_post_retained_clean_spans(&self, n: usize, tree_order: bool, seg: (usize, usize, usize), retained_slot: Option<(usize, usize, bool)>, comp_window: (usize, usize), custom_bounds: (usize, usize), loop_dirty_bounds: (usize, usize), clean_spans: &mut [UploadCleanSpan; MAX_INTERIOR_CLEAN_SPANS], span_count: &mut u8, prefix_has_layers: &mut bool, proof_compared: &mut u64);
 }

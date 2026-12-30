@@ -18,7 +18,8 @@ fn fx_step(acc: u64, word: u64) -> u64 {
     nodes_gen: u64,
     node_count: usize,
     build_gen: u64,
-    live_text_gen: u64,
+    text_fill_gen: u64,
+    live_paint_text_gen: u64,
     live_layout_gen: u64,
     composition_gen: u64,
     touch_selection_rev: u64,
@@ -49,6 +50,32 @@ impl IdlePaintStamp {
             ..other
         }
     }
+
+    #[inline]
+    #[doc(hidden)] pub fn matches_ignoring_live_text(self, other: Self) -> bool {
+        Self {
+            live_paint_text_gen: 0,
+            ..self
+        } == Self {
+            live_paint_text_gen: 0,
+            ..other
+        }
+    }
+
+    #[cfg(all(
+        debug_assertions,
+        not(any(feature = "retained-paint", test, feature = "test-helpers")),
+    ))]
+    #[inline]
+    #[doc(hidden)] pub fn matches_ignoring_caret_blink(self, other: Self) -> bool {
+        Self {
+            caret_blink_stamp: 0,
+            ..self
+        } == Self {
+            caret_blink_stamp: 0,
+            ..other
+        }
+    }
 }
 
 impl RuntimeCore {
@@ -56,11 +83,19 @@ impl RuntimeCore {
     /// versioned shape nodes in [`Self::compute_idle_paint_stamp`].
     #[inline]
     #[doc(hidden)] pub fn idle_stamp_scalars_match(&self, prev: IdlePaintStamp) -> bool {
+        prev.live_paint_text_gen == self.frame.live_paint_text_gen
+            && self.idle_stamp_scalars_match_ignoring_live_text(prev)
+    }
+
+    /// Like [`Self::idle_stamp_scalars_match`], ignoring `live_paint_text_gen` for fixed-box
+    /// in-place `El::live_text` splicing.
+    #[inline]
+    #[doc(hidden)] pub fn idle_stamp_scalars_match_ignoring_live_text(&self, prev: IdlePaintStamp) -> bool {
         prev.commits == self.commit.commits
             && prev.nodes_gen == self.tree.nodes_gen()
-            && prev.node_count == self.tree.nodes.len()
+            && prev.node_count == self.tree.live_len()
             && prev.build_gen == self.tree.build_gen
-            && prev.live_text_gen == self.frame.live_text_gen
+            && prev.text_fill_gen == self.tree.text_fill_gen
             && prev.live_layout_gen == self.frame.live_layout_gen
             && prev.composition_gen == self.edit.composition_gen
             && prev.touch_selection_rev == self.edit.touch_selection_rev
@@ -130,9 +165,11 @@ impl RuntimeCore {
         (
             self.time_scale.to_bits(),
             self.text.font_smoothing(),
+            self.text.text_tuning().key_bits(),
             self.host.page.is_some(),
             self.images.animated_images_paused(),
             self.host.system_invert_colors,
+            self.host.blur_allowed(),
         )
             .hash(&mut h);
         let (page_win_top, page_win_h) = self.page_window();
@@ -148,6 +185,7 @@ impl RuntimeCore {
             h.write_u32(c.to_bits());
         }
         self.kbd.focus.path().hash(&mut h);
+        self.kbd.focus_gen.hash(&mut h);
         self.kbd.armed_space.node().map(|id| id.0).hash(&mut h);
         (
             self.kbd.focus.keyboard(),
@@ -179,6 +217,13 @@ impl RuntimeCore {
             h.write_u8(1);
             h.write_u64(id.0);
             link.hash(&mut h);
+        } else {
+            h.write_u8(0);
+        }
+        if let Some((id, span)) = self.hovered_span_hover() {
+            h.write_u8(1);
+            h.write_u64(id.0);
+            span.hash(&mut h);
         } else {
             h.write_u8(0);
         }
@@ -235,9 +280,10 @@ impl RuntimeCore {
         IdlePaintStamp {
             commits: self.commit.commits,
             nodes_gen: self.tree.nodes_gen(),
-            node_count: self.tree.nodes.len(),
+            node_count: self.tree.live_len(),
             build_gen: self.tree.build_gen,
-            live_text_gen: self.frame.live_text_gen,
+            text_fill_gen: self.tree.text_fill_gen,
+            live_paint_text_gen: self.frame.live_paint_text_gen,
             live_layout_gen: self.frame.live_layout_gen,
             composition_gen: self.edit.composition_gen,
             touch_selection_rev: self.edit.touch_selection_rev,
@@ -260,7 +306,20 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn compute_caret_blink_stamp(&self) -> u64 {
         let mut bh = rune_motion::Fx::default();
-        bh.write_u64(self.edit.caret_blink.paint_stamp());
+        if self.paint.caret_offloaded()
+            && let Some((target, started)) = self.edit.caret_blink.hard_state()
+        {
+            bh.write_u8(2);
+            target.hash(&mut bh);
+            bh.write_u64(started.to_bits());
+            let timeout = crate::runtime::selection::blink::idle_timeout_secs();
+            bh.write_u64(timeout.to_bits());
+            (self.clock >= started + timeout).hash(&mut bh);
+        } else {
+            bh.write_u8(1);
+            bh.write_u64(self.edit.caret_blink.paint_stamp());
+        }
+        self.paint.native_carets.hash(&mut bh);
         self.caret_blink_eligible().hash(&mut bh);
         self.caret_window_focused().hash(&mut bh);
         if let Some(timing) = self.host.system_caret_blink {
@@ -280,7 +339,7 @@ impl RuntimeCore {
         }
         let mut sh = rune_motion::Fx::default();
         for &i in &self.tree.versioned_shape_nodes {
-            if let Some(n) = self.tree.nodes.get(i)
+            if let Some(n) = self.tree.get_node(i)
                 && let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
                 && sb.is_active()
             {

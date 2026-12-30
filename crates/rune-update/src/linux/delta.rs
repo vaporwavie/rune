@@ -23,8 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use rune_sha::Sha256;
-
+use crate::crypto::{DigestProvider, ShaDigestProvider, hash_reader_sha256};
 use crate::engine::UpdateEngine;
 use crate::feed::FeedCandidate;
 use crate::model::{DeltaPatch, Payload, UpdateError};
@@ -51,6 +50,14 @@ const HASH_BUF_BYTES: usize = 64 * 1024;
 /// Computes `(size, lowercase_sha256)` of a regular non-symlink file opened strictly with
 /// `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
 pub fn sha256_regular_file(path: &Path) -> Result<(u64, String), String> {
+    sha256_regular_file_with(path, &ShaDigestProvider)
+}
+
+/// Like [`sha256_regular_file`], hashing through `digest`.
+pub fn sha256_regular_file_with(
+    path: &Path,
+    digest: &dyn DigestProvider,
+) -> Result<(u64, String), String> {
     let fd = crate::tx::sys::open(
         path,
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
@@ -63,25 +70,10 @@ pub fn sha256_regular_file(path: &Path) -> Result<(u64, String), String> {
     if !crate::tx::sys::is_regular(st.st_mode) {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_BUF_BYTES];
-    let mut total: u64 = 0;
-    loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                return Err(format!(
-                    "could not read {} for SHA-256: {e}",
-                    path.display()
-                ));
-            }
-        };
-        total = total.saturating_add(n as u64);
-        hasher.update(&buf[..n]);
-    }
-    Ok((total, encode_hex(&hasher.finalize())))
+    let (total, sum) = hash_reader_sha256(&mut file, digest, &mut buf)
+        .map_err(|e| format!("could not read {} for SHA-256: {e}", path.display()))?;
+    Ok((total, encode_hex(&sum)))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -111,6 +103,22 @@ pub fn select_running_appimage_patch(
     store: &dyn UpdateStore,
     running_version: &str,
 ) -> Option<DeltaPatch> {
+    select_running_appimage_patch_with(
+        payload,
+        appimage_path,
+        store,
+        running_version,
+        &ShaDigestProvider,
+    )
+}
+
+pub(super) fn select_running_appimage_patch_with(
+    payload: &Payload,
+    appimage_path: &Path,
+    store: &dyn UpdateStore,
+    running_version: &str,
+    digest: &dyn DigestProvider,
+) -> Option<DeltaPatch> {
     if payload.deltas.is_empty() {
         return None;
     }
@@ -120,7 +128,7 @@ pub fn select_running_appimage_patch(
     {
         return Some(p.clone());
     }
-    if let Ok((_, running_sha)) = sha256_regular_file(appimage_path)
+    if let Ok((_, running_sha)) = sha256_regular_file_with(appimage_path, digest)
         && let Some(p) = select_patch_for_sha(payload, &running_sha)
     {
         return Some(p.clone());
@@ -242,7 +250,10 @@ pub(super) fn apply_appimage_delta_with_cancel(
     fs::hard_link(&primary_base, base_dir.join(APPIMAGE_DELTA_ALIAS)).ok();
 
     let resp = transport
-        .get(&engine.download_request(&patch.url))
+        .get_with_idle_timeout(
+            &engine.download_request(&patch.url),
+            engine.config().download_idle_timeout,
+        )
         .map_err(|e| format!("AppImage delta download failed: {e}"))?;
     engine
         .check_cancelled(cancel_gen)
@@ -256,13 +267,19 @@ pub(super) fn apply_appimage_delta_with_cancel(
 
     let download_done = AtomicBool::new(false);
     let body = engine.wrap_cancellable(resp.body, cancel_gen);
-    let mut verified_reader =
-        VerifiedBodyReader::with_progress(body, patch.size, patch.checksum, |done, tot| {
+    let digest = engine.digest_provider().as_ref();
+    let mut verified_reader = VerifiedBodyReader::with_progress_and_digest(
+        body,
+        patch.size,
+        patch.checksum,
+        |done, tot| {
             report(StageStep::Downloading { delta: true }, done, tot);
             if tot > 0 && done >= tot {
                 download_done.store(true, Ordering::Release);
             }
-        });
+        },
+        digest,
+    );
     let clone_hook: crate::delta::CloneFileFn<'_> =
         &|src, dst, mode| cloner.try_clone_for_delta(src, dst, mode);
     let mut on_progress = |done: u64, total: u64| {
@@ -276,13 +293,14 @@ pub(super) fn apply_appimage_delta_with_cancel(
     };
 
     let target_sha = payload.checksum.to_hex();
-    let stats = crate::delta::apply_patch_reader_with(
+    let stats = crate::delta::apply_patch_reader_with_digest(
         &base_dir,
         &mut verified_reader,
         &out_dir,
         Some(&patch.from_sha256),
         Some(&patch.to_sha256),
         hooks,
+        digest,
     )?;
     verified_reader
         .finish()
@@ -298,7 +316,7 @@ pub(super) fn apply_appimage_delta_with_cancel(
 
     report(StageStep::Verifying, 0, 0);
     let reconstructed = find_single_appimage_output(&out_dir)?;
-    let (actual_size, actual_sha) = sha256_regular_file(&reconstructed)?;
+    let (actual_size, actual_sha) = sha256_regular_file_with(&reconstructed, digest)?;
     if actual_size != payload.size {
         return Err(format!(
             "AppImage delta reconstructed {actual_size} bytes, expected {}",
@@ -412,49 +430,61 @@ pub(super) fn stage_appimage_attempt(
             let mut file = stage_vdir
                 .create_new_file(&payload_cname, 0o600)
                 .map_err(|e| UpdateError::io(format!("could not create staged AppImage: {e}")))?;
-            let resp = transport
-                .get(&engine.download_request(&payload.url))
-                .map_err(|e| UpdateError::io(format!("AppImage download failed: {e}")))?;
-            engine.check_cancelled(cancel_gen)?;
-            if resp.status != 200 {
-                return Err(UpdateError::io(format!(
-                    "AppImage download returned HTTP {}",
-                    resp.status
-                )));
-            }
-            let body = engine.wrap_cancellable(resp.body, cancel_gen);
-            let mut reader = VerifiedBodyReader::new(body, payload.size, payload.checksum);
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut written: u64 = 0;
-            let mut last_flushed: u64 = 0;
-            loop {
-                let n = match reader.read(&mut buf) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        engine.check_cancelled(cancel_gen)?;
-                        return Err(map_verified_io_err(e));
+            if engine.config().resume_downloads {
+                engine.download_resumable_into(
+                    payload,
+                    updates,
+                    &mut file,
+                    &mut |done, total| report(StageStep::Downloading { delta: false }, done, total),
+                )?;
+            } else {
+                let resp = transport
+                    .get_with_idle_timeout(
+                        &engine.download_request(&payload.url),
+                        engine.config().download_idle_timeout,
+                    )
+                    .map_err(|e| UpdateError::io(format!("AppImage download failed: {e}")))?;
+                engine.check_cancelled(cancel_gen)?;
+                if resp.status != 200 {
+                    return Err(UpdateError::io(format!(
+                        "AppImage download returned HTTP {}",
+                        resp.status
+                    )));
+                }
+                let body = engine.wrap_cancellable(resp.body, cancel_gen);
+                let mut reader = VerifiedBodyReader::with_digest(body, payload.size, payload.checksum, engine.digest_provider().as_ref());
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut written: u64 = 0;
+                let mut last_flushed: u64 = 0;
+                loop {
+                    let n = match reader.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            engine.check_cancelled(cancel_gen)?;
+                            return Err(map_verified_io_err(e));
+                        }
+                    };
+                    if n == 0 {
+                        break;
                     }
-                };
-                if n == 0 {
-                    break;
+                    file.write_all(&buf[..n])
+                        .map_err(|e| UpdateError::io(format!("writing staged AppImage failed: {e}")))?;
+                    written = written.saturating_add(n as u64);
+                    report(
+                        StageStep::Downloading { delta: false },
+                        written,
+                        payload.size,
+                    );
+                    if written.saturating_sub(last_flushed) >= SYNC_RANGE_STEP {
+                        appimage::sync_file_range_write(&file, last_flushed, written - last_flushed);
+                        last_flushed = written;
+                    }
                 }
-                file.write_all(&buf[..n])
-                    .map_err(|e| UpdateError::io(format!("writing staged AppImage failed: {e}")))?;
-                written = written.saturating_add(n as u64);
-                report(
-                    StageStep::Downloading { delta: false },
-                    written,
-                    payload.size,
-                );
-                if written.saturating_sub(last_flushed) >= SYNC_RANGE_STEP {
+                engine.check_cancelled(cancel_gen)?;
+                reader.finish().map_err(map_verified_io_err)?;
+                if written > last_flushed {
                     appimage::sync_file_range_write(&file, last_flushed, written - last_flushed);
-                    last_flushed = written;
                 }
-            }
-            engine.check_cancelled(cancel_gen)?;
-            reader.finish().map_err(map_verified_io_err)?;
-            if written > last_flushed {
-                appimage::sync_file_range_write(&file, last_flushed, written - last_flushed);
             }
             file.sync_data()
                 .map_err(|e| UpdateError::io(format!("fdatasync staged AppImage failed: {e}")))?;

@@ -19,39 +19,47 @@ mod cold;
 mod commit;
 mod elements;
 mod focus;
+mod geometry;
 #[doc(hidden)] pub mod hover;
+mod in_window;
 mod keymap;
 mod keys;
 #[doc(hidden)] pub mod pick;
 mod press;
 mod quit;
 #[doc(hidden)] pub mod rects;
+mod scoped_pointer;
 mod scroll;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
+mod undo;
 mod wake;
 mod window;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use appearance::PreparedRequest;
 pub use app_hide::AppHideRequest;
-pub use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
+pub use capture::{DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SubtreeCaptureFn, SubtreeCaptureOptions, SubtreeCaptureRequest, SubtreeCaptureTarget};
 #[doc(hidden)]
 pub use cold::SharedWindowRequest;
-#[doc(hidden)] pub use cold::{TraceCalls, TxCold};
+#[doc(hidden)]
+pub use in_window::WindowTxRequest;
+#[doc(hidden)] pub use cold::{TraceCalls, TxCold, TxColdSlot};
+#[doc(hidden)] pub use scoped_pointer::ScopedPointer;
 pub use commit::{Commit, MotionSource};
 #[doc(hidden)] pub use elements::GpuResourcesRead;
 pub use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 #[doc(hidden)] pub use pick::{
-    ElementsReadFn, FrameDamageReadFn, LayoutReadFn,
+    ElementsReadFn, FrameDamageReadFn, LayoutReadFn, LinksReadFn,
     PickRead, PresentedReadFn,
 };
 #[doc(hidden)] pub use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub use keymap::{KeymapSnapshot, KeymapTxOp};
 pub use keys::InputCause;
-#[doc(hidden)] pub use keys::{InputVisualSnapshot, InputVisualSource};
+#[doc(hidden)] pub use keys::{InputVisualGuard, InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
-pub use scroll::{ScrollFling, ScrollGlide};
+pub use scroll::{ScrollAlign, ScrollFling, ScrollGlide, WheelForward};
+pub use undo::{StandardUndoItem, StandardUndoState};
 pub use wake::WakeKey;
 #[doc(hidden)] pub use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub use window::FullScreenRequest;
@@ -93,13 +101,13 @@ pub struct Tx {
     #[doc(hidden)] pub input_cause: Option<InputCause>,
     #[doc(hidden)] pub physical_key: Option<crate::PhysicalKeyCode>,
     #[doc(hidden)] pub key_base: Option<char>,
-    #[doc(hidden)] pub focused: Option<Box<str>>,
+    #[doc(hidden)] pub focused: Option<Rc<str>>,
     /// `Tx::text_focused`.
     #[doc(hidden)] pub text_focused: bool,
     /// Full tree path of the focused element, for [`Tx::focused_path`] and [`Tx::focus_within`].
-    #[doc(hidden)] pub focused_path: Option<Box<str>>,
+    #[doc(hidden)] pub focused_path: Option<Rc<str>>,
     /// Focused inline link id (when focus sits on a [`Link`](crate::Link)), for [`Tx::focus_within`].
-    #[doc(hidden)] pub focused_link: Option<Box<str>>,
+    #[doc(hidden)] pub focused_link: Option<Rc<str>>,
     /// Hovered element(s) and link snapshot, for [`Tx::hovered`] and [`Tx::is_hovered`].
     #[doc(hidden)] pub hover: Option<Rc<HoverSnapshot>>,
     /// What this change does with motion ([`Tx::instant`], [`Tx::animated`], [`Tx::settle`]).
@@ -163,6 +171,8 @@ pub struct Tx {
     #[doc(hidden)] pub keyboard_cues_latched: bool,
     /// `Tx::assistive_technology`.
     #[doc(hidden)] pub assistive: bool,
+    /// `Tx::system_screen_reader`.
+    #[doc(hidden)] pub system_screen_reader: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
     #[doc(hidden)] pub window_hidden: bool,
     /// True when the owning runtime dispatches OS URL/path actions natively (false in headless runs).
@@ -206,7 +216,7 @@ pub struct Tx {
     /// Requests few handlers make, boxed the first time one is asked for ([`Tx::cold_mut`]).
     /// `None` on `Tx::default()`, and on the `Tx` the runtime hands a handler unless a motion or
     /// tooling trace is attached (its trace calls live here).
-    #[doc(hidden)] pub cold: Option<Box<TxCold>>,
+    #[doc(hidden)] pub cold: TxColdSlot,
 }
 
 impl Tx {
@@ -231,6 +241,15 @@ impl Tx {
     /// unloading library built.
     pub fn invalidate_memos_by_prefix(&mut self, prefix: impl Into<String>) {
         self.cold_mut().evict_memos.push(prefix.into());
+    }
+
+    /// Clears a tripped [`panic_boundary`](crate::panic_boundary) keyed `key` on this window so
+    /// the next commit retries building its subtree (same as
+    /// [`Runtime::recover_panic_at`](crate::Runtime::recover_panic_at)).
+    ///
+    /// Has no effect when no boundary keyed `key` is currently latched.
+    pub fn recover_panic_at(&mut self, key: impl Into<String>) {
+        self.cold_mut().recover_panic_at.push(key.into());
     }
 
     /// Queues an isolated invalidation of a [`RetainedRegion`](crate::RetainedRegion) in call
@@ -265,7 +284,7 @@ impl Tx {
             drag_operations: _, drop_operation: _, button: _, pressing: _, touch_tap: _,
             press_activation: _, press_point: _, mods: _, key_modifier_state: _,
             key_platform: _, focus_visible: _, keyboard_focus_only: _,
-            keyboard_cues_latched: _, assistive: _, window_hidden: _, open_urls_natively: _, window_key: _,
+            keyboard_cues_latched: _, assistive: _, system_screen_reader: _, window_hidden: _, open_urls_natively: _, window_key: _,
             window_maximized: _, pointer_mode: _, raw_pointer: _, by_keys: _, selection: _,
             local_only: _, frame_id: _, clock: _, wall_time_ns: _, t: _, scale: _,
             press_clicks: _, double_click_interval: _,
@@ -296,7 +315,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             cold.scrolls()
                 || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
+                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || !cold.drop_read_ops.is_empty() || cold.recover_panic || !cold.recover_panic_at.is_empty() || !cold.retained_invalidations.is_empty()
         })
     }
 
@@ -317,8 +336,10 @@ impl Tx {
             && cold.scroll_bottom.is_empty()
             && cold.scroll_pages.is_empty()
             && cold.scroll_flings.is_empty()
+            && cold.scroll_shifts.is_empty()
             && cold.scroll_stops.is_empty()
             && cold.scroll_releases.is_empty()
+            && cold.scroll_holds.is_empty()
             && cold.keep_on_screen.is_empty()
             && cold.text_flights.is_empty()
             && cold.launches.is_empty()
@@ -333,7 +354,9 @@ impl Tx {
             && cold.field_menu_resolution.is_none()
             && cold.popup_menu_resolution.is_none()
             && cold.drop_finishes.is_empty()
+            && cold.drop_read_ops.is_empty()
             && !cold.recover_panic
+            && cold.recover_panic_at.is_empty()
             && cold.retained_invalidations.is_empty()
     }
 
@@ -568,8 +591,8 @@ impl Tx {
     /// against where they put elements, and reports [`El::on_drawn_layout`]. Whatever else the
     /// handler asked of its `Tx` (a scroll, a copy, `wake_after`) still happens. It works in
     /// pointer, gesture, key, press and hover handlers, in [`App::on_ime`](crate::App::on_ime),
-    /// in [`El::on_layout_tx`] and [`El::on_drawn_layout_tx`], and in pick and read callbacks
-    /// such as [`Tx::element_at`] and [`Tx::read_layout`].
+    /// in [`El::on_layout_tx`] and [`El::on_drawn_layout_tx`], in [`Tx::capture_frame`], [`Tx::capture_subtree`] and
+    /// [`Tx::after_presented`] callbacks, and in pick/read callbacks such as [`Tx::element_at`] and [`Tx::read_layout`].
     /// Editing, paste and file-drop actions still commit Rune's own changes. A handler that
     /// declines its event (returns false) takes it back, and an event several handlers take is
     /// live-only only if each says so. It's the handler form of
@@ -600,6 +623,9 @@ impl Tx {
     /// differ.
     pub fn live_only(&mut self) {
         self.live_only = true;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            for shift in &mut cold.scroll_shifts { shift.3 = true; }
+        }
     }
 
     /// This handler's state changes only affect the window it ran in, not peer shared windows
@@ -748,5 +774,8 @@ impl Tx {
         self.motion = None;
         self.follow_edge = false;
         self.color_motion = None;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            for shift in &mut cold.scroll_shifts { shift.3 = true; }
+        }
     }
 }

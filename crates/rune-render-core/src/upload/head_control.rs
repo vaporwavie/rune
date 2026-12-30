@@ -57,20 +57,17 @@ impl PinnedBudgetAtlases {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "android"))]
     pub(crate) fn take_guard(&self) -> PlainSubmitPinGuard {
         let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
         PlainSubmitPinGuard(std::mem::take(&mut *list))
     }
 }
 
-/// Guard returned by [`Renderer::note_plain_submit`] that keeps drawn budgeted image heads pinned
-/// across off-thread `PresentWorker` handoff until `queue.submit` finishes (or the guard drops).
-#[cfg(any(target_os = "macos", target_os = "android"))]
+/// Guard returned by [`Renderer::note_plain_submit`] (and held by [`crate::ExternalSubmitGuard`])
+/// that keeps drawn budgeted image heads pinned until `queue.submit` finishes (or the guard drops).
 #[must_use = "drop after queue.submit completes so drawn image heads stay pinned through handoff"]
 pub struct PlainSubmitPinGuard(Vec<u64>);
 
-#[cfg(any(target_os = "macos", target_os = "android"))]
 impl Drop for PlainSubmitPinGuard {
     #[inline]
     fn drop(&mut self) {
@@ -96,7 +93,7 @@ mod wasm_store {
 
     use super::pinned::{self, Disposition, OwnerInbox, OwnerTable};
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static OWNER: RefCell<Option<OwnerTable<rune_gpu::Texture>>> = const { RefCell::new(None) };
     }
 
@@ -388,6 +385,7 @@ impl Renderer {
             device,
             &self.bind_layout,
             &self.globals,
+            &self.spatial_buf,
             self.uber.outlines(),
             &self.atlas,
             &uploaded.texture,
@@ -515,6 +513,7 @@ impl Renderer {
                         device,
                         &self.bind_layout,
                         &self.globals,
+                        &self.spatial_buf,
                         self.uber.outlines(),
                         &self.atlas,
                         &texture,

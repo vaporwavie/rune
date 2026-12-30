@@ -4,7 +4,6 @@
 
 use std::cell::Cell;
 
-use super::retained;
 
 /// Minimum instance count (and minimum combined skipped prefix + suffix) required to engage
 /// `PaintKeep` upload-prefix certification (`1` upload diff block = `64` instances).
@@ -39,12 +38,15 @@ static NEXT_UPLOAD_STREAM_GEN: std::sync::atomic::AtomicU64 =
     #[doc(hidden)] pub uploaded_paint: u64,
     #[doc(hidden)] pub uploaded_stream_gen: u64,
     #[doc(hidden)] pub uploaded_len: usize,
+    /// Set once a host/renderer reports any GPU submission; preserved across `invalidate()` so an
+    /// invalidated `uploaded_stream_gen == 0` is never mistaken for an untracked headless runtime.
+    #[doc(hidden)] pub submission_tracked: bool,
     #[doc(hidden)] pub prev_paint: u64,
     #[doc(hidden)] pub prev_stream_gen: u64,
     #[doc(hidden)] pub prev_len: usize,
     #[doc(hidden)] pub prev_keep_len: usize,
-    #[doc(hidden)] pub retained_prev: Option<retained::PrevRetainedUpload>,
-    #[doc(hidden)] pub active_retained_single: Option<retained::PrevSingleRetainedLayer>,
+    #[doc(hidden)] pub active_pass0_inst_end: Option<usize>,
+    #[doc(hidden)] pub prev_pass0_inst_end: Option<usize>,
     #[doc(hidden)] pub loop_dirty_min_inst: usize,
     #[doc(hidden)] pub loop_dirty_max_end: usize,
     #[doc(hidden)] pub prev_loop_dirty_min: usize,
@@ -72,12 +74,13 @@ impl Default for UploadPrefixTracker {
             uploaded_paint: 0,
             uploaded_stream_gen: 0,
             uploaded_len: 0,
+            submission_tracked: false,
             prev_paint: 0,
             prev_stream_gen: 0,
             prev_len: 0,
             prev_keep_len: 0,
-            retained_prev: None,
-            active_retained_single: None,
+            active_pass0_inst_end: None,
+            prev_pass0_inst_end: None,
             loop_dirty_min_inst: usize::MAX,
             loop_dirty_max_end: 0,
             prev_loop_dirty_min: usize::MAX,
@@ -117,8 +120,8 @@ impl UploadPrefixTracker {
         self.prev_stream_gen = 0;
         self.prev_len = 0;
         self.prev_keep_len = 0;
-        self.retained_prev = None;
-        self.active_retained_single = None;
+        self.active_pass0_inst_end = None;
+        self.prev_pass0_inst_end = None;
         self.loop_dirty_min_inst = usize::MAX;
         self.loop_dirty_max_end = 0;
         self.prev_loop_dirty_min = usize::MAX;
@@ -131,5 +134,34 @@ impl UploadPrefixTracker {
         }
         self.pending_build = None;
         self.last_proof.set(None);
+    }
+
+    #[inline]
+    pub(super) fn active_submitted(&self) -> bool {
+        !self.submission_tracked
+            || (self.uploaded_stream_gen != 0
+                && self.active_stream_gen == self.uploaded_stream_gen
+                && self.active_len == self.uploaded_len)
+    }
+
+    #[inline]
+    pub(super) fn note_submitted(&mut self, paint: u64, next_gen: u64, len: usize) -> bool {
+        self.submission_tracked = true;
+        self.uploaded_paint = paint;
+        self.uploaded_stream_gen = next_gen;
+        self.uploaded_len = len;
+        if self.active_stream_gen == next_gen && self.active_len == len {
+            self.active_paint = paint;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_untracked_submit(&mut self) {
+        self.submission_tracked = true;
+        (self.uploaded_paint, self.uploaded_stream_gen, self.uploaded_len) = (0, 0, 0);
+        (self.active_paint, self.active_stream_gen, self.active_len) = (0, 0, 0);
     }
 }

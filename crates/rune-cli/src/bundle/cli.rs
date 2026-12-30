@@ -44,11 +44,16 @@ macOS options:
   --camera[=<desc>]               Add NSCameraUsageDescription (and MSIX webcam cap)
   --sign-identity <id>            Codesign identity (Developer ID or `-` for ad-hoc)
   --notarize                      Submit to Apple notarization (`xcrun notarytool`) and staple
+  --privileged-updater-bin-path <file>
+                                  Use an existing helper binary for [bundle.privileged_updater]
+  --allow-unsigned-privileged-updater
+                                  Allow [bundle.privileged_updater] without Developer ID + --notarize (local testing only)
 
 Windows & Linux options:
   --sign                          Sign Windows binaries/setup/MSIX (or require signing on macOS)
   --publisher <dn>                Windows publisher / MSIX DN (e.g. CN=Example Corp)
   --shortcut-basename <name>      Custom Windows Start menu/Desktop shortcut stem (without .lnk)
+  --appinstaller-url <uri>        Emit a companion `.appinstaller` XML beside `.msix` from this URI
   --appimagetool <path>           Path or name of the `appimagetool` executable (default: appimagetool)
   --appimage-runtime-file <file>  Offline AppImage type-2 runtime passed via `--runtime-file`
 
@@ -107,6 +112,8 @@ pub struct BundleArgs {
     pub formats: Vec<BundleFormat>,
     pub sign_identity: Option<String>,
     pub notarize: bool,
+    pub privileged_updater_bin_path: Option<PathBuf>,
+    pub allow_unsigned_privileged_updater: bool,
     pub sign: bool,
     pub publisher: Option<String>,
     pub shortcut_basename: Option<String>,
@@ -121,6 +128,13 @@ pub struct BundleArgs {
 pub struct AppImageArgs {
     pub appimagetool: Option<PathBuf>,
     pub appimage_runtime_file: Option<PathBuf>,
+}
+
+/// Sidecar CLI flags for Windows MSIX packaging (`--appinstaller-url`), kept outside
+/// [`BundleArgs`] to preserve struct-literal compatibility for library callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MsixArgs {
+    pub appinstaller_url: Option<String>,
 }
 
 fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), CliError> {
@@ -156,8 +170,16 @@ fn parse_usage_pair(raw: &str) -> Result<(String, String), CliError> {
 
 /// Parses `rune bundle` flags, returning [`AppImageArgs`] alongside the parsed [`Command`].
 pub fn parse_bundle_with_appimage(args: &[String]) -> Result<(Command, AppImageArgs), CliError> {
+    parse_bundle_with_extras(args).map(|(cmd, appimage, _)| (cmd, appimage))
+}
+
+/// Parses `rune bundle` flags, returning [`AppImageArgs`] and [`MsixArgs`] alongside [`Command`].
+pub fn parse_bundle_with_extras(
+    args: &[String],
+) -> Result<(Command, AppImageArgs, MsixArgs), CliError> {
     let mut opts = BundleArgs::default();
     let mut appimage = AppImageArgs::default();
+    let mut msix = MsixArgs::default();
     let mut i = 0;
 
     while i < args.len() {
@@ -165,7 +187,11 @@ pub fn parse_bundle_with_appimage(args: &[String]) -> Result<(Command, AppImageA
         let (flag, inline) = split_flag(raw);
         match flag {
             "-h" | "--help" => {
-                return Ok((Command::Help(Some("bundle".to_string())), AppImageArgs::default()));
+                return Ok((
+                    Command::Help(Some("bundle".to_string())),
+                    AppImageArgs::default(),
+                    MsixArgs::default(),
+                ));
             }
             "--manifest-path" => {
                 let v = value_or_next(args, &mut i, "--manifest-path", inline)?;
@@ -287,6 +313,17 @@ pub fn parse_bundle_with_appimage(args: &[String]) -> Result<(Command, AppImageA
                 reject_inline("--notarize", inline)?;
                 opts.notarize = true;
             }
+            "--privileged-updater-bin-path" => {
+                let v = value_or_next(args, &mut i, "--privileged-updater-bin-path", inline)?;
+                if v.trim().is_empty() {
+                    return Err(CliError::usage("--privileged-updater-bin-path must not be empty"));
+                }
+                opts.privileged_updater_bin_path = Some(PathBuf::from(v));
+            }
+            "--allow-unsigned-privileged-updater" => {
+                reject_inline("--allow-unsigned-privileged-updater", inline)?;
+                opts.allow_unsigned_privileged_updater = true;
+            }
             "--sign" => {
                 reject_inline("--sign", inline)?;
                 opts.sign = true;
@@ -298,6 +335,13 @@ pub fn parse_bundle_with_appimage(args: &[String]) -> Result<(Command, AppImageA
             "--shortcut-basename" => {
                 let v = value_or_next(args, &mut i, "--shortcut-basename", inline)?;
                 opts.shortcut_basename = Some(v.to_string());
+            }
+            "--appinstaller-url" => {
+                let v = value_or_next(args, &mut i, "--appinstaller-url", inline)?;
+                if v.trim().is_empty() {
+                    return Err(CliError::usage("--appinstaller-url must not be empty"));
+                }
+                msix.appinstaller_url = Some(v.to_string());
             }
             "--appimagetool" => {
                 let v = value_or_next(args, &mut i, "--appimagetool", inline)?;
@@ -330,5 +374,5 @@ pub fn parse_bundle_with_appimage(args: &[String]) -> Result<(Command, AppImageA
         i += 1;
     }
 
-    Ok((Command::Bundle(opts), appimage))
+    Ok((Command::Bundle(opts), appimage, msix))
 }

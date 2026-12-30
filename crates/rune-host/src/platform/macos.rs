@@ -22,18 +22,21 @@ use rune_objc::{
 
 use crate::{KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlaySupport};
 
-#[doc(hidden)]
-pub mod appearance;
+#[doc(hidden)] pub mod app_active;
+#[doc(hidden)] pub mod appearance;
 #[doc(hidden)] pub mod aspect_ratio;
 #[doc(hidden)] pub mod attention;
 #[doc(hidden)] pub mod background;
 #[doc(hidden)] pub mod cursor;
 #[doc(hidden)] pub mod display_link_recovery;
 #[doc(hidden)] pub mod document;
+#[doc(hidden)] pub mod caret;
+#[doc(hidden)] pub mod collection_behavior;
 #[doc(hidden)] pub mod dot_cycle;
 #[doc(hidden)] pub mod drop;
 #[doc(hidden)] pub mod edr;
 #[doc(hidden)] pub mod geometry;
+#[doc(hidden)] pub mod handover;
 #[doc(hidden)] pub mod haptics;
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod help;
@@ -50,6 +53,7 @@ mod presentation;
 #[doc(hidden)] pub mod tabbing;
 #[doc(hidden)] pub mod text_scale;
 #[doc(hidden)] pub mod traffic_lights;
+#[doc(hidden)] pub mod transient;
 #[doc(hidden)] pub mod window_shape;
 
 #[doc(hidden)] pub use aspect_ratio::AspectRatio;
@@ -66,7 +70,7 @@ mod presentation;
 #[doc(hidden)] pub use surface::layer_occluded;
 #[doc(hidden)] pub use surface::{
     PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_launch_transaction,
-    flush_present_transaction, has_metal_device, launching, pin_contents, pin_contents_top_left,
+    flush_present_transaction, has_metal_device, has_metal_device_for, launching, pin_contents, pin_contents_top_left,
     present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity,
     surface_occluded, sync_contents_scale, window_occluded,
 };
@@ -189,9 +193,9 @@ mod overlay_panel {
         if this.is_null() { return; }
         // SAFETY: Valid `OverlayPanel` receiver on the main thread.
         let p = unsafe { panel_ref(this) };
-        if p.is_some_and(OverlayPanel::reattach_view) {
-            eprintln!("rune: panel lost its view; reattached on input");
-        }
+        if p.is_some_and(OverlayPanel::reattach_view) { eprintln!("rune: panel lost its view; reattached on input"); }
+        // SAFETY: `this` subclasses `NSPanel` (`NSWindow`); `event` is checked non-null before deref.
+        if unsafe { !event.is_null() && winit::platform::macos::handle_macos_ctrl_key_down(&*this.cast(), &*event) } { return; }
         // SAFETY: `OverlayPanel` subclasses `NSPanel`; `event` is passed through from AppKit.
         unsafe { let (): () = msg_send_super![this, class!(NSPanel), sendEvent: event]; }
     }
@@ -650,14 +654,7 @@ fn set_sharing(window: &NSWindow, exclude: bool) {
     true
 }
 
-/// Brings a visible `window` in front of this app's other windows without activating it or
-/// stealing keyboard focus (`-[NSWindow orderFront:]`).
-#[doc(hidden)] pub fn raise_without_focus(window: &winit::window::Window) -> bool {
-    let Some(w) = rune_ns_window(window) else { return false };
-    if !w.is_visible() { return false; }
-    w.order_front(None);
-    true
-}
+#[doc(hidden)] pub use transient::raise_without_focus;
 
 /// An overlay's non-activating panel. winit's content view (with the Metal layer wgpu draws
 /// into) moves into it, so clicks reach Rune through winit while the app never activates and
@@ -700,8 +697,8 @@ impl Panel {
         Self::adopt_kind(window, at, interactive, options, pointer_edge, color_space, wide_color, wake, false, crate::window::spec::OVERLAY_PANEL_COLLECTION_BEHAVIOR)
     }
 
-    pub fn adopt_window(window: &winit::window::Window, size: (f32, f32), native: &crate::MacWindowOptions, wide_color: bool) -> Option<Panel> {
-        let options = OverlayOptions { input: OverlayInput::All, keys: KeyPolicy::OnDemand, prewarm: native.launcher, ..Default::default() };
+    pub fn adopt_window(window: &winit::window::Window, size: (f32, f32), native: &crate::MacWindowOptions, wide_color: bool, click_through: bool) -> Option<Panel> {
+        let options = OverlayOptions { input: crate::window::spec::options::adopted_panel_input(!click_through), keys: native.panel_key_policy(), prewarm: native.launcher, ..Default::default() };
         let behavior = native.panel_collection_behavior();
         let panel = Self::adopt_kind(window, crate::windows::PlaceRequest::at(size), true, &options, crate::PointerEdgePolicy::Clamp, native.color_space, wide_color, None, true, behavior)?;
         let mut native = native.clone();
@@ -927,6 +924,7 @@ impl Drop for Panel {
         // SAFETY: Clearing weak delegate reference on the main thread during panel teardown.
         unsafe { self.panel_ref().set_delegate(None) };
         winit::platform::macos::detach_panel(self.window_ref());
+        transient::detach_ns_window(self.panel_ref());
         self.panel_ref().order_out(None);
         self.panel_ref().set_content_view(None);
         self.window_ref().set_content_view(Some(self.view_ref()));

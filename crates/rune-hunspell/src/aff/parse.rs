@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::str::SplitAsciiWhitespace;
@@ -19,9 +20,13 @@ use super::ConvTable;
 use super::DEFAULT_COMPOUND_MIN;
 use super::DEFAULT_MAX_DIFF;
 use super::DEFAULT_MAX_NGRAM_SUGS;
+use super::KeyTable;
+use super::MapTable;
 use super::RepRule;
+use super::RepTable;
 use super::SpecialFlags;
 use super::parse_ignore_chars;
+use super::parse_try_chars;
 use super::push_default_breaks;
 use super::strip_affix_ignores;
 use crate::condition::ConditionPool;
@@ -34,11 +39,14 @@ use crate::error::MAX_COMPOUND_RULE_ATOMS;
 use crate::error::MAX_COMPOUND_RULES;
 use crate::error::MAX_CONV_RULES;
 use crate::error::MAX_MAP_GROUPS;
+use crate::error::MAX_MAP_ITEMS;
+use crate::error::MAX_MAP_ITEMS_PER_GROUP;
 use crate::error::MAX_REP_RULES;
 use crate::flags::EMPTY_FLAG_SET;
 use crate::flags::Flag;
 use crate::flags::FlagMode;
 use crate::flags::FlagSetPool;
+use crate::flags::decode_raw_single_flag;
 use crate::flags::decode_single_flag;
 use crate::flags::push_flag_alias;
 use crate::flags::resolve_flag_set;
@@ -100,6 +108,7 @@ struct AffBuilder {
     oconv: Vec<ConvRule>,
     rep: Vec<RepRule>,
     map_groups: Vec<Box<[Box<str>]>>,
+    map_items: usize,
     strings: String,
     conditions: ConditionPool,
     prefixes: Vec<AffixRule>,
@@ -133,6 +142,7 @@ impl AffBuilder {
             oconv: Vec::new(),
             rep: Vec::new(),
             map_groups: Vec::new(),
+            map_items: 0,
             strings: String::new(),
             conditions: ConditionPool::new(),
             prefixes: Vec::new(),
@@ -175,6 +185,7 @@ impl AffBuilder {
             self.conditions.strip_ignores(&mut self.suffixes, &self.ignore_chars);
         }
         self.conditions.shrink_to_fit();
+        let key_neighbors = KeyTable::from_layout(&self.key_layout)?;
         let prefixes = AffixTable::build(self.prefixes, &self.strings, true);
         let suffixes = AffixTable::build(self.suffixes, &self.strings, false);
         Ok(AffixData {
@@ -182,7 +193,7 @@ impl AffBuilder {
             flag_aliases: self.flag_aliases.into_boxed_slice(),
             ignore_chars: self.ignore_chars,
             try_chars: self.try_chars.into_boxed_str(),
-            key_layout: self.key_layout,
+            key_neighbors,
             wordchars: self.wordchars,
             special: self.special,
             compound_min: self.compound_min,
@@ -200,8 +211,8 @@ impl AffBuilder {
             breaks: self.breaks.into_boxed_slice(),
             iconv: ConvTable::from_rules(self.iconv),
             oconv: ConvTable::from_rules(self.oconv),
-            rep: self.rep.into_boxed_slice(),
-            map_groups: self.map_groups.into_boxed_slice(),
+            rep: RepTable::from_rules(self.rep),
+            map_groups: MapTable::from_groups(self.map_groups),
             strings: self.strings.into_boxed_str(),
             conditions: self.conditions,
             prefixes,
@@ -350,9 +361,12 @@ fn try_consume_block(
                     let raw = parts.next().ok_or(HunspellError::InvalidDirective { line })?;
                     let group = parse_map_group(raw, line)?;
                     if group.len() >= 2 {
-                        if b.map_groups.len() >= MAX_MAP_GROUPS {
+                        if b.map_groups.len() >= MAX_MAP_GROUPS
+                            || b.map_items.saturating_add(group.len()) > MAX_MAP_ITEMS
+                        {
                             return Err(HunspellError::LimitExceeded);
                         }
+                        b.map_items += group.len();
                         b.map_groups.push(group);
                     }
                 }
@@ -432,16 +446,13 @@ fn parse_directive(
     match kw {
         "SET" | "FLAG" => {}
         "TRY" => {
-            b.try_chars.clear();
             if let Some(raw) = parts.next() {
-                for ch in raw.chars() {
-                    if !b.try_chars.contains(ch) {
-                        b.try_chars.push(ch);
-                    }
-                }
+                parse_try_chars(raw, &mut b.try_chars)?;
+            } else {
+                b.try_chars.clear();
             }
         }
-        "IGNORE" => b.ignore_chars = parse_ignore_chars(parts.next().unwrap_or("")),
+        "IGNORE" => b.ignore_chars = parse_ignore_chars(parts.next().unwrap_or(""))?,
         "KEY" => b.key_layout = Box::from(parts.next().unwrap_or("")),
         "WORDCHARS" => b.wordchars = Box::from(parts.next().unwrap_or("")),
         "NOSUGGEST" => b.special.nosuggest = Some(b.single_flag(parts.next(), line)?),
@@ -623,39 +634,35 @@ fn replace_underscore(s: &str) -> Box<str> {
 
 fn parse_map_group(raw: &str, line: usize) -> Result<Box<[Box<str>]>, HunspellError> {
     let mut items: Vec<Box<str>> = Vec::new();
-    let mut chars = raw.chars();
-    let mut buf = String::new();
-    while let Some(ch) = chars.next() {
-        if ch == '(' {
-            buf.clear();
-            let mut closed = false;
-            for inner in chars.by_ref() {
-                if inner == ')' {
-                    closed = true;
-                    break;
-                }
-                buf.push(inner);
-            }
-            if !closed {
-                return Err(HunspellError::InvalidMap { line });
-            }
-            if !buf.is_empty() && !items.iter().any(|it| &**it == buf.as_str()) {
-                items.push(Box::from(buf.as_str()));
-            }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut rest = raw;
+    while let Some(ch) = rest.chars().next() {
+        let (entry, next_rest) = if ch == '(' {
+            let after_open = &rest[1..];
+            let (inner, after_close) = after_open
+                .split_once(')')
+                .ok_or(HunspellError::InvalidMap { line })?;
+            (inner, after_close)
         } else {
-            let mut enc = [0u8; 4];
-            let s = ch.encode_utf8(&mut enc);
-            if !items.iter().any(|it| &**it == s) {
-                items.push(Box::from(s));
+            rest.split_at(ch.len_utf8())
+        };
+        rest = next_rest;
+        if entry.is_empty() {
+            continue;
+        }
+        if seen.insert(entry) {
+            if items.len() >= MAX_MAP_ITEMS_PER_GROUP {
+                return Err(HunspellError::LimitExceeded);
             }
+            items.push(Box::from(entry));
         }
     }
     Ok(items.into_boxed_slice())
 }
 
 #[inline]
-fn is_compound_meta(ch: char) -> bool {
-    matches!(ch, '(' | ')' | '*' | '?')
+fn is_compound_meta(ch: char, grouped: bool) -> bool {
+    matches!(ch, '*' | '?') || (grouped && matches!(ch, '(' | ')'))
 }
 
 fn push_compound_rule(
@@ -669,6 +676,8 @@ fn push_compound_rule(
     if rules.len() >= MAX_COMPOUND_RULES {
         return Err(HunspellError::LimitExceeded);
     }
+    // Match Hunspell's `parse_defcpdtable`: parentheses are grouping syntax only when `(` appears.
+    let grouped = raw.contains('(');
     let start = atoms.len();
     let mut rest = raw;
     let mut count = 0usize;
@@ -680,27 +689,27 @@ fn push_compound_rule(
             let (inner, after) = inner_and_rest
                 .split_once(')')
                 .ok_or(HunspellError::InvalidDirective { line })?;
-            let flag = decode_single_flag(mode, inner, line, scratch)?;
+            let flag = decode_raw_single_flag(mode, inner, line, scratch)?;
             (flag, after)
         } else {
             let mut chars = rest.chars();
             let first = chars.next().ok_or(HunspellError::InvalidDirective { line })?;
-            if is_compound_meta(first) {
+            if is_compound_meta(first, grouped) {
                 return Err(HunspellError::InvalidDirective { line });
             }
             match mode {
                 FlagMode::Short | FlagMode::Utf8 => {
                     let (tok, after) = rest.split_at(first.len_utf8());
-                    let flag = decode_single_flag(mode, tok, line, scratch)?;
+                    let flag = decode_raw_single_flag(mode, tok, line, scratch)?;
                     (flag, after)
                 }
                 FlagMode::Long => {
                     let second = chars.next().ok_or(HunspellError::InvalidFlag { line })?;
-                    if is_compound_meta(second) {
+                    if is_compound_meta(second, grouped) {
                         return Err(HunspellError::InvalidDirective { line });
                     }
                     let (tok, after) = rest.split_at(first.len_utf8() + second.len_utf8());
-                    let flag = decode_single_flag(mode, tok, line, scratch)?;
+                    let flag = decode_raw_single_flag(mode, tok, line, scratch)?;
                     (flag, after)
                 }
                 FlagMode::Num => return Err(HunspellError::InvalidFlag { line }),
@@ -724,3 +733,7 @@ fn push_compound_rule(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "parse_tests.rs"]
+mod tests;

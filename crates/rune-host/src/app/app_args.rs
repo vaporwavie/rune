@@ -8,7 +8,7 @@ pub use rune_core::handoff::{RELAUNCH_DROPS, without_relaunch_drops};
 static EXTRA: OnceLock<Vec<String>> = OnceLock::new();
 static APP_ID: OnceLock<String> = OnceLock::new();
 
-thread_local! {
+rune_core::tls::thread_local! {
     // Active thread-local `extra_args` slice for fallible `try_run*` calls so consecutive and
     // parallel tests stay isolated without latching the process-wide `EXTRA` `OnceLock`.
     static SCOPED_EXTRA: std::cell::Cell<Option<&'static [String]>> = const { std::cell::Cell::new(None) };
@@ -85,6 +85,11 @@ pub fn set_extra_args(args: Vec<String>) {
 /// included. In a release build without Rune's `tooling` feature, Rune parses no process flags
 /// and returns every argument untouched. The first read wins, so an app that passes `App::args`
 /// reads this after `run` starts, or calls [`set_extra_args`] up front.
+///
+/// When tooling is enabled, any flag listed by `rune::tooling::flags()` (for example `--out` or
+/// `--snap`, as well as its `--rune-*` alias) is consumed before `extra_args()` sees it. Pass a
+/// bare `--` to stop Rune's option parsing and forward every following argument untouched, or own
+/// the full command line and forward only Rune's flags via `App::args`.
 pub fn extra_args() -> &'static [String] {
     if let Some(scoped) = SCOPED_EXTRA.with(std::cell::Cell::get) {
         return scoped;

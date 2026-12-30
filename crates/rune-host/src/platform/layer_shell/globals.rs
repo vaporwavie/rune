@@ -22,11 +22,13 @@ use rune_wayland::globals::registry_queue_init;
 use rune_wayland::protocol::wl_compositor::WlCompositor;
 use rune_wayland::protocol::wl_region::WlRegion;
 use rune_wayland::protocol::wl_surface::WlSurface;
-use rune_wayland::{Connection, Dispatch, Proxy};
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 use rune_wayland::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use rune_wayland::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use rune_wayland::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+#[cfg(feature = "kde-blur")]
 use rune_wayland::plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
+#[cfg(feature = "kde-blur")]
 use rune_wayland::plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 use winit::raw_window_handle::WaylandDisplayHandle;
@@ -34,10 +36,12 @@ use winit::raw_window_handle::WaylandDisplayHandle;
 use super::super::layer_shell_machine::connection;
 use super::super::layer_shell_machine::globals_pool::{DisplayPool, DrainTracker};
 use super::dead::{classify_turn_error, format_wayland_error};
+use super::seat::{self as seat_router, SeatRouter, SeatRouterState};
 use crate::platform::wayland::backdrop::policy::{CompositorProtocol, choose_protocol};
 use crate::platform::wayland::drop::watch::destroy_globals;
 
 mod protocols;
+mod seat;
 #[doc(hidden)] pub mod state;
 
 #[doc(hidden)] pub use state::{OutsidePixelSource, OutputGlobal, ReleasedOutputs};
@@ -74,10 +78,16 @@ fn mark_display_dead_pool(display: usize) {
     #[doc(hidden)] pub compositor: WlCompositor,
     #[doc(hidden)] pub drain_tracker: DrainTracker,
     #[doc(hidden)] pub globals_dirty: AtomicBool,
+    #[doc(hidden)] pub seat_dirty: AtomicBool,
+    #[doc(hidden)] pub seat_registry_dirty: AtomicBool,
     #[doc(hidden)] pub fatal: AtomicBool,
     #[doc(hidden)] pub released_outputs: Arc<ReleasedOutputs>,
     #[doc(hidden)] pub session_lock: Arc<crate::platform::session_lock::SharedSessionLock>,
+    #[doc(hidden)] pub seat_qh: QueueHandle<SeatRouterState>,
+    /// Shared globals queue and registry. Lock order: `inner` -> `seats` (never `seats` -> `inner`).
     #[doc(hidden)] pub inner: Mutex<GlobalsInner>,
+    /// Shared per-display `wl_seat` router (leaf lock).
+    #[doc(hidden)] pub seats: Mutex<SeatRouter>,
 }
 
 /// Keeps a display connection's shared globals (layer-shell and backdrop blur) alive across
@@ -170,11 +180,14 @@ impl SharedGlobals {
             queue.flush().ok();
             return None;
         };
+        let seat_queue = conn.new_event_queue::<SeatRouterState>();
+        let seat_qh = seat_queue.handle();
         let released_outputs = Arc::new(ReleasedOutputs::default());
         let session_lock = Arc::new(crate::platform::session_lock::SharedSessionLock::default());
         let state = GlobalsState {
             released_outputs: released_outputs.clone(),
             session_lock: session_lock.clone(),
+            seat_qh: Some(seat_qh.clone()),
             ..GlobalsState::default()
         };
         let display_ptr = display.display.as_ptr() as usize;
@@ -186,14 +199,18 @@ impl SharedGlobals {
             compositor,
             drain_tracker: DrainTracker::new(),
             globals_dirty: AtomicBool::new(true),
+            seat_dirty: AtomicBool::new(false),
+            seat_registry_dirty: AtomicBool::new(false),
             fatal: AtomicBool::new(false),
             released_outputs,
             session_lock,
+            seat_qh,
             inner: Mutex::new(GlobalsInner {
                 globals: Some(globals),
                 queue,
                 state,
             }),
+            seats: Mutex::new(SeatRouter::new(seat_queue)),
         })
     }
 
@@ -280,8 +297,13 @@ impl SharedGlobals {
 
     fn mark_blur_dead(&self, state: &mut GlobalsState) {
         self.fatal.store(true, Ordering::Release);
-        if state.ext_blur_capable || state.kde_blur.is_some() {
+        #[cfg(feature = "kde-blur")]
+        let had_kde = state.kde_blur.is_some();
+        #[cfg(not(feature = "kde-blur"))]
+        let had_kde = false;
+        if state.ext_blur_capable || had_kde {
             state.ext_blur_capable = false;
+            #[cfg(feature = "kde-blur")]
             if let Some((_, kde)) = state.kde_blur.take() {
                 self.conn.backend().destroy_object(&kde.id()).ok();
             }
@@ -293,25 +315,78 @@ impl SharedGlobals {
         if self.is_dead() {
             return CompositorProtocol::None;
         }
-        choose_protocol(state.ext_blur.is_some(), state.ext_blur_capable, state.kde_blur.is_some())
+        #[cfg(feature = "kde-blur")]
+        let has_kde = state.kde_blur.is_some();
+        #[cfg(not(feature = "kde-blur"))]
+        let has_kde = false;
+        choose_protocol(state.ext_blur.is_some(), state.ext_blur_capable, has_kde)
     }
 
     /// Moves any events waiting in the shared libwayland C queue into their target Rust
     /// `EventQueue`s and bumps the drain generation without running `GlobalsState` destructors
     /// yet, so a surface's own `wl_surface.enter` / `wl_surface.leave` events from the same read
     /// dispatch while bound `WlOutput` `ObjectData` is still live.
-    #[doc(hidden)] pub fn move_inner_queue(&self) -> Result<usize, WaylandError> {
-        let moved = self.conn.backend().dispatch_inner_queue()?;
+    fn note_inner_moved(&self, moved: usize) {
         if moved > 0 {
             self.globals_dirty.store(true, Ordering::Release);
+            self.seat_dirty.store(true, Ordering::Release);
+            self.drain_tracker.note_inner_drain(moved);
         }
-        self.drain_tracker.note_inner_drain(moved);
+    }
+
+    #[doc(hidden)] pub fn move_inner_queue(&self) -> Result<usize, WaylandError> {
+        let moved = self.conn.backend().dispatch_inner_queue()?;
+        self.note_inner_moved(moved);
         Ok(moved)
+    }
+
+    /// True when the shared libwayland C queue was moved into peer queues and `SeatRouter` has
+    /// not yet drained its own `EventQueue` since then.
+    #[doc(hidden)] pub fn seat_queue_dirty(&self) -> bool {
+        self.seat_dirty.load(Ordering::Acquire)
+    }
+
+    /// Moves events from the shared libwayland C queue into every peer Rust `EventQueue` (marking
+    /// `globals_dirty`, `seat_dirty`, and advancing `DrainTracker` whenever any event moved) and
+    /// then dispatches `queue` once without dropping queued events on a backend error.
+    #[doc(hidden)] pub fn dispatch_peer_pending<S>(
+        &self,
+        queue: &mut rune_wayland::EventQueue<S>,
+        state: &mut S,
+    ) -> Result<usize, rune_wayland::DispatchError> {
+        let (moved, res) = queue.dispatch_pending_with_moved(state);
+        self.note_inner_moved(moved);
+        res
+    }
+
+    /// Moves events from the shared libwayland C queue into peer queues (updating dirty flags and
+    /// `DrainTracker` only for newly moved C-queue events) and drains all pending events from `queue`.
+    #[doc(hidden)] pub fn drain_peer_queue<S>(
+        &self,
+        queue: &mut rune_wayland::EventQueue<S>,
+        state: &mut S,
+    ) -> bool {
+        loop {
+            let (moved, res) = queue.dispatch_pending_with_moved(state);
+            self.note_inner_moved(moved);
+            match res {
+                Ok(_) => return true,
+                Err(rune_wayland::DispatchError::BadMessage { .. }) => {}
+                Err(_) => return false,
+            }
+        }
     }
 
     fn finish_globals_drain(&self, inner: &mut GlobalsInner) {
         self.globals_dirty.store(false, Ordering::Release);
         let res = drain_queue(&mut inner.queue, &mut inner.state);
+        if res.moved > 0 {
+            self.seat_dirty.store(true, Ordering::Release);
+            self.drain_tracker.note_inner_drain(res.moved);
+        }
+        if !inner.state.pending_seat_events.is_empty() {
+            self.seat_registry_dirty.store(true, Ordering::Release);
+        }
         if res.any {
             inner.queue.flush().ok();
         }
@@ -320,15 +395,38 @@ impl SharedGlobals {
         }
     }
 
+    /// Drains any pending `wl_seat` / seat-manager registry events into `SeatRouter` in FIFO order.
+    #[doc(hidden)] pub fn sync_seat_registry(&self) {
+        if !self.seat_registry_dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let mut serials = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pending = std::mem::take(&mut inner.state.pending_seat_events);
+            self.seat_registry_dirty.store(false, Ordering::Release);
+            if pending.is_empty() {
+                return;
+            }
+            if self.is_dead() {
+                seat_router::forget_dead_registry_events(pending);
+                return;
+            }
+            let mut router = self.seats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            router.apply_registry_events(&self.conn, pending, &mut serials);
+        }
+        seat_router::flush_serial_events(self.display, serials);
+    }
+
     /// Drains any pending registry, `wl_output`, or blur-capability events on the shared globals
     /// queue and flushes any binds or releases they queued. Fast-paths with one atomic load when
     /// no inner-queue events have moved since the last globals drain.
     #[doc(hidden)] pub fn flush_globals_queue(&self) {
-        if !self.globals_dirty.load(Ordering::Acquire) {
-            return;
+        if self.globals_dirty.load(Ordering::Acquire) {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.finish_globals_drain(&mut guard);
         }
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.finish_globals_drain(&mut guard);
+        self.sync_seat_registry();
     }
 
     /// Moves any events waiting in the shared libwayland queue into their target Rust
@@ -341,12 +439,13 @@ impl SharedGlobals {
         {
             self.finish_globals_drain(&mut guard);
         }
+        self.sync_seat_registry();
         Ok(moved)
     }
 
     fn drain_globals_queue(&self, inner: &mut GlobalsInner) {
         match self.conn.backend().dispatch_inner_queue() {
-            Ok(moved) => self.drain_tracker.note_inner_drain(moved),
+            Ok(moved) => self.note_inner_moved(moved),
             Err(_) => self.mark_blur_dead(&mut inner.state),
         }
         self.finish_globals_drain(inner);
@@ -408,10 +507,13 @@ impl SharedGlobals {
                 .iter()
                 .find(|g| g.interface == "ext_background_effect_manager_v1" && g.version >= 1)
                 .map(|g| g.name);
+            #[cfg(feature = "kde-blur")]
             let kde = list
                 .iter()
                 .find(|g| g.interface == "org_kde_kwin_blur_manager" && g.version >= 1)
                 .map(|g| g.name);
+            #[cfg(not(feature = "kde-blur"))]
+            let kde: Option<u32> = None;
             (ext, kde)
         });
         let qh = inner.queue.handle();
@@ -426,19 +528,28 @@ impl SharedGlobals {
             // Rust queues too, so bump the drain tracker so sibling queues still report pending.
             let ok = inner.queue.roundtrip(&mut inner.state).is_ok();
             self.drain_tracker.note_inner_drain(1);
+            self.seat_dirty.store(true, Ordering::Release);
+            if !inner.state.pending_seat_events.is_empty() {
+                self.seat_registry_dirty.store(true, Ordering::Release);
+            }
             self.globals_dirty.store(false, Ordering::Release);
             if !ok || self.is_dead() {
                 self.mark_blur_dead(&mut inner.state);
             } else {
                 inner.queue.flush().ok();
             }
-        } else if let Some(name) = kde_global {
-            // Fall back to legacy KWin blur only when `ext_background_effect_manager_v1` is absent.
-            let manager = globals
-                .registry()
-                .bind::<OrgKdeKwinBlurManager, _, _>(name, 1, &qh, ());
-            inner.state.kde_blur = Some((name, manager));
-            inner.queue.flush().ok();
+        } else {
+            #[cfg(feature = "kde-blur")]
+            if let Some(name) = kde_global {
+                // Fall back to legacy KWin blur only when `ext_background_effect_manager_v1` is absent.
+                let manager = globals
+                    .registry()
+                    .bind::<OrgKdeKwinBlurManager, _, _>(name, 1, &qh, ());
+                inner.state.kde_blur = Some((name, manager));
+                inner.queue.flush().ok();
+            }
+            #[cfg(not(feature = "kde-blur"))]
+            let _ = kde_global;
         }
         inner.state.blur_capability_gen
     }
@@ -489,6 +600,7 @@ impl SharedGlobals {
         Some(manager.get_background_effect(surface, &inner.queue.handle(), ()))
     }
 
+    #[cfg(feature = "kde-blur")]
     #[doc(hidden)] pub fn kde_create_blur(&self, surface: &WlSurface) -> Option<OrgKdeKwinBlur> {
         if self.is_dead() {
             return None;
@@ -498,6 +610,7 @@ impl SharedGlobals {
         Some(manager.create(surface, &inner.queue.handle(), ()))
     }
 
+    #[cfg(feature = "kde-blur")]
     #[doc(hidden)] pub fn kde_unset_blur(&self, surface: &WlSurface) {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, manager)) = inner.state.kde_blur.as_ref() {
@@ -526,6 +639,7 @@ fn is_connection_dead(fatal: &AtomicBool, conn: &Connection) -> bool {
 
 fn forget_dead_proxies(conn: &Connection, inner: &mut GlobalsInner) {
     std::mem::forget(inner.state.ext_blur.take());
+    #[cfg(feature = "kde-blur")]
     std::mem::forget(inner.state.kde_blur.take());
     std::mem::forget(inner.state.kde_appmenu.take());
     std::mem::forget(inner.state.text_input_manager.take());
@@ -554,7 +668,10 @@ impl Drop for SharedGlobals {
         pool().release(self.display, self);
         let dead = self.is_dead();
         let inner = self.inner.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seats = self.seats.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         if dead {
+            seat_router::forget_dead_registry_events(std::mem::take(&mut inner.state.pending_seat_events));
+            seats.forget_dead();
             forget_dead_proxies(&self.conn, inner);
             return;
         }
@@ -563,13 +680,21 @@ impl Drop for SharedGlobals {
             || is_connection_dead(&self.fatal, &self.conn)
         {
             self.fatal.store(true, Ordering::Release);
+            seat_router::forget_dead_registry_events(std::mem::take(&mut inner.state.pending_seat_events));
+            seats.forget_dead();
             forget_dead_proxies(&self.conn, inner);
             return;
         }
+        let pending = std::mem::take(&mut inner.state.pending_seat_events);
+        let mut serials = Vec::new();
+        seats.apply_registry_events(&self.conn, pending, &mut serials);
+        seats.release_all(&self.conn);
+        seat_router::flush_serial_events(self.display, serials);
         let backend = self.conn.backend();
         if let Some((_, ext)) = inner.state.ext_blur.take() {
             ext.destroy();
         }
+        #[cfg(feature = "kde-blur")]
         if let Some((_, kde)) = inner.state.kde_blur.take() {
             backend.destroy_object(&kde.id()).ok();
         }

@@ -244,6 +244,7 @@ use super::{HeadlessLoop, HostedWindow, OutputSink, ShutteredFrameCtx};
                 None => {
                     {
                         let _upload = StageGuard::enter(FrameStage::Upload);
+                        crate::frame::encoded::begin_sampled_surfaces(&state.reports, &mut g.renderer);
                         prepare_gpu_resources(&mut g.renderer, &g.gpu, win.app.rt_mut(), (wp, hp), false);
                     }
                     let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
@@ -287,10 +288,12 @@ use super::{HeadlessLoop, HostedWindow, OutputSink, ShutteredFrameCtx};
                 let ort = ov.frame(sub_t, sub_dt, rt.effective_color_scheme().surface_dark(rt.backdrop_dark(), dark));
                 if !ort.instances.is_empty() {
                     ui.set_fade_stops(ort.fade_stops());
+                    ui.set_dither(ort.dither());
                     ui.set_element_shaders(ort.element_shaders());
                     ui.set_layer_masks(ort.layer_masks());
                     ui.set_layer_motion_blurs(ort.layer_motion_blurs());
                     ui.set_layer_drop_shadows(ort.layer_drop_shadows());
+                    ui.set_layer_render_effects(ort.layer_render_effects());
                     ui.set_backdrop_filters(ort.backdrop_filters());
                     ui.set_effect_backdrops(ort.effect_backdrops());
                     ui.prepare_ui(&g.gpu.device, &g.gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
@@ -355,11 +358,11 @@ use super::{HeadlessLoop, HostedWindow, OutputSink, ShutteredFrameCtx};
             }
             let submission = g.renderer.submit(&g.gpu.queue, encoder);
             g.in_flight.push(submission);
+            encoded_stamp = crate::frame::encoded::stamp_encoded_merged(&mut state.reports, &g.renderer);
         }
         #[cfg(any(test, feature = "test-hooks"))]
         crate::tooling::headless::run_pool::note_headless_raster_frame();
         state.target_rendered_frame = Some(ctx.k);
-        encoded_stamp = state.reports.stamp();
         if let Some(batch) = capture_batch {
             let g = state.gpu.as_ref().expect("shuttered capture requires GPU resources");
             for (id, res) in batch.finish_blocking(&g.gpu.device) {

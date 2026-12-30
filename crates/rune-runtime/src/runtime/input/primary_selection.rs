@@ -30,6 +30,9 @@ enum Offer {
     /// An app's own selection (`Tx::offer_primary_selection`).
     #[cfg_attr(not(any(target_os = "linux", any(test, feature = "test-helpers"))), allow(dead_code))]
     App(PrimaryProvider),
+    /// An app's own multi-MIME offer (`Tx::offer_primary_selection_formats`).
+    #[cfg_attr(not(any(target_os = "linux", any(test, feature = "test-helpers"))), allow(dead_code))]
+    Formats(rune_transfer::ClipboardOffer),
 }
 
 /// What the runtime asks of the primary selection, for the clipboard's flush to take.
@@ -44,6 +47,8 @@ enum Offer {
     offer: Offer,
     /// Take the selection: the flush claims it from the backend, without the text.
     #[doc(hidden)] pub claim: bool,
+    /// Pending multi-MIME offer for the flush to publish to `PRIMARY`.
+    #[doc(hidden)] pub pending_offer: Option<rune_transfer::ClipboardOffer>,
     /// The backend's source for our claim, which a request for its text names.
     #[doc(hidden)] pub source: Option<u64>,
     /// The text was asked for: the host builds it (`serve_primary`).
@@ -72,6 +77,7 @@ impl RuntimeCore {
         self.edit.primary.claimed = None;
         self.edit.primary.source = None;
         self.edit.primary.claim = false;
+        if let Some(prev) = self.edit.primary.pending_offer.take() { prev.fire_lost(); }
         self.edit.primary.wanted = false;
         self.edit.primary.served = None;
     }
@@ -83,6 +89,7 @@ impl RuntimeCore {
         if !std::mem::take(&mut self.edit.primary.pending) { return; }
         let Some((key, offer)) = self.primary_offer(app) else { return };
         if self.edit.primary.claimed == Some(key) { return; }
+        if let Some(prev) = self.edit.primary.pending_offer.take() { prev.fire_lost(); }
         self.edit.primary.claimed = Some(key);
         self.edit.primary.offer = offer;
         self.edit.primary.claim = true;
@@ -118,9 +125,26 @@ impl RuntimeCore {
     /// selection does.
     #[cfg_attr(not(any(target_os = "linux", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn offer_primary(&mut self, app: &mut dyn AppDriver, provider: PrimaryProvider) {
+        if let Some(prev) = self.edit.primary.pending_offer.take() { prev.fire_lost(); }
         self.edit.primary.claimed = self.primary_offer(app).map(|(key, _)| key);
         self.edit.primary.offer = Offer::App(provider);
         self.edit.primary.claim = true;
+    }
+
+    /// Claims the primary selection for a multi-MIME `ClipboardOffer` without touching `CLIPBOARD`.
+    #[cfg_attr(not(any(target_os = "linux", any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub fn offer_primary_formats(&mut self, app: &mut dyn AppDriver, offer: rune_transfer::ClipboardOffer) {
+        if let Some(prev) = self.edit.primary.pending_offer.take() { prev.fire_lost(); }
+        if offer.is_empty() {
+            offer.fire_lost();
+            return;
+        }
+        self.edit.primary.claimed = self.primary_offer(app).map(|(key, _)| key);
+        self.edit.primary.offer = Offer::Formats(offer.clone());
+        self.edit.primary.pending_offer = Some(offer);
+        self.edit.primary.claim = false;
+        self.edit.primary.wanted = false;
+        self.edit.primary.served = None;
     }
 
     /// Whether this runtime currently holds an active in-process primary selection (either an
@@ -139,7 +163,7 @@ impl RuntimeCore {
         if self.edit.primary.source.is_some() {
             return true;
         }
-        self.edit.primary.claim || self.edit.primary.wanted || self.edit.primary.served.is_some()
+        self.edit.primary.claim || self.edit.primary.pending_offer.is_some() || self.edit.primary.wanted || self.edit.primary.served.is_some()
     }
 
     /// Evaluates this runtime's currently offered primary selection text without touching the OS
@@ -153,6 +177,7 @@ impl RuntimeCore {
             Offer::Text(text) => Some(text.to_string()),
             Offer::Selection => self.primary_selectable_text(app),
             Offer::App(provider) => provider.text(app.states()),
+            Offer::Formats(offer) => offer.resolve_text(),
         };
         text.filter(|t| !t.is_empty())
     }
@@ -176,6 +201,7 @@ impl RuntimeCore {
             // The selection, though focus has moved since (a middle click into a field).
             Offer::Selection => self.primary_selectable_text(app),
             Offer::App(provider) => provider.text(app.states()),
+            Offer::Formats(offer) => offer.resolve_text(),
         };
         self.edit.primary.served = Some(text.unwrap_or_default());
     }
@@ -183,7 +209,7 @@ impl RuntimeCore {
     /// Whether the focus is in, or under, a secure element.
     fn primary_focus_secure(&self) -> bool {
         self.focused_index().is_some_and(|i| {
-            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| self.tree.nodes[k].is_secure())
+            std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).any(|k| self.tree.node(k).is_secure())
         })
     }
 
@@ -202,7 +228,7 @@ impl RuntimeCore {
                 None => input.edit.range(),
             };
             if a == b { return None; }
-            let path = self.focused_index().map(|i| self.tree.nodes[i].path.as_str());
+            let path = self.focused_index().map(|i| self.tree.node(i).path.as_str());
             return Some(hasher.hash_one(("field", path, a, b)));
         }
         let s = self.edit.selectable.phase.selection()?;
@@ -257,15 +283,15 @@ impl RuntimeCore {
             .filter(|&i| self.allowed(i) && !self.subtree_exiting(i))
             .and_then(|i| self.textbox_input(i))
         else { return false };
-        let blocked = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
-            let n = &self.tree.nodes[k];
+        let blocked = std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).any(|k| {
+            let n = self.tree.node(k);
             n.is_secure() || n.a11y.disabled || n.a11y.more.as_ref().is_some_and(|m| m.read_only())
         });
         if blocked { return false; }
-        let takes = self.tree.nodes[i].input.as_ref().is_some_and(|input| input.access.is_some());
+        let takes = self.tree.node(i).input.as_ref().is_some_and(|input| input.access.is_some());
         if !takes { return false; }
         self.place_caret(i, x, y);
-        self.edit.primary.paste = Some(self.tree.nodes[i].path.to_string());
+        self.edit.primary.paste = Some(self.tree.node(i).path.to_string());
         true
     }
 }

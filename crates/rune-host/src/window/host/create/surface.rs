@@ -16,15 +16,16 @@ impl Host {
     /// strikes, evicts `gpu_pool` when unshared or lost, invalidates text and image GPU residency
     /// for lazy re-upload on restore, and triggers `maybe_trim_heap()`.
     #[doc(hidden)] pub fn release_live_gpu(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
+        self.reset_hidden_surface();
         if let Some(w) = self.win.as_mut() {
             w.stop_pacing();
             // The old surface goes before the device that made it and before any replacement: a
             // DX12 surface takes the window's one DirectComposition target
             // (`Dx12SwapchainKind::DxgiFromVisual`), so a replacement can only configure once the
             // old swapchain has let go of it.
+            w.reset_wayland_hdr10(self.app.rt_mut());
             w.alpha = None;
             w.corners = None;
             w.presented = None;
@@ -56,9 +57,12 @@ impl Host {
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         if let Some(w) = self.win.as_mut() {
             #[cfg(target_os = "windows")]
-            w.native.dxgi_present.reset();
+            {
+                w.wait_present_worker();
+                w.native.dxgi_present.reset();
+            }
             #[cfg(target_os = "macos")]
-            w.native.slot_wake.detach_surface(w.surface.as_ref());
+            { w.native.slot_wake.detach_surface(w.surface.as_ref()); w.native.present = None; }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             if let Some(wp) = w.native.wayland_present.as_mut() {
                 wp.reset();
@@ -69,15 +73,12 @@ impl Host {
         let mut discarded_after_presented = Vec::new();
         self.after_presented.on_surface_replaced(&mut discarded_after_presented);
         #[cfg(target_os = "macos")]
-        if !self.app.rt().has_pending_present_confirmations()
-            && let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.as_ref())
-        {
+        if let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.as_ref()) {
             log.clear_callbacks();
         }
         if !discarded_after_presented.is_empty() {
             self.deliver_window_after_presented(discarded_after_presented);
         }
-        if let Some(p) = self.app.rt_mut().paint.present.as_deref_mut() { p.notify_device_lost(); }
         if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         self.recover_wake.disconnect();
         // Release compositor and staging holds before inspecting `Arc::strong_count(&gpu)`.
@@ -136,9 +137,12 @@ impl Host {
 
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn reattach(&mut self, mode: crate::gpu::fallback::GpuMode) -> Result<(), ReattachError> {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
+        #[cfg(target_os = "windows")]
+        if let Some(err) = crate::render::surface_setup::windows_unavailable_backend_error() {
+            return Err(ReattachError::other(err.message));
+        }
         if self.is_terminal_gpu_policy() {
             return Err(ReattachError::other("terminal GPU loss policy refuses device replacement"));
         }
@@ -269,27 +273,46 @@ impl Host {
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
         let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, retain_large_damage, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
-        let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| {
+        let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
             let size = drawable_size(prev, raw_size, max_surface_dim(Some(gpu)));
-            let (config, ()) = configure_surface(
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            let mut wl_color = None;
+            let (config, launch_drawables) = configure_surface(
                 gpu, surface, size, &params, "the GPU adapter can't present to this window",
                 |config, translucent| {
+                    #[cfg(target_os = "macos")]
+                    let launch_drawables = LaunchDrawables::cap(config);
                     set_window_alpha(config, gpu, transparent, client_frame, translucent);
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+                    { wl_color = crate::window::surface::wayland_color::prepare_surface_color(&window, surface, &gpu.adapter, config); }
+                    #[cfg(target_os = "macos")]
+                    return Ok(launch_drawables);
+                    #[cfg(not(target_os = "macos"))]
                     Ok(())
                 },
                 || "the new GPU surface refused its configuration".to_owned(),
             )?;
             let renderer = build_renderer(gpu, &config, prewarmed, &params, false)?;
-            Ok((config, renderer))
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            crate::window::surface::wayland_color::finish_surface_color(&window, wl_color);
+            Ok((config, launch_drawables, renderer))
         };
+        #[cfg(target_os = "macos")]
+        let cpu_first = self.effective_cpu_first();
         let replaced: Result<_, ReattachError> = match mode {
-            crate::gpu::fallback::GpuMode::Hardware => match Gpu::for_surface_setup(
-                features,
-                transparent,
-                make_surface,
-                &setup_surface,
-            ) {
-                Ok((gpu, surface, (config, renderer))) => {
+            crate::gpu::fallback::GpuMode::Hardware => match {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::window::macos::with_intel_deferral(cpu_first, || {
+                        Gpu::for_surface_setup(features, transparent, make_surface, &setup_surface)
+                    })
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Gpu::for_surface_setup(features, transparent, make_surface, &setup_surface)
+                }
+            } {
+                Ok((gpu, surface, (config, launch_drawables, renderer))) => {
                     #[cfg(target_os = "windows")]
                     if should_fallback_reattach_to_warp_hwnd(
                         transparent,
@@ -312,10 +335,10 @@ impl Host {
                         )
                         .map_err(ReattachError::software_failure)
                     } else {
-                        Ok((gpu, surface, (config, renderer)))
+                        Ok((gpu, surface, (config, launch_drawables, renderer)))
                     }
                     #[cfg(not(target_os = "windows"))]
-                    Ok((gpu, surface, (config, renderer)))
+                    Ok((gpu, surface, (config, launch_drawables, renderer)))
                 }
                 Err(err) => {
                     #[cfg(target_os = "windows")]
@@ -355,13 +378,17 @@ impl Host {
                 }
             }
         };
-        let (gpu, surface, (config, mut renderer)) = match replaced {
+        let (gpu, surface, configured) = match replaced {
             Ok(parts) => parts,
             Err(err) => {
                 apply_reattach_failure_render_tier(self.app.rt_mut(), false);
                 return Err(err);
             }
         };
+        #[cfg(target_os = "macos")]
+        let (config, launch_drawables, mut renderer) = configured;
+        #[cfg(not(target_os = "macos"))]
+        let (config, (), mut renderer) = configured;
         if self.life.finished() || self.win.is_none() {
             drop((renderer, surface, gpu));
             #[cfg(target_os = "windows")]
@@ -426,7 +453,7 @@ impl Host {
         {
             w.native.present = present;
             w.native.prime.stop();
-            w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady;
+            w.native.launch_drawables = launch_drawables;
             w.native.demote_expose.clear();
             w.reset_launch_display();
             w.reset_present_drain();
@@ -434,6 +461,8 @@ impl Host {
             w.native.metal_alpha.reset();
             w.note_surface_configured();
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        Self::reset_wayland_under_alpha_on(w, transparent);
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
         let device_key = gpu.device_key().as_u64();
@@ -474,6 +503,7 @@ impl Host {
         }
         // The old surface goes first: a DX12 surface takes the visual's content, and the
         // committed tree keeps showing its last frame until the new one commits.
+        w.wait_present_worker();
         w.native.slot.reset();
         w.native.dxgi_present.reset();
         w.damage.reset();
@@ -522,6 +552,14 @@ impl Host {
     #[doc(hidden)] pub fn replace_lost_surface(&mut self) -> bool {
         if let Some(mode) = self.minimized_gpu.released_mode() {
             return self.restore_minimized_gpu(mode);
+        }
+        #[cfg(target_os = "macos")]
+        if self.hidden_surface.is_detached() {
+            match self.restore_hidden_surface_for_frame() {
+                super::super::hidden_surface::RestoreOutcome::Restored => return true,
+                super::super::hidden_surface::RestoreOutcome::Deferred => return false,
+                super::super::hidden_surface::RestoreOutcome::FallbackToRecovery => {}
+            }
         }
         let lost = self.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
         #[cfg(target_os = "windows")]
@@ -658,22 +696,12 @@ impl Host {
         }
     }
 
-    /// Gives up the window and the device and surface it drew with, as `hide` does for an app
-    /// that releases its GPU when closed: it leaves the screen as `hide` leaves it, stops input
-    /// and hides the native window (`stop_showing`, `wind_down`), then the window, device and
-    /// surface go. An app sees `window_error` and can `open` the window again.
+    /// Gives up a GPU surface that could not be recovered: on Windows, demotes eligible opaque
+    /// windows in place to `CpuPainter` (`GpuJob::Failed`) and schedules a redraw; otherwise
+    /// tears down the window, device, and surface, records `window_error`, and finishes
+    /// non-`keep_running` (and dynamic) hosts so they exit cleanly instead of lingering headless.
     #[doc(hidden)] pub fn give_up_surface(&mut self, reason: String) -> bool {
-        self.assert_no_live_frame_texture();
-        report_surface_give_up(self.app.rt().window_key(), &reason);
-        self.record_live_window_state();
-        self.stop_showing();
-        self.wind_down();
-        self.release_dropping_gpu();
-        self.app.rt_mut().set_render_tier(None);
-        self.sync_gpu_adapter_info(None);
-        self.idle = true;
-        self.shared.set_window_error(Some(reason));
-        false
+        self.give_up_surface_impl(reason)
     }
 }
 
@@ -744,7 +772,7 @@ impl ReattachError {
 #[doc(hidden)] pub use super::recovery::{
     apply_reattach_failure_render_tier, evict_stale_gpu_pool, install_gpu,
 };
-use super::recovery::{report_software_fallback, report_surface_give_up, report_surface_replace_retry};
+use super::recovery::{report_software_fallback, report_surface_replace_retry};
 
 /// Sets the alpha mode a window's surface takes, given the translucent mode the surface offers:
 /// `alpha_mode` for a transparent window or one with a client-side frame; on Windows, an opaque

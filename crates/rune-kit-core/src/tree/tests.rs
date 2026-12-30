@@ -261,9 +261,9 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     assert!(thumb.rect[3] >= 20.0 && bar.opacity > 0.5, "thumb={:?} opacity={}", thumb.rect, bar.opacity);
     assert!(bar.rect[0] > 200.0, "LTR bar sits on the right edge: {:?}", bar.rect);
 
-    // Drain Frame-1 budgeted virtual overscan fills before measuring zero-commit scrolling.
-    for _ in 0..20 {
-        if !rt.frame(1.0 / 60.0) {
+    // Drain budgeted virtual overscan fills and pending idle-tail wakes before measuring commits.
+    for _ in 0..60 {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -943,4 +943,33 @@ fn unrelated_sibling_update_skips_full_key_scan_while_reconciling_order_and_repl
     rt.frame(1.0 / 60.0);
     assert_eq!(live_row(&rt, "n0000").and_then(|e| e.label).as_deref(), Some("New 0000"));
     assert!(live_row(&rt, "r0239").is_none(), "replaced model rows must unmount");
+}
+
+#[test]
+fn tree_rename_label_customizes_inline_editor_accessible_name() {
+    struct LabelApp {
+        files: TreeModel<String>,
+        custom: bool,
+    }
+    fn view(s: &LabelApp, _: &mut Cx<LabelApp>) -> El {
+        let k = Kit::neutral(false);
+        let mut tree = Tree::new(|a: &LabelApp| &a.files, |a: &mut LabelApp| &mut a.files, owned_label)
+            .on_rename(|_, _, _, _| {});
+        if s.custom {
+            tree = tree.rename_label(|label| format!("Rinomina {label}"));
+        }
+        col().size(260.0, 120.0).child(tree.build(s, &k).h(120.0))
+    }
+    let mut files = TreeModel::new().key("files");
+    files.insert(None, "biology", "Biologia".to_owned());
+    assert!(files.begin_edit("biology", "Biologia"));
+    let mut rt = Runtime::new(LabelApp { files, custom: false }, view, (260.0, 120.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.elements().into_iter().any(|e| !e.exiting && e.label.as_deref() == Some("Rename Biologia")));
+
+    rt.update(|s, _| s.custom = true);
+    rt.frame(1.0 / 60.0);
+    let els = rt.elements();
+    assert!(els.iter().any(|e| !e.exiting && e.label.as_deref() == Some("Rinomina Biologia")));
+    assert!(!els.iter().any(|e| !e.exiting && e.label.as_deref() == Some("Rename Biologia")));
 }

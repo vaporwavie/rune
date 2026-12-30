@@ -29,7 +29,7 @@ pub use watch::DisplayEvent;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub use watch::{ActiveSpaceWatch, DisplayWatch};
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// The native windows made on this thread, to read monitors from.
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     static WINDOWS: RefCell<Vec<Weak<Window>>> = const { RefCell::new(Vec::new()) };
@@ -413,13 +413,17 @@ fn display_from_monitor_id(
     source
         .monitors()
         .into_iter()
-        .map(|m| {
+        .filter_map(|m| {
             let id = crate::DisplayId::from_monitor(m.clone(), true);
             let raw = match id.native_id() {
-                Some(crate::NativeDisplayId::Wayland(output_id)) => wayland_outputs.get(&output_id),
+                // Skip outputs that have not received their first `wl_output.done` yet; the
+                // subsequent `done` bumps `outputs_generation` and triggers the next read.
+                Some(crate::NativeDisplayId::Wayland(output_id)) => {
+                    Some(wayland_outputs.get(&output_id)?)
+                }
                 _ => None,
             };
-            display_from_monitor_id(m, id, primary.as_ref(), raw)
+            Some(display_from_monitor_id(m, id, primary.as_ref(), raw))
         })
         .collect()
 }

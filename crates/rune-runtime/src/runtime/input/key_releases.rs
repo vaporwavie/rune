@@ -330,7 +330,7 @@ impl RuntimeCore {
         let focused = (!ime_consumed && !repeat && logical.is_some())
             .then(|| self.kbd.focus.path().and_then(|p| self.live_index(p)))
             .flatten();
-        let nodes = &self.tree.nodes;
+        let tree = &self.tree;
         let kbd = &mut self.kbd;
         let focus = &kbd.focus;
         let modal_scope = &kbd.modal_scope;
@@ -347,13 +347,13 @@ impl RuntimeCore {
                         .layers
                         .iter()
                         .filter_map(|l| {
-                            let path = nodes.get(l.index)?.path.clone();
+                            let path = tree.get_node(l.index)?.path.clone();
                             let confined = l.host.is_none()
                                 || focused.is_some_and(|f| l.own.get(f).copied().unwrap_or(false));
                             let blocked_host = (!confined)
                                 .then(|| {
                                     l.host
-                                        .and_then(|h| nodes.get(h).map(|n| n.path.to_string()))
+                                        .and_then(|h| tree.get_node(h).map(|n| n.path.to_string()))
                                 })
                                 .flatten();
                             Some(PressModal {
@@ -371,7 +371,7 @@ impl RuntimeCore {
     /// Whether node `i` is outside `El::inert` and was not blocked by any modal layer already
     /// active when the held key went down.
     fn allowed_at_press(&self, i: usize, press_modals: &[PressModal]) -> bool {
-        if self.tree.nodes.get(i).is_none_or(|n| n.inert()) {
+        if self.tree.get_node(i).is_none_or(|n| n.inert()) {
             return false;
         }
         if self.modal_member(i) {
@@ -383,8 +383,7 @@ impl RuntimeCore {
         press_modals.iter().all(|pm| {
             let layer = scope.layers.iter().find(|l| {
                 self.tree
-                    .nodes
-                    .get(l.index)
+                    .get_node(l.index)
                     .is_some_and(|n| n.path == pm.path)
             });
             let in_subtree = |root: usize| self.node_holds(root, i);
@@ -393,7 +392,7 @@ impl RuntimeCore {
                     l.own.get(i).copied().unwrap_or(false)
                 } else if let Some(m) = self.live_index(&pm.path) {
                     // Underlying modal shadowed by a newer stacked modal: remain inside `m`.
-                    self.tree.nodes[m]
+                    self.tree.node(m)
                         .handlers
                         .get()
                         .is_some_and(|h| h.modal.is_some())
@@ -406,7 +405,7 @@ impl RuntimeCore {
                     .as_ref()
                     .is_some_and(|hn| hn.get(i).copied().unwrap_or(false))
             } else if let Some(m) = self.live_index(&pm.path)
-                && self.tree.nodes[m]
+                && self.tree.node(m)
                     .handlers
                     .get()
                     .is_some_and(|h| h.modal.is_some())
@@ -460,29 +459,39 @@ impl RuntimeCore {
             Some((focus, modals)) => (focus, Some(modals)),
             None => (None, None),
         };
+        let mounted_focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
+        let virtual_focus_host = mounted_focused
+            .is_none()
+            .then(|| self.active_virtual_focus_host())
+            .flatten();
+        let has_virtual_focus = mounted_focused.is_none() && self.active_virtual_focus().is_some();
         let pressed = pressed_path.as_deref().and_then(|p| {
-            self.live_index(p).or_else(|| {
-                let modals = press_modals
-                    .as_deref()
-                    .filter(|_| self.kbd.modal_scope.is_some())?;
-                std::iter::successors(p.rsplit_once('/').map(|(h, _)| h), |s| {
-                    s.rsplit_once('/').map(|(h, _)| h)
+            self.live_index(p)
+                .or_else(|| {
+                    virtual_focus_host
+                        .filter(|_| self.active_virtual_focus().is_some_and(|vf| vf.path == p))
                 })
-                .find_map(|anc| {
-                    self.live_index(anc)
-                        .filter(|&i| self.allowed_at_press(i, modals))
+                .or_else(|| {
+                    let modals = press_modals
+                        .as_deref()
+                        .filter(|_| self.kbd.modal_scope.is_some())?;
+                    std::iter::successors(p.rsplit_once('/').map(|(h, _)| h), |s| {
+                        s.rsplit_once('/').map(|(h, _)| h)
+                    })
+                    .find_map(|anc| {
+                        self.live_index(anc)
+                            .filter(|&i| self.allowed_at_press(i, modals))
+                    })
                 })
-            })
         });
-        let focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
+        let focused = mounted_focused.or(virtual_focus_host);
         let secure = [pressed, focused].into_iter().flatten().any(|i| {
-            self.tree.nodes[i]
+            self.tree.node(i)
                 .input
                 .as_ref()
                 .is_some_and(|input| input.edit.is_secure())
-        });
-        let is_space_release = ev.key == crate::Key::Text(" ".into())
-            || tx.physical_key == Some(PhysicalKeyCode::Space);
+        }) || self.virtual_focus_is_secure();
+        let is_space_release = self.kbd.armed_space.matches_release(&ev.key, tx.physical_key);
         if app.has_on_key_up_capture()
             && !app.playground_typing()
             && Tx::took(app.on_key_up_capture(ev, tx), tx)
@@ -509,7 +518,7 @@ impl RuntimeCore {
             return true;
         }
         let mut chain = Vec::new();
-        for i in focus::ancestor_indices(&self.tree.nodes, pressed) {
+        for i in focus::ancestor_indices(&self.tree, pressed) {
             let allowed = match press_modals.as_deref() {
                 Some(modals) => self.allowed_at_press(i, modals),
                 None => self.allowed(i),
@@ -521,7 +530,7 @@ impl RuntimeCore {
                 chain.push(i);
             }
         }
-        for i in focus::ancestor_indices(&self.tree.nodes, focused) {
+        for i in focus::ancestor_indices(&self.tree, focused) {
             if !self.allowed(i) || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) {
                 break;
             }
@@ -532,16 +541,17 @@ impl RuntimeCore {
         // Nothing is focused, or focus rests on the open modal itself (where it lands on open):
         // every element that hears releases is offered this one, the deepest first, confined to
         // the modal, not only a handler on the root.
-        let at_rest = chain.is_empty()
-            || (focused.is_some_and(|f| self.is_active_modal(f))
-                && pressed.is_none_or(|p| Some(p) == focused));
+        let at_rest = !has_virtual_focus
+            && (chain.is_empty()
+                || (mounted_focused.is_some_and(|f| self.is_active_modal(f))
+                    && pressed.is_none_or(|p| Some(p) == mounted_focused)));
         if at_rest {
             let prefix_len = chain.len();
             let push_if = |chain: &mut Vec<usize>, i: usize| {
                 if !chain[..prefix_len].contains(&i)
                     && self.allowed(i)
                     && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
-                    && self.tree.nodes[i].focus.key_up.is_some()
+                    && self.tree.node(i).focus.key_up.is_some()
                 {
                     chain.push(i);
                 }
@@ -553,14 +563,14 @@ impl RuntimeCore {
                     }
                 }
                 None => {
-                    for i in (0..self.tree.nodes.len()).rev() {
+                    for (i, _) in self.tree.walk_nodes_rev() {
                         push_if(&mut chain, i);
                     }
                 }
             }
         } else if pressed.is_some() && focused.is_some() && pressed != focused {
             // Keep shared ancestors (such as the root) after both focused elements.
-            let shared: Vec<usize> = focus::ancestor_indices(&self.tree.nodes, focused).collect();
+            let shared: Vec<usize> = focus::ancestor_indices(&self.tree, focused).collect();
             rune_core::sort::sort_by_u64_key_stable(&mut chain, |i| {
                 shared.iter().position(|s| s == i).map_or(0, |p| p + 1) as u64
             });
@@ -577,7 +587,7 @@ impl RuntimeCore {
                     && !self.allowed(i)
                     && self.allowed_at_press(i, modals)
                     && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
-                    && self.tree.nodes[i].focus.key_up.is_some()
+                    && self.tree.node(i).focus.key_up.is_some()
                 {
                     chain.push(i);
                 }
@@ -589,14 +599,14 @@ impl RuntimeCore {
                     }
                 }
                 None => {
-                    for i in (0..self.tree.nodes.len()).rev() {
+                    for (i, _) in self.tree.walk_nodes_rev() {
                         push_if(&mut chain, i);
                     }
                 }
             }
         }
         for i in chain {
-            if let Some(f) = self.tree.nodes[i].focus.key_up.clone()
+            if let Some(f) = self.tree.node(i).focus.key_up.clone()
                 && Tx::took(f(app.states(), ev, tx), tx)
             {
                 if self.is_node_local_only(i) {
@@ -643,35 +653,62 @@ impl RuntimeCore {
         ev: &KeyEvent,
     ) -> bool {
         let focus_machine::ArmedSpace::Held {
+            key,
             node,
+            path,
             link_index,
             on_pressing_change,
             delivered,
+            long_press_due,
+            space_release,
         } = std::mem::take(&mut self.kbd.armed_space)
         else {
             return false;
         };
         self.pointer.hover_dirty = true;
         tx.by_keys = true;
+        let is_space_release = key == focus_machine::ArmedKey::Space && space_release;
         let target = self.focused_index().filter(|&i| {
-            self.tree.nodes[i].id == node
+            self.armed_space_matches_mounted(node, path.as_deref(), i)
                 && self.focused_link_index_on(i) == link_index
-                && self.tree.nodes[i].input.is_none()
+                && self.tree.node(i).input.is_none()
                 && self.allowed(i)
                 && self.can_focus(i)
                 && !self.node_disabled(i)
                 && !self.subtree_exiting(i)
-                && self.space_activates_on_release(i)
+                && ((is_space_release && self.space_activates_on_release(i))
+                    || long_press_due.is_some())
         });
+        let virtual_target = (target.is_none() && link_index.is_none() && is_space_release && long_press_due.is_none())
+            .then(|| {
+                let vl = self.reachable_virtual_focus_host()?;
+                let vf = self.active_virtual_focus()?;
+                if !self.armed_space_matches_virtual(node, path.as_deref(), vf)
+                    || vf.aria_disabled
+                    || self.node_disabled(vl)
+                    || !self.virtual_space_activates_on_release(vf)
+                {
+                    return None;
+                }
+                Some((vl, vf.clone()))
+            })
+            .flatten();
         let pressing_cb = delivered
             .then(|| {
                 target
                     .and_then(|i| {
-                        self.tree.nodes[i]
+                        self.tree.node(i)
                             .handlers
                             .get()
                             .and_then(|h| h.on_pressing_change.clone())
                             .map(|f| (f, self.is_node_local_only(i)))
+                    })
+                    .or_else(|| {
+                        let (vl, vf) = virtual_target.as_ref()?;
+                        let host_local = self.is_node_local_only(*vl);
+                        vf.on_pressing_change
+                            .as_ref()
+                            .map(|(f, l)| (f.clone(), l.unwrap_or(host_local)))
                     })
                     .or(on_pressing_change)
             })
@@ -693,13 +730,24 @@ impl RuntimeCore {
                     tx.local_only = true;
                 }
                 press_ran = true;
-            } else if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
+            } else if !(long_press_due.is_some() && self.node_press_disabled(i))
+                && let Some(f) = self.tree.node(i).handlers.on_press.clone()
+            {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) {
                     tx.local_only = true;
                 }
                 press_ran = true;
             }
+        } else if let Some((vl, vf)) = virtual_target
+            && !(vf.press_disabled || self.node_press_disabled(vl))
+            && let Some(f) = vf.on_press
+        {
+            f(app.states(), tx);
+            if vf.local_only.unwrap_or_else(|| self.is_node_local_only(vl)) {
+                tx.local_only = true;
+            }
+            press_ran = true;
         }
         if let Some(prev) = saved {
             if press_ran {

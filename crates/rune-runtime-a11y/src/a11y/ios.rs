@@ -23,7 +23,7 @@ use crate::time::Instant;
 
 #[doc(hidden)] pub mod tree;
 
-#[doc(hidden)] pub use tree::IosTreeState;
+#[doc(hidden)] pub use tree::{IosGroup, IosTreeState};
 
 /// `UIAccessibilityScrollDirectionRight` (three-finger swipe right -> reveals left content).
 #[doc(hidden)] pub const UI_ACCESSIBILITY_SCROLL_DIRECTION_RIGHT: isize = 1;
@@ -266,8 +266,7 @@ impl crate::a11y::tree::TreeCommitTarget for IosCommitTarget<'_> {
         shared: &mut rune_a11y::SharedA11yTree,
         apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
-        apply(&mut shared.write(), &mut rune_a11y::NoopChangeHandler);
-        *self.outcome = self.tree.sync_shared(shared.clone(), self.zoom);
+        *self.outcome = self.tree.apply_shared_delta(shared, self.zoom, apply);
     }
 }
 
@@ -408,6 +407,11 @@ impl IosAdapter {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn groups(&self) -> &[IosGroup] {
+        self.tree.groups()
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn element_by_node(&self, id: NodeId) -> Option<&IosElement> {
         self.tree.element_by_node(id)
     }
@@ -415,6 +419,16 @@ impl IosAdapter {
     #[inline]
     #[doc(hidden)] pub fn has_modal(&self) -> bool {
         self.tree.has_modal()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn hit_test(&self, x: f64, y: f64) -> Option<NodeId> {
+        self.tree.hit_test(x, y)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn hit_test_in_runtime(&self, x: f64, y: f64, rt: Option<&RuntimeCore>) -> Option<NodeId> {
+        self.tree.hit_test_in_runtime(x, y, rt)
     }
 
     #[inline]
@@ -486,6 +500,7 @@ impl IosAdapter {
         }
         Role::Label
         | Role::Code
+        | Role::Mark
         | Role::Note
         | Role::Paragraph
         | Role::Blockquote
@@ -703,6 +718,7 @@ const fn is_status_or_meter(role: Role) -> bool {
             | Role::Log
             | Role::Note
             | Role::Code
+            | Role::Mark
             | Role::Blockquote
     )
 }

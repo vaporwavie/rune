@@ -42,7 +42,7 @@ fn translated_unclipped_text_hits_quads_and_matches_uncached() {
         cached.frame(0.0);
         uncached.frame(0.0);
         assert_eq!(instance_bytes(&cached), instance_bytes(&uncached), "initial frame matches");
-        let base_first = cached.instances.iter().find(|i| i.params[1] == KIND_GLYPH).expect("glyph").rect;
+        let base_first = cached.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Glyph)).expect("glyph").rect;
 
         let steps = [
             (8.0, 13.0),
@@ -70,7 +70,7 @@ fn translated_unclipped_text_hits_quads_and_matches_uncached() {
             uncached.paint.keep.or_insert().off_once = true;
             uncached.frame(1.0 / 120.0);
 
-            let cur_first = cached.instances.iter().find(|i| i.params[1] == KIND_GLYPH).expect("glyph").rect;
+            let cur_first = cached.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Glyph)).expect("glyph").rect;
             assert_eq!(
                 [cur_first[0] - base_first[0], cur_first[1] - base_first[1]],
                 [(nx - 8.0) * scale, (ny - 12.0) * scale],
@@ -248,7 +248,7 @@ fn overwriting_text_quads_reuses_instance_buffer_capacity() {
 
     let mut rt = Runtime::new(10u32, view, (300.0, 100.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let node_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reading")).unwrap().id;
+    let node_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("reading")).unwrap().id;
     let (ptr0, cap0) = rt.paint.text_quads.or_init().instance_ptr_and_cap(node_id, 0).expect("cached entry");
     assert!(cap0 >= 14);
 
@@ -284,7 +284,7 @@ fn underscore_zero_crossing_at_2x_and_centered_wrap_overflow_match_uncached() {
 
     let mut probe = Runtime::new(0.0f32, y_view, (240.0, 240.0), Env::new(true, 2.0));
     probe.frame(0.0);
-    let layout = probe.tree.nodes.iter().find(|n| n.key.as_deref() == Some("u")).unwrap()
+    let layout = probe.tree.iter_nodes().find(|n| n.key.as_deref() == Some("u")).unwrap()
         .text_layout().unwrap().single().unwrap();
     let baseline = layout.get(0).unwrap().items().find_map(|it| match it {
         crate::text::PositionedItem::GlyphRun(gr) => Some(gr.baseline()),
@@ -389,10 +389,10 @@ fn paint_state_rest_clears_and_shrinks_leaf_scratch_buffers() {
 fn incomplete_or_empty_text_quads_entries_never_serve_translated_hits() {
     let mut rt = Runtime::new((), |_, _| text("seed").key("s"), (120.0, 60.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let layout = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("s")).unwrap()
+    let layout = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("s")).unwrap()
         .text_layout().unwrap().single().unwrap().clone();
     let layout_id = rt.text.layout_id(&layout).unwrap();
-    let sample = *rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH).unwrap();
+    let sample = *rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Glyph)).unwrap();
     let clip = [0.0, 0.0, 240.0, 120.0];
     let meta = QuadMeta {
         key: 42,

@@ -87,7 +87,7 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
         if o <= 0.0 {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
             return;
         };
@@ -110,9 +110,10 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
             };
             let style = crate::runtime::paint::helpers::highlight_caret_style(h);
             let affinity = h.caret_affinity();
-            let rect = Self::caret_rect_for_flow(
+            let rect = crate::runtime::paint::content::text::caret_shape::caret_rect_for_content(
                 flow,
                 spec,
+                content,
                 drawn_byte,
                 affinity,
                 Some(style),
@@ -159,7 +160,7 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
             return;
         };
         let resolved_style = style.unwrap_or(crate::CaretStyle::DEFAULT);
-        let primary_kind = if self.tree.nodes[i].input.is_some() {
+        let primary_kind = if self.tree.node(i).input.is_some() {
             CaretKind::Primary
         } else {
             CaretKind::Browse

@@ -29,10 +29,17 @@ pub(crate) const MF_SOURCE_READER_ALL_STREAMS: MF_SOURCE_READER_CONSTANTS =
     MF_SOURCE_READER_CONSTANTS(-2);
 pub(crate) const MF_SOURCE_READER_ANY_STREAM: MF_SOURCE_READER_CONSTANTS =
     MF_SOURCE_READER_CONSTANTS(-2);
+pub(crate) const MF_SOURCE_READER_FIRST_VIDEO_STREAM: MF_SOURCE_READER_CONSTANTS =
+    MF_SOURCE_READER_CONSTANTS(-4);
 
 media_enum!(pub(crate) struct MF_SOURCE_READER_FLAG(pub i32););
 pub(crate) const MF_SOURCE_READERF_ERROR: MF_SOURCE_READER_FLAG = MF_SOURCE_READER_FLAG(1);
 pub(crate) const MF_SOURCE_READERF_ENDOFSTREAM: MF_SOURCE_READER_FLAG = MF_SOURCE_READER_FLAG(2);
+pub(crate) const MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED: MF_SOURCE_READER_FLAG =
+    MF_SOURCE_READER_FLAG(0x10);
+pub(crate) const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED: MF_SOURCE_READER_FLAG =
+    MF_SOURCE_READER_FLAG(0x20);
+pub(crate) const MF_SOURCE_READERF_STREAMTICK: MF_SOURCE_READER_FLAG = MF_SOURCE_READER_FLAG(0x100);
 
 media_enum!(pub(crate) struct MF2DBuffer_LockFlags(pub i32););
 pub(crate) const MF2DBuffer_LockFlags_Read: MF2DBuffer_LockFlags = MF2DBuffer_LockFlags(1);
@@ -43,6 +50,18 @@ pub(crate) const MFNominalRange_0_255: MFNominalRange = MFNominalRange(1);
 media_enum!(pub(crate) struct MFVideoTransferMatrix(pub i32););
 pub(crate) const MFVideoTransferMatrix_BT709: MFVideoTransferMatrix = MFVideoTransferMatrix(1);
 pub(crate) const MFVideoTransferMatrix_BT601: MFVideoTransferMatrix = MFVideoTransferMatrix(2);
+pub(crate) const MFVideoTransferMatrix_BT2020_10: MFVideoTransferMatrix = MFVideoTransferMatrix(4);
+pub(crate) const MFVideoTransferMatrix_BT2020_12: MFVideoTransferMatrix = MFVideoTransferMatrix(5);
+
+media_enum!(pub(crate) struct MFVideoTransferFunction(pub i32););
+pub(crate) const MFVideoTransFunc_2084: MFVideoTransferFunction = MFVideoTransferFunction(15);
+pub(crate) const MFVideoTransFunc_HLG: MFVideoTransferFunction = MFVideoTransferFunction(16);
+
+media_enum!(pub(crate) struct MFVideoPrimaries(pub i32););
+pub(crate) const MFVideoPrimaries_BT709: MFVideoPrimaries = MFVideoPrimaries(2);
+pub(crate) const MFVideoPrimaries_BT2020: MFVideoPrimaries = MFVideoPrimaries(9);
+pub(crate) const MFVideoPrimaries_DCI_P3: MFVideoPrimaries = MFVideoPrimaries(11);
+pub(crate) const MFVideoPrimaries_Display_P3: MFVideoPrimaries = MFVideoPrimaries(13);
 
 media_enum!(pub(crate) struct MFBYTESTREAM_SEEK_ORIGIN(pub i32););
 

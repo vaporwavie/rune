@@ -14,7 +14,7 @@ fn stream() -> Runtime<Option<Stream>> {
 fn record_reset(remount: bool) -> Recording {
     let mut rt = stream();
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.path == "root/p/t").unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path == "root/p/t").unwrap().id;
     rt.update(|s, _| *s = Some(Stream::streamed("old words pending")));
     rt.frame(1.0 / 120.0);
     rt.frame(1.0 / 120.0);
@@ -29,7 +29,7 @@ fn record_reset(remount: bool) -> Recording {
             tx.instant();
         });
         rt.frame(1.0 / 120.0);
-        assert!(!rt.tree.nodes.iter().any(|n| n.id == id));
+        assert!(!rt.tree.find_slot(|n| n.id == id).is_some());
     }
     let mut run = Run::new(rt, 120.0);
     assert!(run.rt.motion.reveal_fading(id));
@@ -37,7 +37,7 @@ fn record_reset(remount: bool) -> Recording {
     run.act("show history", |rt| rt.update(|s, _| {
         *s = Some(Stream { reveal: 0.0, ..Stream::streamed(history) });
     }));
-    let settled = run.rt.tree.nodes.iter().any(|n| n.path == "root/p/t" && n.id == id)
+    let settled = run.rt.tree.find_slot(|n| n.path == "root/p/t" && n.id == id).is_some()
         && run.rt.motion.reveal_caught_up_content(id, history)
         && run.rt.motion.anim_sources & AnimSource::REVEAL == 0;
     run.assert_invariant("root/p/t", settled, "zero reveal shows all history on the same key without a reveal wake");
@@ -67,7 +67,7 @@ fn late_zero_reveal_mount_seeds_the_first_live_append() {
     rt.frame(0.0);
     rt.update(|s, _| *s = Some(Stream { reveal: 0.0, ..Stream::streamed("old words") }));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.path == "root/p/t").unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path == "root/p/t").unwrap().id;
     assert!(rt.motion.reveal_caught_up_content(id, "old words"));
     rt.update(|s, _| *s = Some(Stream::streamed("old words live")));
     rt.frame(0.0);
@@ -87,11 +87,56 @@ fn reveal_builders_canonicalize_disabled_and_zero_durations() {
 fn negative_reveal_opts_out_without_advancing_the_prefix() {
     let mut rt = stream();
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.path == "root/p/t").unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path == "root/p/t").unwrap().id;
     rt.update(|s, _| *s = Some(Stream { reveal: -1.0, ..Stream::streamed("old new") }));
     rt.frame(0.0);
     assert!(rt.motion.reveal_caught_up_content(id, "old"));
     rt.update(|s, _| *s = Some(Stream::streamed("old new")));
     rt.frame(0.0);
     assert_eq!(rt.motion.reveal_fade(id).unwrap().first_fading_byte(), Some(4));
+}
+
+#[test]
+fn negative_reveal_clears_orphaned_fade_on_remount_and_instant_commit() {
+    // Remount (e.g. tab switch away mid-fade, returning after stream end with no `.reveal()`),
+    // both animated and instant (which takes the plain-resting-mount fast path).
+    for instant_remount in [false, true] {
+        let mut rt = stream();
+        rt.frame(0.0);
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path == "root/p/t").unwrap().id;
+        rt.update(|s, _| *s = Some(Stream::streamed("old words pending")));
+        rt.frame(1.0 / 120.0);
+        rt.frame(1.0 / 120.0);
+        assert!(rt.motion.reveal_fading(id));
+        rt.update(|s, tx| {
+            *s = None;
+            tx.instant();
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(rt.motion.reveal_fading(id), "instant unmount keeps reveal while absent");
+        rt.update(|s, tx| {
+            *s = Some(Stream { reveal: -1.0, ..Stream::streamed("old words pending") });
+            if instant_remount { tx.instant(); }
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.motion.has_reveal(id), "instant_remount={instant_remount}: remounting with reveal < 0 must drop orphaned reveal");
+        assert_eq!(rt.motion.anim_sources & AnimSource::REVEAL, 0);
+    }
+
+    // Live `Tx::instant` and `Tx::settle` dropping `.reveal()` to negative.
+    for settle in [false, true] {
+        let mut rt = stream();
+        rt.frame(0.0);
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path == "root/p/t").unwrap().id;
+        rt.update(|s, _| *s = Some(Stream::streamed("old words pending")));
+        rt.frame(1.0 / 120.0);
+        assert!(rt.motion.reveal_fading(id));
+        rt.update(|s, tx| {
+            *s = Some(Stream { reveal: -1.0, ..Stream::streamed("old words pending") });
+            if settle { tx.settle(); } else { tx.instant(); }
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.motion.has_reveal(id), "settle={settle}: snapping with reveal < 0 must drop orphaned reveal");
+        assert_eq!(rt.motion.anim_sources & AnimSource::REVEAL, 0);
+    }
 }

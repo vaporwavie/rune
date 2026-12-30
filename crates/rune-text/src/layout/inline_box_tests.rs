@@ -90,6 +90,11 @@ fn inline_box_clamps_negative_and_non_finite_values() {
     assert_eq!(neg_base.height(), 0.0);
     assert_eq!(neg_base.baseline_offset(), Some(0.0));
 
+    let nan_base = InlineBox::new(20.0, 12.0).baseline(f32::NAN);
+    assert_eq!(nan_base.baseline_offset().unwrap().to_bits(), 0.0_f32.to_bits());
+    let neg_zero = InlineBox::new(20.0, 12.0).baseline(-0.0);
+    assert_eq!(neg_zero.baseline_offset().unwrap().to_bits(), 0.0_f32.to_bits());
+
     // Huge finite dimension never produces NaN/Inf in layout.
     let huge = InlineBox::new(f32::MAX, 16.0);
     let (w, h) = measure_inline("a b", &[], &[(1, huge)], TextStyle::new(14.0, 400.0), Some(200.0));
@@ -349,7 +354,7 @@ fn measure_inline_matches_layout_to_the_bit() {
             pretty: false,
             total_fit: false,
             redacted: false,
-            masked_display: false,
+            masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
             by_line: false,
             by_paragraph: false,
             dir: crate::TextDir::Auto, language: None,
@@ -453,7 +458,7 @@ fn lay_spec(
         pretty,
         total_fit,
         redacted: false,
-        masked_display: false,
+        masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
         by_line: false,
         by_paragraph: false,
         dir, language: None,

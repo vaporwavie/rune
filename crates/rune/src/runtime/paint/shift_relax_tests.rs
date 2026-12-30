@@ -2,7 +2,6 @@
 use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, TextStyle, WheelEvent, col, el, row, text};
-use crate::render::{KIND_LAYER, KIND_LAYER_END};
 
 fn rgb(r: f32, g: f32, b: f32) -> Color {
     Color { r, g, b, a: 1.0 }
@@ -125,8 +124,8 @@ fn shift_reuses_isolated_kind_layer_rows_bit_exact() {
 
     let mut probe = Runtime::new((), view, (420.0, 420.0), Env::new(true, 1.0));
     probe.frame(0.0);
-    assert!(probe.instances.iter().any(|q| q.params[1] == KIND_LAYER), "expected open KIND_LAYER");
-    assert!(probe.instances.iter().any(|q| q.params[1] == KIND_LAYER_END), "expected KIND_LAYER_END");
+    assert!(probe.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)), "expected open KIND_LAYER");
+    assert!(probe.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::LayerEnd)), "expected KIND_LAYER_END");
 
     check_scroll_parity(|| (), view, &[1.0, 1.25, 1.5, 2.0], true, "kind_layer");
 }
@@ -429,9 +428,7 @@ fn shift_reuses_clipped_child_inside_isolated_layer_inh_clips_exact() {
 #[cfg(debug_assertions)]
 fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -803,10 +800,10 @@ fn shift_reuses_offscreen_rounded_and_isolated_rows_in_offscreen_mode() {
                 assert_eq!(strict.paint_keep_mismatches(), 0, "outer={outer_rounded} scale={scale} step={step}: verify mismatch");
                 assert_bit_exact(&copy, &fresh, &format!("offscreen_round outer={outer_rounded} scale={scale} step={step}"));
                 #[cfg(debug_assertions)]
-                if (0..strict.tree.nodes.len()).any(|idx| {
+                if strict.tree.iter_slot_nodes().any(|(idx, n)| {
                     !strict.paint.seen[idx]
-                        && (strict.tree.nodes[idx].vis.clip_radius.is_some()
-                            || strict.tree.nodes[idx].vis.clip_corners.is_some())
+                        && (n.vis.clip_radius.is_some()
+                            || n.vis.clip_corners.is_some())
                         && strict.paint.keep.or_init().verify_shift[idx]
                             .is_some_and(|p| p.mode == ShiftMode::Offscreen)
                 }) {

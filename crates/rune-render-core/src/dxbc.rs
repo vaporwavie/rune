@@ -25,9 +25,20 @@ include!("uber/dxbc_hash.rs");
 include!("uber/dxbc_pinned_hash.rs");
 
 #[inline]
+fn lookup_flat_dxbc(key: &str) -> Option<&'static [u8]> {
+    if key.is_empty() {
+        return None;
+    }
+    rune_gpu::builtin_dxbc::lookup_builtin_dxbc_key(key)
+}
+
+#[inline]
 fn lookup_uber_dxbc(key: &str) -> Option<&'static [u8]> {
     #[cfg(any(feature = "uber-shaders", test))]
     {
+        if key.is_empty() {
+            return None;
+        }
         rune_gpu::register_uber_shader_library();
         rune_gpu::builtin_dxbc::lookup_builtin_dxbc_key(key)
     }
@@ -41,6 +52,11 @@ fn lookup_uber_dxbc(key: &str) -> Option<&'static [u8]> {
 /// Precompiled Windfoil uber vertex stage, resolved from `rune-gpu`'s lazy `uber_dx12.dxbc`.
 pub fn vertex() -> Option<&'static [u8]> {
     lookup_uber_dxbc(super::uber_wgsl::UBER_DXBC_VS_KEY)
+}
+
+/// Precompiled 14-vertex core-and-rim vertex stage for `PINNED_SLOT_RECT` (`pinned_classic` `k0`).
+pub fn vertex_pinned_rect() -> Option<&'static [u8]> {
+    lookup_uber_dxbc(super::uber_wgsl::PINNED_RECT_DXBC_VS_KEY)
 }
 
 /// Precompiled Windfoil uber fragment stage, resolved from `rune-gpu`'s lazy `uber_dx12.dxbc`.
@@ -93,6 +109,8 @@ pub use stub::{
     RenderPipelineSpec, create_render_pipeline_pair, create_render_pipeline_with_shader,
     shader_from_wgsl,
 };
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(unused_imports))]
+pub(crate) use stub::compile_windfoil;
 pub use stub::{Shaders, pinned_spec_index};
 
 /// What a caller does when its precompiled shader is refused: makes it from WGSL.
@@ -143,18 +161,66 @@ impl Layout<false> {
     const fn check() {}
 }
 
+/// Whether a Windows DX12 device should skip the shipped monolithic Windfoil `uber` DXBC and
+/// compile it from WGSL at runtime instead.
+///
+/// Windows' inbox `d3d10warp.dll` (10.0.26100.x) and WARP 1.0.13 overflow their
+/// `ShaderJIT::ReadPointerOperand` table when translating the offline Naga-generated Windfoil
+/// `uber.fs` bytecode, reading out of bounds on every draw and crashing with `0xC0000005`.
+/// Compiling only `uber` at runtime avoids the overflow while keeping every other precompiled
+/// DXBC shader (pinned per-kind fragments, compact/LCD glyphs, and built-in passes) enabled.
+#[inline]
+pub const fn should_skip_precompiled_uber(is_dx12_warp: bool, can_compile_wgsl: bool) -> bool {
+    is_dx12_warp && can_compile_wgsl
+}
+
+/// Runtime [`should_skip_precompiled_uber`] check for `device`.
+///
+/// Returns `false` on hardware DX12 GPUs, non-DX12 backends, and lean builds without both
+/// `wgsl-compiler` and `uber-shaders` (where `windfoil_wgsl()` is a `b3:` sentinel or absent).
+#[inline]
+pub fn skips_precompiled_uber(device: &rune_gpu::Device) -> bool {
+    #[cfg(all(feature = "wgsl-compiler", any(feature = "uber-shaders", test)))]
+    {
+        if !rune_gpu::present_policy::is_dx12_warp(&device.adapter_info()) {
+            return false;
+        }
+        let wgsl = super::uber_wgsl::windfoil();
+        should_skip_precompiled_uber(true, !wgsl.is_empty() && !wgsl.starts_with("b3:"))
+    }
+    #[cfg(not(all(feature = "wgsl-compiler", any(feature = "uber-shaders", test))))]
+    {
+        let _ = device;
+        false
+    }
+}
+
+/// Cold WARP-only path that installs the runtime WGSL compiler hook and marks Windfoil's WGSL
+/// module to bypass `rune_gpu::builtin_dxbc` lookups on every pipeline creation.
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+fn windfoil_wgsl_for_warp(device: &rune_gpu::Device, wgsl: &str) -> Shaders {
+    crate::register_wgsl_compiler();
+    let mut shaders = Shaders::from_wgsl(device, Some("uber"), wgsl);
+    shaders.bypass_dxbc_archive = true;
+    shaders
+}
+
 /// The precompiled Windfoil uber shader and its pipeline on a DX12 device, when the bytecode
-/// matches Windfoil's WGSL and layout and the driver takes it.
+/// matches Windfoil's WGSL and layout and the driver takes it (skipped on WARP when runtime WGSL
+/// compilation is available; see [`skips_precompiled_uber`]).
 pub fn uber<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    if !enabled() {
+    if !enabled() || skips_precompiled_uber(device) {
         return None;
     }
     load(device, (vertex()?, fragment()?), "uber", uber_fresh, WGSL, make_pipeline)
 }
 
-/// [`uber`] for the subpixel variant.
+/// [`uber`] for the subpixel variant (also skipped on WARP when runtime WGSL compilation is
+/// available; see [`skips_precompiled_uber`]).
 pub fn uber_dual<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    if !enabled() {
+    if !enabled() || skips_precompiled_uber(device) {
         return None;
     }
     load(device, (vertex_dual()?, fragment_dual()?), "subpixel uber", uber_fresh, WGSL, make_pipeline)
@@ -174,7 +240,11 @@ pub fn uber_pinned_slot<T>(
     }
     let at = pinned_spec_index(slot)?;
     let spec = super::variant::DXBC_PINNED[at];
-    let vs = vertex()?;
+    let vs = if slot == super::variant::PINNED_SLOT_RECT {
+        vertex_pinned_rect()?
+    } else {
+        vertex()?
+    };
     let fragment = fragment_pinned(at).filter(|f| !f.is_empty())?;
     load(
         device,
@@ -272,13 +342,48 @@ fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
             let msg = format!(
                 "the precompiled DX12 fragment pinned to {tag} (uber.fs-{tag}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
             );
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             emit_precompiled_fallback(&msg);
         }
     }
     is_fresh
 }
+#[inline(never)]
+fn load_pair_inner(
+    device: &rune_gpu::Device,
+    (vertex, fragment): (&'static [u8], &'static [u8]),
+    entries: [&'static str; 2],
+    what: &str,
+    fresh: &mut dyn FnMut() -> bool,
+    otherwise: &str,
+    make_pipeline: &mut dyn FnMut(&Shaders),
+) -> Option<Shaders> {
+    let mut shaders_out = None;
+    let ok = load_modules_inner(
+        device,
+        &[(vertex, entries[0]), (fragment, entries[1])],
+        what,
+        fresh,
+        otherwise,
+        &mut |modules: &[rune_gpu::ShaderModule]| {
+            let [vs, fs] = modules else {
+                return;
+            };
+            let shaders = Shaders {
+                vertex: vs.clone(),
+                fragment: fs.clone(),
+                precompiled: true,
+                bypass_dxbc_archive: false,
+            };
+            make_pipeline(&shaders);
+            shaders_out = Some(shaders);
+        },
+    );
+    if ok { shaders_out } else { None }
+}
+
 #[doc(hidden)]
+#[inline]
 pub fn load<T>(
     device: &rune_gpu::Device,
     (vertex, fragment): (&'static [u8], &'static [u8]),
@@ -287,21 +392,53 @@ pub fn load<T>(
     otherwise: &str,
     make_pipeline: impl FnOnce(&Shaders) -> T,
 ) -> Option<(Shaders, T)> {
-    load_modules(device, &[(vertex, "vs"), (fragment, "fs")], what, fresh, otherwise, |modules| {
-        let shaders = Shaders {
-            vertex: modules[0].clone(),
-            fragment: modules[1].clone(),
-            precompiled: true,
-        };
-        let pipeline = make_pipeline(&shaders);
-        (shaders, pipeline)
-    })
+    let mut fresh = Some(fresh);
+    let mut make_pipeline = Some(make_pipeline);
+    let mut pipeline_out = None;
+    let shaders = load_pair_inner(
+        device,
+        (vertex, fragment),
+        ["vs", "fs"],
+        what,
+        &mut || fresh.take().is_some_and(|f| f()),
+        otherwise,
+        &mut |shaders: &Shaders| {
+            if let Some(make) = make_pipeline.take() {
+                pipeline_out = Some(make(shaders));
+            }
+        },
+    )?;
+    Some((shaders, pipeline_out?))
+}
+
+#[inline(never)]
+fn load_modules_inner(
+    device: &rune_gpu::Device,
+    blobs: &[(&'static [u8], &'static str)],
+    what: &str,
+    fresh: &mut dyn FnMut() -> bool,
+    otherwise: &str,
+    make_pipelines: &mut dyn FnMut(&[rune_gpu::ShaderModule]),
+) -> bool {
+    if device.adapter_info().backend != rune_gpu::Backend::Dx12
+        || !enabled()
+        || blobs.iter().any(|&(blob, _)| blob.is_empty())
+        || !fresh()
+    {
+        return false;
+    }
+    let modules: Vec<rune_gpu::ShaderModule> = blobs
+        .iter()
+        .map(|&(blob, _entry)| device.create_shader_dxbc_static(Some(what), blob))
+        .collect();
+    checked_inner(device, what, otherwise, &mut || make_pipelines(&modules))
 }
 
 /// Makes a passthrough module from each `(bytecode, entry point)` and hands them to
 /// `make_pipelines`, when this is a DX12 device that takes bytecode and `fresh` says it's this
 /// build's; `None` (so the caller does `otherwise`, which a refusal names) when not, or when the driver refuses it.
 #[doc(hidden)]
+#[inline]
 pub fn load_modules<T>(
     device: &rune_gpu::Device,
     blobs: &[(&'static [u8], &'static str)],
@@ -310,38 +447,58 @@ pub fn load_modules<T>(
     otherwise: &str,
     make_pipelines: impl FnOnce(&[rune_gpu::ShaderModule]) -> T,
 ) -> Option<T> {
-    if device.adapter_info().backend != rune_gpu::Backend::Dx12
-        || !enabled()
-        || blobs.iter().any(|&(blob, _)| blob.is_empty())
-    {
-        return None;
+    let mut fresh = Some(fresh);
+    let mut make_pipelines = Some(make_pipelines);
+    let mut out = None;
+    let ok = load_modules_inner(
+        device,
+        blobs,
+        what,
+        &mut || fresh.take().is_some_and(|f| f()),
+        otherwise,
+        &mut |modules: &[rune_gpu::ShaderModule]| {
+            if let Some(make) = make_pipelines.take() {
+                out = Some(make(modules));
+            }
+        },
+    );
+    if ok { out } else { None }
+}
+
+#[inline(never)]
+fn checked_inner(
+    device: &rune_gpu::Device,
+    what: &str,
+    otherwise: &str,
+    make: &mut dyn FnMut(),
+) -> bool {
+    let validation = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(rune_gpu::ErrorFilter::Internal);
+    make();
+    let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
+    match refused {
+        None => true,
+        Some(error) => {
+            let msg = format!("the precompiled {what} shader was refused ({error}); {otherwise}");
+            rune_core::eprintln_lossy!("rune: {msg}");
+            emit_precompiled_fallback(&msg);
+            false
+        }
     }
-    if !fresh() {
-        return None;
-    }
-    let modules: Vec<rune_gpu::ShaderModule> = blobs
-        .iter()
-        .map(|&(blob, _entry)| device.create_shader_dxbc(Some(what), blob))
-        .collect();
-    checked(device, what, otherwise, || make_pipelines(&modules))
 }
 
 /// `make`'s pipelines from precompiled modules, or `None` (said once on stderr, with what the
 /// caller does `otherwise`) when the driver refuses them.
+#[inline]
 pub fn checked<T>(device: &rune_gpu::Device, what: &str, otherwise: &str, make: impl FnOnce() -> T) -> Option<T> {
-    let validation = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
-    let internal = device.push_error_scope(rune_gpu::ErrorFilter::Internal);
-    let made = make();
-    let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
-    match refused {
-        None => Some(made),
-        Some(error) => {
-            let msg = format!("the precompiled {what} shader was refused ({error}); {otherwise}");
-            eprintln!("rune: {msg}");
-            emit_precompiled_fallback(&msg);
-            None
+    let mut make = Some(make);
+    let mut out = None;
+    let ok = checked_inner(device, what, otherwise, &mut || {
+        if let Some(make) = make.take() {
+            out = Some(make());
         }
-    }
+    });
+    if ok { out } else { None }
 }
 /// Whether the uber bytecode matches this build's Windfoil WGSL and layout; says why once when not.
 fn uber_fresh() -> bool {
@@ -365,7 +522,7 @@ pub fn stale() {
         };
         let msg = format!("the precompiled DX12 uber shader doesn't match this build: {why}. FXC compiles the WGSL instead, \
             which takes seconds on every launch; rebuild the bytecode with `cargo run -p rune --example regen_dxbc` on Windows");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         diag = Some(msg);
     });
     if let Some(msg) = diag {
@@ -405,5 +562,5 @@ pub fn with_dxbc_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(FORCE.with(|c| c.replace(Some(enabled))));
-    f()
+    rune_gpu::builtin_dxbc::with_enabled(enabled, f)
 }

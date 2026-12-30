@@ -60,7 +60,7 @@ impl NodeWrapper<'_> {
             Role::Button | Role::DefaultButton | Role::Switch | Role::ColorWell => {
                 UIA_ButtonControlTypeId
             }
-            Role::Pane | Role::ScrollView | Role::TabPanel | Role::Timer => UIA_PaneControlTypeId,
+            Role::Pane | Role::Application | Role::ScrollView | Role::TabPanel | Role::Timer => UIA_PaneControlTypeId,
             Role::List | Role::DescriptionList | Role::ListBox => UIA_ListControlTypeId,
             Role::Table => UIA_TableControlTypeId,
             Role::Menu => UIA_MenuControlTypeId,
@@ -91,15 +91,15 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn localized_control_type(&mut self) -> Option<StrWrapper<'_>> {
-        self.node
-            .role_description()
-            .map(|s| StrWrapper::new(s, self.string_buffer))
+        let desc = self.node.role_description().or_else(|| (self.node.role() == Role::Mark).then_some("highlight"));
+        desc.map(|s| StrWrapper::new(s, self.string_buffer))
     }
 
     pub(crate) fn aria_role(&mut self) -> Option<StrWrapper<'_>> {
         match self.node.role() {
             Role::Alert => Some("alert"),
             Role::AlertDialog => Some("alertdialog"),
+            Role::Application => Some("application"),
             Role::Article => Some("article"),
             Role::Banner | Role::Header => Some("banner"),
             Role::Button | Role::DefaultButton => Some("button"),
@@ -130,6 +130,7 @@ impl NodeWrapper<'_> {
             Role::ListItem => Some("listitem"),
             Role::Log => Some("log"),
             Role::Main => Some("main"),
+            Role::Mark => Some("mark"),
             Role::Menu => Some("menu"),
             Role::MenuBar => Some("menubar"),
             Role::MenuItem => Some("menuitem"),
@@ -312,7 +313,10 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn is_enabled(&self) -> bool { !self.node.is_disabled() }
-    pub(crate) fn is_focusable(&self) -> bool { self.node.is_focusable(&filter) }
+    pub(crate) fn is_focusable(&self) -> bool {
+        self.node.is_focusable(&filter)
+            && super::document::primary_focusable_document_child(self.node).is_none()
+    }
     pub(crate) fn is_focused(&self) -> bool { self.node.is_focused() }
 
     pub(crate) fn live_setting(&self) -> LiveSetting {
@@ -331,6 +335,10 @@ impl NodeWrapper<'_> {
 
     pub(crate) fn class_name(&mut self) -> Option<StrWrapper<'_>> {
         self.node.class_name().map(|s| StrWrapper::new(s, self.string_buffer))
+    }
+
+    pub(crate) fn accelerator_key(&mut self) -> Option<StrWrapper<'_>> {
+        self.node.keyboard_shortcut().map(|s| StrWrapper::new(s, self.string_buffer))
     }
 
     pub(crate) fn orientation(&self) -> OrientationType {
@@ -353,7 +361,10 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn is_invoke_pattern_supported(&self) -> bool { self.node.is_invocable(&filter) }
+    pub(crate) fn is_invoke_pattern_supported(&self) -> bool {
+        if !self.node.is_focusable(&filter) && matches!(self.node.role(), Role::GenericContainer | Role::Group | Role::Main | Role::Region | Role::Form | Role::Complementary | Role::Navigation | Role::Banner | Role::ContentInfo | Role::Search | Role::Menu | Role::ListBox | Role::List) { return false; }
+        self.node.is_invocable(&filter)
+    }
     pub(crate) fn is_range_value_pattern_supported(&self) -> bool {
         self.node.numeric_value().is_some_and(f64::is_finite)
     }
@@ -456,9 +467,42 @@ impl NodeWrapper<'_> {
         super::document::enclosing_text_container(self.node).is_some()
     }
 
-    pub(crate) fn is_expand_collapse_pattern_supported(&self) -> bool {
-        self.node.supports_expand_collapse()
+    /// Whether querying `pattern_id` on this node should trigger lazy `Role::TextRun` expansion
+    /// for non-editable static selectable text when no OS screen reader (`SPI_GETSCREENREADER`)
+    /// is active. Editable text inputs and non-selectable labels never wake expansion.
+    pub(crate) fn should_wake_text_runs(
+        &self,
+        pattern_id: UIA_PATTERN_ID,
+        context: &Context,
+    ) -> bool {
+        if !matches!(pattern_id, UIA_TextPatternId | UIA_TextPattern2Id | UIA_TextChildPatternId)
+            || super::context::in_uia_raise()
+            || context.is_text_pattern_requested()
+        {
+            return false;
+        }
+        let awaiting = context.is_awaiting_snapshot();
+        if pattern_id == UIA_TextChildPatternId {
+            if self.node.is_text_input()
+                || long_text(self.node).is_some()
+                || (self.node.role() == Role::Label
+                    && !static_text_node_needs_runs(self.node, awaiting))
+            {
+                return false;
+            }
+            let mut cur = self.node.parent();
+            while let Some(ancestor) = cur {
+                if super::document::is_text_boundary(&ancestor) {
+                    return static_text_container_needs_runs(&ancestor, awaiting);
+                }
+                cur = ancestor.parent();
+            }
+            return false;
+        }
+        static_text_node_needs_runs(self.node, awaiting)
     }
+
+    pub(crate) fn is_expand_collapse_pattern_supported(&self) -> bool { self.node.supports_expand_collapse() }
 
     pub(crate) fn expand_collapse_state(&self) -> ExpandCollapseState {
         match self.node.data().is_expanded() {
@@ -468,13 +512,9 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn is_password(&self) -> bool {
-        self.node.is_password_input()
-    }
+    pub(crate) fn is_password(&self) -> bool { self.node.is_password_input() }
 
-    pub(crate) fn is_dialog(&self) -> bool {
-        self.node.is_dialog()
-    }
+    pub(crate) fn is_dialog(&self) -> bool { self.node.is_dialog() }
 
     /// UIA heading levels (`HeadingLevel1..9`), matching Chromium's ARIA mapping (default level 2).
     pub(crate) fn heading_level(&self) -> Option<i32> {
@@ -514,17 +554,11 @@ impl NodeWrapper<'_> {
         Some(StrWrapper::new(name, self.string_buffer))
     }
 
-    pub(crate) fn is_window_pattern_supported(&self) -> bool {
-        self.node.is_dialog()
-    }
+    pub(crate) fn is_window_pattern_supported(&self) -> bool { self.node.is_dialog() }
 
-    pub(crate) fn is_modal(&self) -> bool {
-        self.node.is_modal()
-    }
+    pub(crate) fn is_modal(&self) -> bool { self.node.is_modal() }
 
-    pub(crate) fn is_offscreen(&self) -> bool {
-        matches!(visible_clip_rect(self.node), VisibleClip::Hidden)
-    }
+    pub(crate) fn is_offscreen(&self) -> bool { matches!(visible_clip_rect(self.node), VisibleClip::Hidden) }
 
     pub(crate) fn enqueue_property_changes(
         &mut self,
@@ -553,6 +587,49 @@ impl NodeWrapper<'_> {
                 event_id: UIA_Text_TextSelectionChangedEventId,
             });
         }
+    }
+}
+
+fn static_text_container_needs_runs(node: &NodeRef<'_>, awaiting_snapshot: bool) -> bool {
+    if node.is_text_input()
+        || !matches!(node.role(), Role::Document | Role::RootWebArea | Role::Terminal)
+        || long_text(node).is_some()
+    {
+        return false;
+    }
+    if node.is_text_runs_suppressed() { return true; }
+    if !node.tree.has_suppressed_text_runs()
+        && (!awaiting_snapshot || !node.tree.has_text_runs())
+    {
+        return false;
+    }
+    node.filtered_children(|child| {
+        if super::document::is_text_boundary(child) {
+            FilterResult::ExcludeSubtree
+        } else if child.is_text_runs_suppressed()
+            || (awaiting_snapshot && child.role() == Role::TextRun)
+        {
+            FilterResult::Include
+        } else {
+            FilterResult::ExcludeNode
+        }
+    })
+    .next()
+    .is_some()
+}
+
+fn static_text_node_needs_runs(node: &NodeRef<'_>, awaiting_snapshot: bool) -> bool {
+    if node.is_text_input() || long_text(node).is_some() {
+        return false;
+    }
+    match node.role() {
+        Role::Label => {
+            node.is_text_runs_suppressed() || (awaiting_snapshot && node.supports_text_ranges())
+        }
+        Role::Document | Role::RootWebArea | Role::Terminal => {
+            static_text_container_needs_runs(node, awaiting_snapshot)
+        }
+        _ => false,
     }
 }
 
@@ -608,10 +685,13 @@ macro_rules! properties {
                 element: &ComPtr<IRawElementProviderSimple>,
                 old: &mut NodeWrapper<'_>,
             ) {
+                let is_text_input = self.node.is_text_input();
                 $({
                     let old_value = old.$m();
                     let new_value = self.$m();
-                    if old_value != new_value {
+                    if old_value != new_value
+                        && !($id == UIA_HelpTextPropertyId && is_text_input)
+                    {
                         enqueue_property_change(
                             queue,
                             element,
@@ -704,6 +784,7 @@ properties! {
     (UIA_LiveSettingPropertyId, live_setting),
     (UIA_AutomationIdPropertyId, automation_id),
     (UIA_ClassNamePropertyId, class_name),
+    (UIA_AcceleratorKeyPropertyId, accelerator_key),
     (UIA_OrientationPropertyId, orientation),
     (UIA_IsRequiredForFormPropertyId, is_required),
     (UIA_IsPasswordPropertyId, is_password),

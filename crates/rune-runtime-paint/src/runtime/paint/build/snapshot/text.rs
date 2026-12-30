@@ -18,7 +18,8 @@ use crate::runtime::paint::paint_ext::*;
 use super::*;
 use super::super::*;
 
-use atoms::{RunDeco, resolve_byte_deco};
+use crate::runtime::paint::content::text::field::{byte_in_selected_ink_indexed, index_secondary_selected_ink};
+use atoms::{ByteDecoIndex, FlatByteMap, LinkIndex, RunDeco, SpanAttrIndex, index_highlight_fg};
 
 #[doc(hidden)] pub struct SnapshotTextArgs {
     #[doc(hidden)] pub i: usize,
@@ -88,17 +89,7 @@ pub(super) fn clamp_utf8_range(s: &str, start: usize, end: usize) -> std::ops::R
 
 fn build_whole_display(spec: &TextSpec, content: &str, elided: Option<Elision>) -> Arc<str> {
     if let Some(e) = elided {
-        let ellipsis = if e.ellipsis_len == 0 {
-            ""
-        } else if e.ascii_ellipsis {
-            Elision::ASCII_ELLIPSIS
-        } else if spec.elide() == crate::el::Elide::Middle
-            && let Some(mt) = spec.cold.get().and_then(|c| c.middle_truncate.as_ref())
-        {
-            mt.ellipsis_str()
-        } else {
-            Elision::ELLIPSIS
-        };
+        let ellipsis = e.ellipsis_str(spec);
         let head = content.floor_char_boundary(e.head.min(content.len()));
         let tail = content.ceil_char_boundary(e.tail.min(content.len())).max(head);
         let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));
@@ -171,16 +162,19 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
     deco_at_byte: &dyn Fn(usize, bool) -> RunDeco,
     link_at_byte: &dyn Fn(usize) -> Option<Arc<str>>,
 ) {
+    if vis_lines.is_empty() {
+        return;
+    }
     let piece_start = piece.map_or(0, |p| if p.is_whole() { 0 } else { p.start });
     let is_whole = piece.is_none_or(crate::text::Piece::is_whole);
-    let layout_spans: Vec<&crate::text::Span> = spans
-        .iter()
-        .filter(|s| s.start < s.end && (s.weight.is_some() || s.mono || s.size.is_some() || s.italic || s.bg.is_some() || s.underline.is_some()))
-        .collect();
-    let has_color_spans = spans.iter().any(|s| s.start < s.end && s.color.is_some());
+    // `Iterator::filter` yields `size_hint().0 == 0`, so `collect()` stays 0-alloc when no span
+    // affects shaping while keeping a single pass over `spans`.
+    let layout_spans: Vec<_> = spans.iter().filter(|s| s.start < s.end && s.affects_shaping()).collect();
+    let span_attrs = SpanAttrIndex::new(spans);
     let in_clip = |x: f32, adv: f32| !(x + adv < clip[0] || x > clip[2]);
     let mut group_runs: Vec<crate::text::GlyphRunView<'_>> = Vec::new();
     let mut slice_clusters: Vec<(crate::text::ClusterView<'_>, f32, usize, bool)> = Vec::new();
+    let mut clusters: Vec<PaintCluster> = Vec::new();
     for li in vis_lines {
         let Some(line) = layout.get(li) else { continue };
         let metrics = line.metrics();
@@ -243,24 +237,23 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
             // decorations, or reveal).
             let mut cur_style: Option<(usize, Color, RunDeco)> = None;
             let mut cur_link: Option<Arc<str>> = None;
-            let mut cur_x_px: f32 = 0.0;
-            let mut cur_start: usize = usize::MAX;
-            let mut cur_end: usize = 0;
-            let mut clusters: Vec<PaintCluster> = Vec::new();
+            let mut cur_x: (f32, f32) = (0.0, 0.0);
+            let (mut cur_start, mut cur_end) = (usize::MAX, 0usize);
+            clusters.clear();
 
             let flush = |rec: &mut SnapshotRecorder,
                          cur_style: &mut Option<(usize, Color, RunDeco)>,
                          cur_link: &mut Option<Arc<str>>,
-                         cur_x_px: f32,
+                         cur_x: (f32, f32),
                          cur_start: &mut usize,
                          cur_end: &mut usize,
                          clusters: &mut Vec<PaintCluster>| {
-                let Some((ink_idx, c, deco)) = cur_style.take() else {
-                    *cur_link = None;
-                    return;
-                };
+                let Some((ink_idx, c, deco)) = cur_style.take() else { *cur_link = None; return; };
                 let link_url = cur_link.take();
-                if clusters.is_empty() {
+                let (cur_x_px, cur_x1_px) = cur_x;
+                if clusters.is_empty() || !in_clip(cur_x_px, cur_x1_px - cur_x_px) {
+                    clusters.clear();
+                    (*cur_start, *cur_end) = (usize::MAX, 0);
                     return;
                 }
                 let span = ink_idx.checked_sub(1).and_then(|idx| layout_spans.get(idx).copied());
@@ -317,69 +310,46 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
                     continue;
                 }
                 if !atom_clusters.iter().any(|c| c.3) {
-                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x, &mut cur_start, &mut cur_end, &mut clusters);
                     continue;
                 }
                 let atom_byte = slice_clusters[atom_head].0.text_range().start;
                 let atom_ink = slice_clusters[atom_head].2;
-                let span = atom_ink.checked_sub(1).and_then(|idx| layout_spans.get(idx).copied());
-                let span_color = span.and_then(|sp| sp.color);
-                let span_underline = span.is_some_and(|sp| sp.underline.is_some_and(|c| c.a > 0.0));
+                let (span_c, span_underline) = span_attrs.color_and_underline(atom_byte as u32);
                 let cbyte = piece.map_or(atom_byte, |p| p.content(atom_byte));
-                let span_c = if has_color_spans {
-                    let b = atom_byte as u32;
-                    spans
-                        .iter()
-                        .rev()
-                        .find_map(|s| (s.start <= b && b < s.end).then_some(s.color).flatten())
-                } else {
-                    None
-                };
-                let resolved = color_at_byte(cbyte, span_c.or(span_color).or(Some(base_color)))
-                    .map(|c| scale_color_alpha(c, o));
+                let resolved = color_at_byte(cbyte, span_c.or(Some(base_color))).map(|c| scale_color_alpha(c, o));
                 let Some(cl_color) = resolved else {
-                    // Hidden by streaming reveal (`alpha <= 0.0`).
-                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x, &mut cur_start, &mut cur_end, &mut clusters);
                     continue;
                 };
                 let cl_deco = deco_at_byte(cbyte, span_underline);
                 let cl_link = link_at_byte(cbyte);
                 if cur_style.is_some_and(|prev| prev != (atom_ink, cl_color, cl_deco) || cur_link != cl_link) {
-                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x, &mut cur_start, &mut cur_end, &mut clusters);
                 }
                 if cur_style.is_none() {
                     cur_style = Some((atom_ink, cl_color, cl_deco));
                     cur_link = cl_link;
-                    cur_x_px = atom_clusters
-                        .iter()
-                        .find(|(cl, ..)| !cl.is_hard_line_break())
-                        .map_or(atom_clusters[0].1, |&(_, x_px, ..)| x_px);
+                    let sx = atom_clusters.iter().find(|(cl, ..)| !cl.is_hard_line_break()).map_or(atom_clusters[0].1, |&(_, x_px, ..)| x_px);
+                    cur_x = (sx, sx);
                 }
                 for &(cl, x_px, ..) in atom_clusters {
                     let adv_px = cl.advance() * tk;
-                    if cl.is_hard_line_break() {
-                        continue;
-                    }
+                    if cl.is_hard_line_break() { continue; }
                     let shaped_r = cl.text_range();
                     let disp_r = if is_whole {
                         clamp_utf8_range(display, shaped_r.start, shaped_r.end)
                     } else {
                         let p = piece.unwrap();
-                        let a = p.content(shaped_r.start).saturating_sub(piece_start);
-                        let b = p.content(shaped_r.end).saturating_sub(piece_start);
-                        clamp_utf8_range(display, a, b)
+                        clamp_utf8_range(display, p.content(shaped_r.start).saturating_sub(piece_start), p.content(shaped_r.end).saturating_sub(piece_start))
                     };
-                    let rel_x_pt = (x_px - cur_x_px) * inv_s;
+                    cur_x.1 = cur_x.1.max(x_px + adv_px);
                     cur_start = cur_start.min(disp_r.start);
                     cur_end = cur_end.max(disp_r.end);
-                    clusters.push(PaintCluster {
-                        bytes: disp_r,
-                        x: rel_x_pt,
-                        advance: adv_px * inv_s,
-                    });
+                    clusters.push(PaintCluster { bytes: disp_r, x: (x_px - cur_x.0) * inv_s, advance: adv_px * inv_s });
                 }
             }
-            flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+            flush(rec, &mut cur_style, &mut cur_link, cur_x, &mut cur_start, &mut cur_end, &mut clusters);
         }
     }
 }
@@ -394,6 +364,35 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
     ) {
+        self.snapshot_leaf_text_inner(args, link_fx, crate::runtime::paint::content::SelRanges::Unsorted(sel_ranges), mark_ranges);
+    }
+}
+
+#[inline]
+pub(crate) fn snapshot_leaf_text_with(
+    core: &mut RuntimeCore,
+    args: SnapshotTextArgs,
+    link_fx: &selection::links::LinkFx,
+    sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+    mark_ranges: &[(usize, usize, usize)],
+) {
+    core.snapshot_leaf_text_inner(args, link_fx, sel_ranges, mark_ranges);
+}
+
+trait SnapshotLeafTextInner {
+    fn snapshot_leaf_text_inner(&mut self, args: SnapshotTextArgs, link_fx: &selection::links::LinkFx, sel_ranges: crate::runtime::paint::content::SelRanges<'_>, mark_ranges: &[(usize, usize, usize)]);
+}
+
+impl SnapshotLeafTextInner for RuntimeCore {
+    #[cold]
+    #[inline(never)]
+    fn snapshot_leaf_text_inner(
+        &mut self,
+        args: SnapshotTextArgs,
+        link_fx: &selection::links::LinkFx,
+        sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
         let SnapshotTextArgs {
             i, key, r, r_exact, exact_off, sc, o, clip: outer_clip, group, text_color,
             pressed, press_to, cover, scale_motion, rest, moving_to_one, gliding,
@@ -403,7 +402,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         let inv_s = inv_scale(s);
 
         let (node_id, color, tk, raster, zk, zr) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let color = paint_tracks::press_tint(paint_tracks::group_tint(n, text_color, group), press_to, pressed);
             let (zk, zr) = match cover {
                 Some((k, c)) => (
@@ -411,8 +410,8 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                     [
                         r[0] + c[0] * s,
                         r[1] + c[1] * s,
-                        r[0] + (c[0] + n.local.w * k) * s,
-                        r[1] + (c[1] + n.local.h * k) * s,
+                        r[0] + (c[0] + self.node_w(n) * k) * s,
+                        r[1] + (c[1] + self.node_h(n) * k) * s,
                     ],
                 ),
                 None => (sc, r),
@@ -426,13 +425,13 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         }
 
         let redacted = self.tree.node_is_secure(i);
-        let unmasked_secret = redacted && self.tree.nodes[i].has_unmasked_text_if_secure();
+        let unmasked_secret = redacted && self.tree.node(i).has_unmasked_text_if_secure();
         let masked = if unmasked_secret { self.build_masked_snapshot_layout(i, s) } else { None };
         let (ins, x0, x1, y0, y1, mut origin, glide, off) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
             let flow = masked.as_ref().map_or_else(|| laid.view(), |m| crate::text::TextFlow::Single(&m.layout));
-            let ins = self.tree.tables.node_inset(n).map(|v| v * zk * s);
+            let ins = self.node_inset(n).map(|v| v * zk * s);
             let zr = if cover.is_none()
                 && n.input.is_none()
                 && ((sc - 1.0).abs() <= 1e-5 || moving_to_one)
@@ -463,12 +462,12 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         let single_scroll = if let Some(m) = masked.as_ref() {
             self.masked_single_scroll(i, m, x0, x1, s, tk)
         } else {
-            let keep_unfocused = self.tree.nodes[i]
+            let keep_unfocused = self.tree.node(i)
                 .input
                 .as_ref()
                 .is_some_and(|inp| inp.single_line && !inp.edit.focused)
                 && self.input_shows_selection(i);
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let (Some(spec), Some(laid), Some(inp)) =
                 (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
                 && (laid.single().is_some() || laid.custom().is_some())
@@ -501,7 +500,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
             clip = tc;
             shown = [shown[0].max(tc[1]), shown[1].min(tc[3])];
             shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
-            if self.tree.nodes[i].text().is_some_and(|sp| sp.truncate_fade) && overflows {
+            if self.tree.node(i).text().is_some_and(|sp| sp.truncate_fade) && overflows {
                 self.paint.snapshot_warn("soft_clip", key.as_deref());
             }
         } else if let Some(tc) = self.truncate_clip(i, (r, r_exact), sc, clip) {
@@ -540,7 +539,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         );
 
         let (rows, has_fx, has_grad, has_path, base_style) = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 if pushed_text_clip && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     rec.pop_one();
@@ -562,8 +561,8 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                 i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
             );
             // Selectable read-only marks, selection, and browse caret.
-            self.snapshot_selectable_text(
-                i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
+            field::snapshot_selectable_text_with(
+                self, i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
                 sel_ranges, mark_ranges, &mut carets, &mut selected_ink,
             );
         }
@@ -577,7 +576,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
             self.paint.snapshot_warn("text_path", key.as_deref());
         }
         let base_family: Arc<str> = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let fam = if redacted {
                 self.text.resolved_family(base_style.family)
             } else {
@@ -597,9 +596,9 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         let element_href: Option<Arc<str>> = if redacted {
             None
         } else {
-            std::iter::successors(Some(i), |&idx| self.tree.nodes[idx].parent())
+            std::iter::successors(Some(i), |&idx| self.tree.node(idx).parent())
                 .find_map(|idx| {
-                    self.tree.nodes[idx]
+                    self.tree.node(idx)
                         .a11y
                         .more
                         .as_deref()
@@ -610,13 +609,13 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         };
 
         let lands = {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()))
         };
         if !lands && let Some(m) = masked.as_ref() {
             self.snapshot_redacted_text_runs(i, &key, m, rest_origin, glide, inv_s, tk, o, color, clip, base_style, &base_family);
         } else if !lands {
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) {
                 let reveal = if spec.cold.advance_in.is_none() {
                     self.motion.reveal_fade(node_id)
@@ -624,7 +623,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                     None
                 };
                 let node_time = if reveal.is_some() { self.scene.store().node_time(node_id) } else { 0.0 };
-                let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
+                let hl_fg = index_highlight_fg(&spec.cold.highlights, n.elided);
                 let em = if spec.spans.proof().is_paint_only() {
                     spec.style.size.max(spec.style.line_px())
                 } else {
@@ -634,70 +633,31 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                         .fold(spec.style.size.max(spec.style.line_px()), f32::max)
                 };
                 let elided = n.elided;
+                let secondary_sel = if selected_ink.is_some() { index_secondary_selected_ink(n) } else { FlatByteMap::Empty };
                 let color_at = |cbyte: usize, default_c: Option<Color>| -> Option<Color> {
                     let mut c = default_c?;
                     if spec.spans.is_color_shared() {
                         let authored = elided.map_or(cbyte, |e| e.content(cbyte));
-                        if let Some(sc) = spec.spans.color_at(authored) {
-                            c = sc;
-                        }
+                        if let Some(sc) = spec.spans.color_at(authored) { c = sc; }
                     }
-                    if let Some((a, b, sel_c)) = selected_ink && Self::byte_in_selected_ink(n, (a, b), cbyte) {
+                    if let Some((a, b, sel_c)) = selected_ink && byte_in_selected_ink_indexed((a, b), &secondary_sel, cbyte) {
                         c = sel_c;
                     }
-                    if has_hl_fg
-                        && let Some(hc) = spec.cold.highlights.iter().rev().find_map(|h| {
-                            let (a, b) = elided.map_or(
-                                (h.start as usize, h.end as usize),
-                                |e| e.mark(h.start as usize, h.end as usize, false),
-                            );
-                            (a..b).contains(&cbyte).then_some(h.fg).flatten()
-                        })
-                    {
-                        c = hc;
-                    }
-                    if !link_fx.is_empty() && let Some(lc) = link_fx.glyph_color(cbyte as u32) {
-                        c = lc;
-                    }
+                    if let Some(hc) = hl_fg.get(cbyte) { c = hc; }
+                    if !link_fx.is_empty() && let Some(lc) = link_fx.glyph_color(cbyte as u32) { c = lc; }
                     if let Some(fade_rev) = reveal {
                         let a = fade_rev.alpha(cbyte as u32, node_time);
-                        if a <= 0.0 {
-                            return None;
-                        }
+                        if a <= 0.0 { return None; }
                         c = scale_color_alpha(c, a);
                     }
                     Some(c)
                 };
-                let has_range_decos = !spec.cold.double_underlines.is_empty()
-                    || !spec.cold.strikes.is_empty()
-                    || !spec.cold.double_strikes.is_empty()
-                    || !spec.cold.overlines.is_empty()
-                    || !spec.cold.text_decorations.is_empty();
+                let deco_idx = ByteDecoIndex::from_spec(spec, elided);
                 let deco_at = |cbyte: usize, span_underline: bool| {
-                    resolve_byte_deco(spec, elided, link_fx, has_range_decos, cbyte, span_underline)
+                    deco_idx.resolve(cbyte, span_underline || (!link_fx.is_empty() && link_fx.has_underline(cbyte as u32)))
                 };
-                let inline_links: Vec<(usize, usize, Arc<str>)> = if redacted || spec.cold.links.is_empty() {
-                    Vec::new()
-                } else {
-                    spec.cold
-                        .links
-                        .iter()
-                        .filter_map(|l| {
-                            let url = selection::link_menu::link_url(spec, l)?;
-                            let (a, b) = elided.map_or(
-                                (l.start as usize, l.end as usize),
-                                |e| e.mark(l.start as usize, l.end as usize, true),
-                            );
-                            (a < b).then(|| (a, b, Arc::<str>::from(url)))
-                        })
-                        .collect()
-                };
-                let link_at = |cbyte: usize| -> Option<Arc<str>> {
-                    inline_links
-                        .iter()
-                        .find_map(|(a, b, url)| (*a..*b).contains(&cbyte).then(|| url.clone()))
-                        .or_else(|| element_href.clone())
-                };
+                let inline_links = if redacted { LinkIndex::default() } else { LinkIndex::from_spec(spec, elided) };
+                let link_at = |cbyte: usize| inline_links.get(cbyte, element_href.as_ref());
                 if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     let flow = laid.view();
                     if let crate::text::TextFlow::Custom(custom) = flow {

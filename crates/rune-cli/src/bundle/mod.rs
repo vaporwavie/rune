@@ -11,16 +11,29 @@
 pub mod archive;
 pub mod cli;
 pub mod config;
+pub mod dmg;
 pub mod linux;
 pub mod macos;
+pub mod nested_sign;
 pub mod pipeline;
+pub mod privileged_updater;
 pub mod windows;
 mod workspace;
 
 #[cfg(test)]
 mod archive_tests;
 #[cfg(test)]
+mod dmg_tests;
+#[cfg(test)]
 mod linux_tests;
+#[cfg(test)]
+mod msix_tests;
+#[cfg(test)]
+mod nested_sign_tests;
+#[cfg(test)]
+mod privileged_updater_tests;
+#[cfg(test)]
+mod target_dir_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -35,9 +48,9 @@ use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::json::json;
 
-pub use cli::{AppImageArgs, BUNDLE_HELP, BundleArgs};
-pub(crate) use cli::parse_bundle_with_appimage;
-pub use pipeline::{run, run_with_appimage};
+pub use cli::{AppImageArgs, BUNDLE_HELP, BundleArgs, MsixArgs};
+pub(crate) use cli::parse_bundle_with_extras;
+pub use pipeline::{run, run_with_appimage, run_with_extras};
 
 /// Target desktop operating system for `rune bundle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

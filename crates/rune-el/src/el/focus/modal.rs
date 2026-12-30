@@ -4,16 +4,19 @@ use std::rc::Rc;
 
 use super::ModalSpec;
 use crate::el::{BackGestureHandler, El, InputKeyFn, PressFn, Tx};
-use crate::states::downcast;
 
 impl El {
     #[inline(never)]
     fn set_modal_inner(mut self, click_outside: bool, dismiss: Option<PressFn>) -> Self {
         rune_core::render_used::mark_layer_isolation(); self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
+            escape: true,
             wheel_outside: false,
+            wheel_through: false,
+            primary_repost: false,
             secondary_repost: None,
             scope: None,
+            accessories: Vec::new(),
             dismiss,
         });
         self
@@ -59,6 +62,16 @@ impl El {
         }
         self
     }
+    #[inline(never)]
+    fn add_modal_accessory_inner(mut self, key: String) -> Self {
+        if !key.is_empty()
+            && let Some(m) = self.modal_mut()
+            && !m.accessories.iter().any(|k| k == &key)
+        {
+            m.accessories.push(key);
+        }
+        self
+    }
     /// Trap focus and make the background inert while mounted. Escape requests dismissal.
     ///
     /// Accessibility follows WAI-ARIA 1.2 and Chromium: only `dialog` and `alertdialog` modals
@@ -70,12 +83,12 @@ impl El {
     /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
     /// keyboard input stay blocked outside the modal.
     pub fn modal<S: 'static>(self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
-        self.set_modal_inner(click_outside, Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))))
+        self.set_modal_inner(click_outside, Some(crate::el::handlers::zst_cache::cached_modal::<S, _>(dismiss)))
     }
     /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
     /// (`tx.instant()`), say.
     pub fn modal_tx<S: 'static>(self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_modal_inner(click_outside, Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))))
+        self.set_modal_inner(click_outside, Some(crate::el::handlers::zst_cache::cached_modal_tx::<S, _>(dismiss)))
     }
     /// Trap focus and make the background inert while mounted, with no Escape or outside-click
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
@@ -90,7 +103,7 @@ impl El {
     /// comes first), one inside it does. Focus inside goes back to the trigger
     /// ([`El::focus_return`]). rune-kit's `Popover` gives its content one from its close callback.
     pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.set_escape_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.set_escape_inner(crate::el::handlers::zst_cache::cached_on_escape::<S, _>(f))
     }
     /// Receives predictive back gesture events (`Started`, `Progressed`, `Cancelled`, `Committed`)
     /// on Android 14+ (`OnBackAnimationCallback`, with `Committed` fallback on older Android
@@ -139,7 +152,7 @@ impl El {
     /// first and `f` second, reborrowing state across both layers and meeting [`Tx::live_only`] /
     /// [`Tx::local_only`] flags.
     pub fn chain_on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.chain_escape_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.chain_escape_inner(crate::el::handlers::zst_cache::cached_chain_on_escape::<S, _>(f))
     }
     /// Keyboard layer for an open popup while another element keeps focus.
     ///
@@ -151,13 +164,13 @@ impl El {
     /// When focus is inside the layer, normal focused routing runs inside the layer with `f` at
     /// the layer boundary. Does not make this element focusable or a Tab stop.
     pub fn key_layer<S: 'static>(self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.set_key_layer_inner(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)))
+        self.set_key_layer_inner(crate::el::handlers::zst_cache::cached_key_layer::<S, _>(f))
     }
     /// Key-up counterpart to [`El::key_layer`]: receives key releases first when focus is outside
     /// the active key layer, or at the layer boundary after handlers inside the layer when focus
     /// is inside it. Returning `true` consumes the release; `false` falls through.
     pub fn key_layer_up<S: 'static>(self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.set_key_layer_up_inner(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)))
+        self.set_key_layer_up_inner(crate::el::handlers::zst_cache::cached_key_layer_up::<S, _>(f))
     }
     #[inline]
     fn modal_mut(&mut self) -> Option<&mut ModalSpec> {
@@ -171,6 +184,16 @@ impl El {
     }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
         if let Some(m) = self.modal_mut() { m.outside = enabled; }
+        self
+    }
+    /// Whether pressing `Escape` is intercepted by this modal to request dismissal (`true` by
+    /// default).
+    ///
+    /// When `false`, the modal keeps its focus trap, background isolation, and optional
+    /// outside-click dismissal while leaving `Escape` to fall through to window-level fallback
+    /// bindings and the app's `on_key` handler.
+    pub fn modal_escape_dismiss(mut self, enabled: bool) -> Self {
+        if let Some(m) = self.modal_mut() { m.escape = enabled; }
         self
     }
     /// Dismiss this modal on a non-momentum wheel event outside its scope and route that wheel
@@ -193,7 +216,58 @@ impl El {
     ///     .modal_wheel_outside(true);
     /// ```
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
-        if let Some(m) = self.modal_mut() { m.wheel_outside = enabled; }
+        if let Some(m) = self.modal_mut() {
+            m.wheel_outside = enabled;
+            if enabled { m.wheel_through = false; }
+        }
+        self
+    }
+    /// Let a wheel or trackpad scroll (including momentum) outside this modal scroll what lies
+    /// beneath it while the modal stays open (`false` by default).
+    ///
+    /// Unlike [`El::modal_wheel_outside`], the modal does not dismiss, its dismiss callback does
+    /// not run, and it keeps focus and its focus trap. Wheels over the modal's own surface stay
+    /// inside the modal and never scroll content beneath it. Content behind an outer modal stays
+    /// blocked unless that modal also enables `modal_wheel_through`, and [`El::inert`] subtrees
+    /// stay blocked. Outside presses behave unchanged. Applies to [`El::modal`], [`El::modal_tx`],
+    /// and [`El::modal_trap`]; ignored on non-modals. Enabling this clears
+    /// [`El::modal_wheel_outside`] (and vice versa).
+    pub fn modal_wheel_through(mut self, enabled: bool) -> Self {
+        if let Some(m) = self.modal_mut() {
+            m.wheel_through = enabled;
+            if enabled { m.wheel_outside = false; }
+        }
+        self
+    }
+    /// Whether a primary press outside this dismissible modal also reposts to what lies beneath
+    /// once the modal closes (`false` by default).
+    ///
+    /// Only applies when outside clicks can dismiss the modal ([`El::modal`] or [`El::modal_tx`]
+    /// with `click_outside == true`); ignored on [`El::modal_trap`], `click_outside == false`, and
+    /// non-modals. If the dismissal callback leaves the modal open or opens a different modal, the
+    /// reposted press is dropped. A press on the modal's own [`El::anchored`] target only
+    /// dismisses the modal so a toggle trigger does not close and immediately reopen it.
+    pub fn modal_primary_repost(mut self, repost: bool) -> Self {
+        if let Some(m) = self.modal_mut() { m.primary_repost = repost; }
+        self
+    }
+    /// Lets this element (when focused, or when a descendant inside the same active modal is
+    /// focused) receive menu shortcuts before OS and in-window menu accelerators run (`false` by
+    /// default).
+    ///
+    /// Useful for terminal emulators and modal editors that bind chords such as `Ctrl+W`,
+    /// `Ctrl+N`, or `Cmd+K` without inhibiting shortcuts across the whole window. Returning `true`
+    /// from [`El::on_physical_input`] or [`El::on_key`] claims the key; returning `false` lets
+    /// normal routing continue and falls back to the menu (with
+    /// [`Tx::key_fallback`](crate::Tx::key_fallback) reporting `Some(KeyFallback::Menu)` for
+    /// native menu accelerators). Call [`Tx::defer_to_menu`](crate::Tx::defer_to_menu) and return
+    /// `false` to release an unclaimed key straight to the menu ahead of outer `El::on_key` and
+    /// `App::on_key` handlers.
+    #[inline]
+    pub fn claims_menu_keys(mut self, enabled: bool) -> Self {
+        if self.cold.focus.claims_menu_keys != enabled {
+            self.cold_mut().focus.claims_menu_keys = enabled;
+        }
         self
     }
     /// Override whether a secondary press (right-click) outside this dismissible modal reposts
@@ -236,5 +310,42 @@ impl El {
             return self;
         }
         self.set_modal_scope_inner(host.into())
+    }
+    /// Keeps the element keyed `key`, its descendants, and non-modal overlays anchored to or
+    /// portaled from it live while this modal is open, without dismissing it (for example a tab
+    /// strip, titlebar, or IME/formatting toolbar). Chainable to allow multiple accessories.
+    ///
+    /// Unlike [`El::modal_exempt`], which applies globally across every active modal, an accessory
+    /// only exempts `key` from modal layers that declare it: any other active modal whose isolation
+    /// covers that element (such as an inner blocking [`El::modal_trap`] or an enclosing
+    /// whole-window modal) without also listing `key` still blocks it.
+    ///
+    /// Pointer, hover, cursor, window drag/resize, and accessibility follow [`El::modal_exempt`]
+    /// semantics, while initial modal focus and `Tab`/`Shift+Tab` stay trapped inside the modal.
+    /// Pointer focus and IME preservation follow explicit [`El::preserve_focus_on_press`] and
+    /// [`El::keeps_text_selection`] on the accessory subtree. Ignored on non-modals or empty keys.
+    pub fn modal_accessory(self, key: impl Into<String>) -> Self {
+        if self.handlers.get().is_none_or(|h| h.rare_get().is_none_or(|r| r.modal.is_none())) {
+            return self;
+        }
+        self.add_modal_accessory_inner(key.into())
+    }
+    /// Keeps this element, its descendants, and non-modal overlays anchored to or portaled from it
+    /// live outside active modal isolation (default `false`), for custom window chrome such as
+    /// titlebar drag bands and caption buttons.
+    ///
+    /// Exempt subtrees stay reachable for pointer events, hover, cursor resolution, window drag
+    /// and resize (including [`El::window_drag`], [`El::window_drag_only`], and
+    /// [`El::window_resize`], while respecting [`El::no_window_drag`] and [`El::inert`]), and
+    /// accessibility across whole-window and scoped modals without dismissing those modals. `Tab`
+    /// cycling and initial modal focus stay trapped inside the modal and exclude exempt chrome.
+    ///
+    /// Paint and hit order remain governed by the element tree: place exempt chrome above any
+    /// modal scrim so it receives hits in front of the scrim.
+    pub fn modal_exempt(mut self, exempt: bool) -> Self {
+        if exempt || self.cold.modal_exempt {
+            self.cold_mut().modal_exempt = exempt;
+        }
+        self
     }
 }

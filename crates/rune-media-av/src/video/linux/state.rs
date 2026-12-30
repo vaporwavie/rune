@@ -69,25 +69,21 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
 }
 
 /// Formats a GStreamer bus error message concisely without leaking raw multiline debug dumps.
+#[cfg_attr(not(test), allow(dead_code))]
 #[cold]
 #[inline(never)]
 pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
-    let msg = message.trim();
-    let base = if msg.is_empty() { "GStreamer playback error" } else { msg };
-    let hint = debug
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .and_then(|d| {
-            if contains_ascii_ignore_case(d, b"missing") && contains_ascii_ignore_case(d, b"plugin") {
-                Some("missing GStreamer codec plugin")
-            } else {
-                None
-            }
-        });
-    match hint {
-        Some(extra) => format!("{base} ({extra}; {MISSING_GSTREAMER_HINT})"),
-        None => base.to_owned(),
-    }
+    super::diagnostics::format_gst_error_with_missing(message, debug, &[])
+}
+
+/// Returns `true` when a GStreamer error message or debug string reports failed caps negotiation.
+pub(crate) fn is_gst_not_negotiated(message: &str, debug: Option<&str>) -> bool {
+    let has = |s: &str| {
+        [b"not-negotiated".as_slice(), b"could not negotiate", b"failed to negotiate"]
+            .iter()
+            .any(|n| contains_ascii_ignore_case(s, n))
+    };
+    has(message) || debug.is_some_and(has)
 }
 
 /// `playbin`/`playbin3` `flags` property string for a playback session.
@@ -140,7 +136,7 @@ pub(super) fn validate_headers(headers: &[(String, String)]) -> Result<(), Strin
 
 /// Fast, side-effect-free syntax validation run when a [`Player`](super::super::Player) is
 /// constructed. Never touches the filesystem or loads GStreamer.
-pub(super) fn validate_source_syntax(
+pub(in crate::video) fn validate_source_syntax(
     source: &MediaSource,
     headers: &[(String, String)],
 ) -> Result<(), String> {
@@ -160,6 +156,7 @@ pub(super) fn validate_source_syntax(
         }
         MediaSource::Url(url) => validate_url(url).map(|_| ()),
         MediaSource::Stream(stream) => {
+            if stream.is_live_segments() { return Err("segment-based live streams (MediaStream::live_segments) are currently supported on macOS and iOS; use MediaStream::live on Linux".into()); }
             if stream.is_empty() {
                 return Err("media stream is empty".into());
             }
@@ -273,6 +270,7 @@ pub(super) fn resolve_source_for_open(
         MediaSource::File(path) => path_to_file_uri(path).map(ResolvedSource::Uri),
         MediaSource::Url(url) => validate_url(url).map(ResolvedSource::Uri),
         MediaSource::Stream(stream) => {
+            if stream.is_live_segments() { return Err("segment-based live streams (MediaStream::live_segments) are currently supported on macOS and iOS; use MediaStream::live on Linux".into()); }
             if stream.is_empty() {
                 return Err("media stream is empty".into());
             }
@@ -318,19 +316,22 @@ pub(super) fn normalize_duration_ns(dur_ns: Option<i64>) -> f64 {
 /// Cross-platform stand-in payload for [`DecodedFrame::Dmabuf`] so `LinuxMediaHost` turn tests
 /// exercise both delivery variants on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
-pub(super) struct StubDmabuf {
+pub(crate) struct StubDmabuf {
     pub(super) size: [u32; 2],
     pub(super) fourcc: u32,
     pub(super) modifier: u64,
 }
 
 /// One decoded video frame ready to push into [`NativeSurface`](crate::NativeSurface).
-pub(super) enum DecodedFrame {
+pub(crate) enum DecodedFrame {
     /// System-memory frame unpacked on CPU (`push_bytes`).
     #[cfg_attr(not(test), allow(dead_code))]
     Bytes(ByteFrame),
     /// System-memory frame unpacked into reusable pooled plane buffers.
-    PooledBytes(super::pool::PooledByteFrame),
+    PooledBytes(crate::frame::plane_pool::PooledByteFrame),
+    /// System-memory frame borrowing directly from a read-mapped `GstBuffer`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    MappedBytes(crate::native_surface::MappedByteFrame),
     /// Zero-copy Linux dmabuf frame imported on the Vulkan GPU (`push_dmabuf`).
     #[cfg(target_os = "linux")]
     Dmabuf(crate::native_surface::linux::Dmabuf),
@@ -349,20 +350,21 @@ pub(super) trait LinuxMediaHost {
         headers: &[(String, String)],
         kind: Kind,
         video_only: bool,
-        muted: bool,
-        volume: f32,
+        muted: bool, volume: f32, output_device: Option<&str>,
     ) -> Result<(), String>;
     fn stop_worker(&mut self);
     fn item(&self) -> Item;
     fn meta(&self) -> Option<Meta>;
     fn set_muted(&mut self, muted: bool);
     fn set_volume(&mut self, volume: f32);
+    fn set_output_device(&mut self, _device_id: Option<&str>) {}
     fn seek_to(&mut self, at: f64, exact: bool, rate: f32);
     fn set_rate(&mut self, rate: f32);
     fn restart(&mut self, rate: f32);
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
+    fn buffering(&self) -> bool { false }
     fn note_pulled(&mut self, now: Instant);
     fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(DecodedFrame, f64, u64)>;
     fn push_frame(&mut self, frame: DecodedFrame, frame_id: u64) -> Result<(), String>;
@@ -652,9 +654,8 @@ fn carry_effects(
         match effect {
             Effect::AskPoster(..)
             | Effect::ShowPoster
-            | Effect::Orient
-            | Effect::SetOutputDevice
-            | Effect::MakePlayer => {}
+            | Effect::Orient | Effect::MakePlayer => {}
+            Effect::SetOutputDevice => host.set_output_device(c.output_device.as_deref()),
             Effect::DropPlayer => host.stop_worker(),
             Effect::ReadFacts => {
                 if let Some(meta) = host.meta() {
@@ -697,9 +698,8 @@ pub(super) fn run_linux_turn(
     }
 
     if !c.stage.has_player() || !host.has_worker() {
-        if let Err(err) =
-            host.start_worker(source, headers, c.kind, c.video_only, c.muted, c.volume)
-        {
+        let dev = c.output_device.as_deref();
+        if let Err(err) = host.start_worker(source, headers, c.kind, c.video_only, c.muted, c.volume, dev) {
             c.fail(err);
             return false;
         }
@@ -728,6 +728,7 @@ pub(super) fn run_linux_turn(
     carry_effects(c, host, eff);
 
     if !c.stage.ready() {
+        c.sync_buffering(host.buffering());
         return true;
     }
 
@@ -767,7 +768,7 @@ pub(super) fn run_linux_turn(
 
     let eff = step(c, Event::Finish { now });
     carry_effects(c, host, eff);
-
+    c.sync_buffering(host.has_worker() && host.buffering());
     c.active() && !c.failed()
 }
 

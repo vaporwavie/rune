@@ -14,6 +14,7 @@
 
 mod area;
 mod diagram;
+mod fill_rule;
 mod gradient;
 mod live;
 mod path;
@@ -28,6 +29,7 @@ pub use diagram::{
     DiagramPathTransform, MAX_RECORD_OFFSET_TEXELS, PathBackendChoice, PathBudget, PathCommand,
     PathFallbackReason,
 };
+pub use fill_rule::{ClipOp, FillRule};
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
 pub use live::LiveShape;
 pub use path::{Path, PathSample};
@@ -40,13 +42,14 @@ pub use stroke::{
 };
 #[doc(hidden)]
 pub use stroke::{
-    clear_stroke_scratch, expand_opaque_dashed_stroke_into, expand_stroke, expand_stroke_into,
-    trim_stroke_scratch,
+    clear_stroke_scratch, expand_opaque_dashed_stroke_clipped_into,
+    expand_opaque_dashed_stroke_into, expand_stroke, expand_stroke_clipped_into,
+    expand_stroke_into, trim_stroke_scratch,
 };
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
-pub use triangulate::{triangulate, triangulate_compound};
+pub use triangulate::{triangulate, triangulate_compound, triangulate_compound_in_bounds};
 
 use rune_core::color::Color;
 
@@ -61,29 +64,7 @@ pub enum LineCap {
     Square,
 }
 
-/// Determines which regions of a compound or self-intersecting [`Path`] are filled, following the
-/// SVG 2 / CSS `fill-rule` and HTML Canvas `CanvasFillRule` conventions.
-///
-/// ```
-/// use rune_core::Color;
-/// use rune_shape::{FillRule, Path, Shape};
-///
-/// let ring = Path::new()
-///     .move_to([0.0, 0.0]).line_to([40.0, 0.0]).line_to([40.0, 40.0]).line_to([0.0, 40.0]).close()
-///     .move_to([10.0, 10.0]).line_to([30.0, 10.0]).line_to([30.0, 30.0]).line_to([10.0, 30.0]).close();
-/// let shape = Shape::new().fill_path_with(&ring, FillRule::EvenOdd, Color::WHITE);
-/// assert!(!shape.is_empty());
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FillRule {
-    /// A point is inside when its signed winding number across all contours is non-zero
-    /// (CSS/SVG `nonzero`, the default).
-    #[default]
-    NonZero,
-    /// A point is inside when a ray from the point crosses an odd number of contour edges
-    /// (CSS/SVG `evenodd`).
-    EvenOdd,
-}
+
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
@@ -124,10 +105,10 @@ pub enum Op {
     Rect { rect: [f32; 4], radius: f32, color: Color },
     RectCorners(Box<RectCornersOp>),
     Tris(Box<TrisOp>),
-    FillGradient { points: Vec<[f32; 2]>, gradient: Box<Gradient> },
-    FillCompoundGradient { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, gradient: Box<Gradient> },
-    FillAreaGradient { area: Area, gradient: Box<Gradient> },
-    RectGradient { rect: [f32; 4], radii: [f32; 4], gradient: Box<Gradient> },
+    FillGradient { points: Vec<[f32; 2]>, gradient: u32 },
+    FillCompoundGradient { contours: Vec<Vec<[f32; 2]>>, rule: FillRule, gradient: u32 },
+    FillAreaGradient { area: Area, gradient: u32 },
+    RectGradient { rect: [f32; 4], radii: [f32; 4], gradient: u32 },
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -163,6 +144,9 @@ impl Op {
 pub struct Shape {
     #[doc(hidden)]
     pub ops: Vec<Op>,
+    /// Contiguous side arena storing [`Gradient`] payloads indexed by `u32` from gradient [`Op`]
+    /// variants (empty until a gradient is pushed; cleared without releasing capacity).
+    gradients: Vec<Gradient>,
     /// Coordinates span this box and stretch to the element's size (SVG `viewBox` with
     /// `preserveAspectRatio="none"`); stroke widths stay in points.
     #[doc(hidden)]
@@ -179,7 +163,7 @@ impl Shape {
 
     /// Creates an empty [`Shape`] with room for at least `cap` operations pre-allocated.
     pub fn with_capacity(cap: usize) -> Shape {
-        Shape { ops: Vec::with_capacity(cap), view_box: None, fixed_arity: false }
+        Shape { ops: Vec::with_capacity(cap), gradients: Vec::new(), view_box: None, fixed_arity: false }
     }
 
     /// Marks this shape for fixed GPU instance arity so alpha- or edge-culled primitives emit
@@ -189,11 +173,34 @@ impl Shape {
         self
     }
 
-    /// Removes all operations and resets `view_box` and `fixed_arity` while retaining capacity.
+    /// Removes all operations and gradients and resets `view_box` and `fixed_arity` while
+    /// retaining backing capacity.
     pub fn clear(&mut self) {
         self.ops.clear();
+        self.gradients.clear();
         self.view_box = None;
         self.fixed_arity = false;
+    }
+
+    /// Appends `gradient` to the side arena and returns its index for gradient [`Op`] variants.
+    #[doc(hidden)]
+    #[inline]
+    pub fn push_gradient(&mut self, gradient: Gradient) -> u32 {
+        push_gradient_into(&mut self.gradients, gradient)
+    }
+
+    /// Returns the [`Gradient`] stored at `idx` in this shape's side arena.
+    #[doc(hidden)]
+    #[inline]
+    pub fn gradient(&self, idx: u32) -> &Gradient {
+        &self.gradients[idx as usize]
+    }
+
+    /// Returns all [`Gradient`] payloads stored in this shape's side arena.
+    #[doc(hidden)]
+    #[inline]
+    pub fn gradients(&self) -> &[Gradient] {
+        &self.gradients
     }
 
     /// An open polyline through `points`, `width` points wide, with round caps and joints.
@@ -263,14 +270,14 @@ impl Shape {
             .filter(|sub| sub.points.len() >= 3)
             .map(|sub| sub.points.clone())
             .collect();
-        if !contours.is_empty() {
+        if !contours.is_empty() || rule.is_inverse() {
             self.ops.push(Op::FillCompound { contours, rule, color, anti_alias });
         }
         self
     }
 
     fn push_fill_area(mut self, area: &Area, color: Color, anti_alias: bool) -> Shape {
-        if !area.is_empty() {
+        if !area.is_empty() || area.rule().is_inverse() {
             self.ops.push(Op::FillArea { area: area.clone(), color, anti_alias });
         }
         self
@@ -484,8 +491,9 @@ impl Shape {
 
     pub fn is_empty(&self) -> bool { self.ops.is_empty() }
 
-    /// Approximate heap bytes owned by this [`Shape`] (`ops` backing storage plus per-op point,
-    /// contour, area, diagram, stroke-style, and gradient-stop buffers; excludes `size_of::<Self>()`).
+    /// Approximate heap bytes owned by this [`Shape`] (`ops` and `gradients` backing storage plus
+    /// per-op point, contour, area, diagram, stroke-style, and gradient-stop buffers; excludes
+    /// `size_of::<Self>()`).
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> usize {
         let vec_bytes = |cap: usize, elem: usize| cap.saturating_mul(elem);
@@ -496,17 +504,23 @@ impl Shape {
                 .sum();
             vec_bytes(contours.capacity(), std::mem::size_of::<Vec<[f32; 2]>>()).saturating_add(inner)
         };
-        let mut bytes = vec_bytes(self.ops.capacity(), std::mem::size_of::<Op>());
+        let mut bytes = vec_bytes(self.ops.capacity(), std::mem::size_of::<Op>())
+            .saturating_add(vec_bytes(self.gradients.capacity(), std::mem::size_of::<Gradient>()));
+        for gradient in &self.gradients {
+            bytes = bytes.saturating_add(gradient.heap_bytes());
+        }
         for op in &self.ops {
             let op_bytes = match op {
-                Op::Stroke { points, .. } | Op::Fill { points, .. } => {
+                Op::Stroke { points, .. } | Op::Fill { points, .. } | Op::FillGradient { points, .. } => {
                     vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>())
                 }
                 Op::StrokeStyled(styled) => std::mem::size_of::<StyledStrokeOp>()
                     .saturating_add(vec_bytes(styled.points.capacity(), std::mem::size_of::<[f32; 2]>()))
                     .saturating_add(styled.style.heap_bytes()),
-                Op::FillCompound { contours, .. } => contours_bytes(contours),
-                Op::FillArea { area, .. } => area.retained_bytes(),
+                Op::FillCompound { contours, .. } | Op::FillCompoundGradient { contours, .. } => {
+                    contours_bytes(contours)
+                }
+                Op::FillArea { area, .. } | Op::FillAreaGradient { area, .. } => area.retained_bytes(),
                 Op::FillDiagram { spec, budget, .. } => {
                     spec.retained_bytes()
                         .saturating_add(if budget.is_some() { std::mem::size_of::<PathBudget>() } else { 0 })
@@ -515,19 +529,7 @@ impl Shape {
                 Op::Tris(tris) => std::mem::size_of::<TrisOp>()
                     .saturating_add(vec_bytes(tris.points.capacity(), std::mem::size_of::<[f32; 2]>()))
                     .saturating_add(vec_bytes(tris.colors.capacity(), std::mem::size_of::<Color>())),
-                Op::FillGradient { points, gradient } => std::mem::size_of::<Gradient>()
-                    .saturating_add(vec_bytes(points.capacity(), std::mem::size_of::<[f32; 2]>()))
-                    .saturating_add(gradient.heap_bytes()),
-                Op::FillCompoundGradient { contours, gradient, .. } => std::mem::size_of::<Gradient>()
-                    .saturating_add(contours_bytes(contours))
-                    .saturating_add(gradient.heap_bytes()),
-                Op::FillAreaGradient { area, gradient } => std::mem::size_of::<Gradient>()
-                    .saturating_add(area.retained_bytes())
-                    .saturating_add(gradient.heap_bytes()),
-                Op::RectGradient { gradient, .. } => {
-                    std::mem::size_of::<Gradient>().saturating_add(gradient.heap_bytes())
-                }
-                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } => 0,
+                Op::Segment { .. } | Op::Hidden | Op::Rect { .. } | Op::RectGradient { .. } => 0,
             };
             bytes = bytes.saturating_add(op_bytes);
         }
@@ -587,9 +589,13 @@ impl Shape {
             Op::Segment { a, b, .. } => dist(*a, *b),
             _ => 0.0,
         }).sum();
-        let (from, at) = (start * total, t * total);
+        let (from, at) = (
+            if start <= 0.0 { 0.0 } else { start * total },
+            if t <= 0.0 { 0.0 } else { t * total },
+        );
         let mut done = 0.0;
         let mut ops = Vec::new();
+        let mut gradients = Vec::new();
         for op in &self.ops {
             match op {
                 Op::Stroke { .. } | Op::StrokeStyled(..) => {
@@ -602,7 +608,7 @@ impl Shape {
                     let (lo, hi) = (from.max(done), at.min(done + l));
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
-                    } else if hi > lo {
+                    } else if hi > lo && l.is_finite() {
                         // Sized for the closing point up front, so pushing it never reallocates.
                         let mut ring = Vec::with_capacity(points.len() + usize::from(closed));
                         ring.extend_from_slice(points);
@@ -643,7 +649,7 @@ impl Shape {
                     let (lo, hi) = (from.max(done), at.min(done + l));
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
-                    } else if hi > lo && l > 0.0 {
+                    } else if hi > lo && l > 0.0 && l.is_finite() {
                         let k0 = ((lo - done) / l).clamp(0.0, 1.0);
                         let k1 = ((hi - done) / l).clamp(0.0, 1.0);
                         let lerp = |k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
@@ -654,7 +660,7 @@ impl Shape {
                 Op::Hidden => ops.push(Op::Hidden),
                 _ => {
                     let a = fill_fade(total, done, at, t);
-                    if a <= 0.0 {
+                    if !a.is_finite() || a <= 0.0 {
                         continue;
                     }
                     let mut next = op.clone();
@@ -669,15 +675,24 @@ impl Shape {
                         Op::FillGradient { gradient, .. }
                         | Op::FillCompoundGradient { gradient, .. }
                         | Op::FillAreaGradient { gradient, .. }
-                        | Op::RectGradient { gradient, .. } => **gradient = gradient.with_alpha(a),
+                        | Op::RectGradient { gradient, .. } => {
+                            *gradient = push_gradient_into(&mut gradients, self.gradient(*gradient).with_alpha(a));
+                        }
                         Op::Stroke { .. } | Op::StrokeStyled(..) | Op::Segment { .. } | Op::Hidden => unreachable!(),
                     }
                     ops.push(next);
                 }
             }
         }
-        Shape { ops, view_box: self.view_box, fixed_arity: self.fixed_arity }
+        Shape { ops, gradients, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }
+}
+
+#[inline]
+fn push_gradient_into(gradients: &mut Vec<Gradient>, gradient: Gradient) -> u32 {
+    let idx = u32::try_from(gradients.len()).expect("Shape gradient arena exceeds u32::MAX");
+    gradients.push(gradient);
+    idx
 }
 
 /// How many points of line a fill fades in over as [`Shape::drawn`] reaches it.
@@ -714,12 +729,14 @@ pub fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
 
 #[doc(hidden)]
 pub fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    (dx * dx + dy * dy).sqrt()
+    (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
 /// Segments for a curve whose control polygon is `length` long.
 fn segments(length: f32) -> usize {
+    if !length.is_finite() || length <= 0.0 {
+        return if length == f32::INFINITY { 256 } else { 1 };
+    }
     ((length / TOLERANCE).sqrt() * 0.5).ceil().clamp(1.0, 256.0) as usize
 }
 
@@ -730,10 +747,13 @@ fn fill_fade(total: f32, done: f32, at: f32, t: f32) -> f32 {
         1.0
     } else {
         let ramp = DRAW_RAMP.min(done);
-        ((at - (done - ramp)) / ramp).clamp(0.0, 1.0)
+        let a = ((at - (done - ramp)) / ramp).clamp(0.0, 1.0);
+        if a.is_finite() { a } else { 0.0 }
     }
 }
 
 #[cfg(test)]
 #[path = "shape_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod inverse_hairline_tests;

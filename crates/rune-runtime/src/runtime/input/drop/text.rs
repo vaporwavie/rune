@@ -116,7 +116,11 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn take_over_for_drop(&mut self) -> (FileDragId, Option<(String, Option<DragOperation>)>) {
+        self.cancel_pending_uri_preview_read();
         let prev = self.pointer.file_drag.over.take();
+        if prev.is_some() {
+            self.stop_file_drag_edge_scroll();
+        }
         let id = prev.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
         let prev_override = prev.and_then(|o| {
             let aim = o.aimed.flatten()?;
@@ -127,7 +131,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn text_target_in_chain(&self, chain: &[usize]) -> Option<Target> {
         chain.iter().copied().find_map(|i| {
-            let drop = self.tree.nodes[i].handlers.drop.as_ref()?;
+            let drop = self.tree.node(i).handlers.drop.as_ref()?;
             drop.takes_text_drop().then_some(Target { i, files: Vec::new(), rejected: Vec::new(), opaque: true })
         })
     }
@@ -143,7 +147,7 @@ impl RuntimeCore {
     /// to any explicit `El::on_drop_text` target at or inside it.
     #[doc(hidden)] pub fn input_text_drop_target_in_chain(&self, chain: &[usize]) -> Option<usize> {
         for &i in chain {
-            if self.tree.nodes[i].handlers.drop.as_ref().is_some_and(|d| d.takes_text_drop()) {
+            if self.tree.node(i).handlers.drop.as_ref().is_some_and(|d| d.takes_text_drop()) {
                 return None;
             }
             if let Some(ji) = self.textbox_input(i) && self.can_drop_text_into_input(ji) {
@@ -188,9 +192,9 @@ impl RuntimeCore {
         let mut claimed = false;
         let mut ask_armed = false;
         if let Some(Target { i, .. }) = target
-            && let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned()
+            && let Some(drop) = self.tree.node(i).handlers.drop.as_deref().cloned()
         {
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             let mut resolved_op = operation.or_else(|| base_feedback.resolved_operation(meta.mods));
             let mut had_override = drop.feedback.is_some();
             if operation.is_none()

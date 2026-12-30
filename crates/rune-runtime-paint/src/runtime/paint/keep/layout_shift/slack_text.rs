@@ -51,7 +51,7 @@ use crate::runtime::paint::PaintSlotExt;
     {
         return None;
     }
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     if n.input.is_some()
         || n.scroll.is_some()
         || n.material.is_some()
@@ -94,6 +94,7 @@ use crate::runtime::paint::PaintSlotExt;
             || tc.text_columns.is_active()
             || tc.text_indent < 0.0
             || tc.trailing_last_line.is_some()
+            || tc.ellipsis_el.is_some()
             || tc.positioned.is_some()
             || !tc.inline_boxes.is_empty()
             || !tc.inline_anchors.is_empty()
@@ -105,10 +106,10 @@ use crate::runtime::paint::PaintSlotExt;
     {
         return None;
     }
-    let raw_ins = rt.tree.tables.node_inset(n);
+    let raw_ins = rt.node_inset(n);
     let ins_x = (raw_ins[0] + raw_ins[2]) * s;
     let full_w = flow.full_width();
-    let laid_out = (n.local.w - raw_ins[0] - raw_ins[2]).max(0.0) * s;
+    let laid_out = (rt.node_w(n) - raw_ins[0] - raw_ins[2]).max(0.0) * s;
     let old_box_w = (old_drawn0[2] * s - ins_x).max(0.0);
     let new_box_w = (cur_drawn0[2] * s - ins_x).max(0.0);
     if full_w > 0.0 && (laid_out <= 0.0 || full_w > laid_out.min(old_box_w).min(new_box_w)) {
@@ -140,7 +141,7 @@ use crate::runtime::paint::PaintSlotExt;
             raw_edges[3] = raw_edges[1] + row_h;
         }
         let sp = crate::runtime::paint::build::scroll_pose::resolve_scroll_pose_y(
-            &rt.scene,
+            rt.scene_ctx(),
             n.id,
             None,
             sr0,
@@ -149,7 +150,7 @@ use crate::runtime::paint::PaintSlotExt;
             row_h,
             n.vis.origin,
             [None, None],
-            [n.local.w, n.local.h],
+            { let (w, h) = rt.node_size(n); [w, h] },
             [0.0; 2],
             pinh,
             1.0,
@@ -279,7 +280,7 @@ use crate::runtime::paint::PaintSlotExt;
             {
                 let (mut exp_bounds, mut exp_ink) = (new_bounds, ink_bounds);
                 for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
-                    if q.params[1] == crate::render::KIND_LAYER_END {
+                    if q.kind() == Some(crate::render::Kind::LayerEnd) {
                         continue;
                     }
                     let rq = shift::reach(q);
@@ -299,7 +300,7 @@ use crate::runtime::paint::PaintSlotExt;
             }
         } else {
             for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
-                if q.params[1] == crate::render::KIND_LAYER_END {
+                if q.kind() == Some(crate::render::Kind::LayerEnd) {
                     continue;
                 }
                 let rq = shift::reach(q);

@@ -4,12 +4,15 @@
 pub mod cache;
 #[doc(hidden)]
 pub mod descriptors;
+#[doc(hidden)]
+pub use descriptors::{should_use_warp_pinned_layer_composite, warp_pinned_layer_composite};
 pub mod fullscreen;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;
 
 use super::{
-    ATLAS_PAGE0_START_ROWS, Blend, Globals, Instance, Renderer, dxbc, metallib,
+    ATLAS_PAGE0_START_ROWS, Blend, Globals, Instance, Renderer, SPATIAL_TABLE_BYTES, SpatialNode,
+    dxbc, metallib,
     shader_check::{self, ShaderError, UberCheck},
     variant,
     warm::WarmRenderer,
@@ -26,7 +29,7 @@ pub const GPU_IMAGE_COPY_ON_GROW: bool = !cfg!(target_vendor = "apple");
 /// ([`Renderer::set_format`]) over their `try_*` forms.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn shader_panic(error: ShaderError) -> ! {
     panic!("{error}")
 }
@@ -37,6 +40,18 @@ fn shader_panic(error: ShaderError) -> ! {
 #[inline]
 pub fn default_srgb_blend(format: rune_gpu::TextureFormat) -> bool {
     matches!(format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm)
+}
+
+/// Whether a newly created renderer starts on the lighter `Classic` uber shader instead of
+/// compiling Windfoil (`outline.wgsl`) up front.
+#[inline]
+pub(crate) fn starts_classic(device: &rune_gpu::Device) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    { let _ = device; true }
+    #[cfg(target_os = "linux")]
+    { let info = device.adapter_info(); vulkan_cache::is_slow_embedded_vulkan_adapter(info.backend, &info.name) }
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "linux")))]
+    { let _ = device; false }
 }
 
 impl Renderer {
@@ -50,7 +65,7 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn try_new_warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
-        Self::try_create_warm(device, format, cfg!(any(target_os = "macos", target_os = "android")))
+        Self::try_create_warm(device, format, starts_classic(device))
     }
 
     pub fn try_create(
@@ -82,6 +97,20 @@ impl Renderer {
             usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
+        let spatial_raw = device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("spatial nodes"),
+            size: SPATIAL_TABLE_BYTES as u64,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        if let Ok(mut range) = spatial_raw.slice(..).get_mapped_range_mut() {
+            let row = bytemuck::bytes_of(&SpatialNode::IDENTITY);
+            for chunk in range.chunks_exact_mut(row.len()) {
+                chunk.copy_from_slice(row);
+            }
+        }
+        spatial_raw.unmap();
+        let spatial_buf = rune_staging::OwnedBuffer::from(spatial_raw);
         let stand_in = rune_staging::OwnedTexture::from(Self::texture(device, "image atlas", rune_gpu::TextureFormat::Rgba8UnormSrgb, 1, 1));
         let image_sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("image linear"),
@@ -264,10 +293,12 @@ impl Renderer {
         let pipeline_cache = cache::for_device(device).map(|c| std::sync::Arc::downgrade(&c));
         cache::flush_pipeline_cache_async(device);
         // Linux/glibc trims arena fragmentation once after startup Vulkan shader compilation;
-        // macOS skips this pre-Frame-1 hook so startup never spawns a relief pass before Frame 1 /
-        // Frame 2 pipelines and archive release complete (idle rest at `REST_AFTER` runs relief).
+        // macOS and precompiled Windfoil (no runtime WGSL compile) skip this pre-Frame-1 hook so
+        // startup never triggers a no-op call or relief pass before Frame 1 / Frame 2 complete.
         #[cfg(not(target_arch = "wasm32"))]
-        if !cfg!(target_os = "macos") {
+        if !cfg!(target_os = "macos")
+            && !matches!(uber, variant::Uber::Windfoil { source: variant::Source::Precompiled, .. })
+        {
             crate::host::maybe_trim_heap_post_compile();
         }
         let adapter_info = device.adapter_info();
@@ -284,7 +315,7 @@ impl Renderer {
             allow_atlas_t2t_copy,
             ATLAS_PAGE0_START_ROWS,
         ));
-        let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
+        let bind_group = Self::bind_group(device, &bgl, &globals, &spatial_buf, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
@@ -295,7 +326,7 @@ impl Renderer {
         );
         let spare_policy = super::layers_core::policy::SparePolicy::for_adapter_info(&adapter_info);
         #[cfg(any(test, feature = "test-hooks"))]
-        let (effect_warm, layers) = {
+        let (effect_warm, mut layers) = {
             let mut ew = super::layers_core::EffectWarmSlot::default();
             let mut l = super::layers_core::LayersCore::with_spare_policy(spare_policy);
             crate::ensure_fx_bootstrap();
@@ -305,13 +336,14 @@ impl Renderer {
             (ew, l)
         };
         #[cfg(not(any(test, feature = "test-hooks")))]
-        let (effect_warm, layers) = (
+        let (effect_warm, mut layers) = (
             super::layers_core::EffectWarmSlot::default(),
             super::layers_core::LayersCore::with_spare_policy(spare_policy),
         );
+        layers.mobile_tbdr = crate::renderer_kind::is_mobile_tbdr_adapter(&adapter_info);
         Ok(WarmRenderer {
             effect_warm,
-            first_frame_submitted: std::sync::atomic::AtomicBool::new(false),
+            first_frame_submitted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "media")]
             surfaces_building: None,
             pipeline,
@@ -326,6 +358,7 @@ impl Renderer {
             bind_group,
             bind_layout: bgl,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd: variant::Lcd::Unbuilt,
@@ -333,6 +366,11 @@ impl Renderer {
             lcd_draining: Default::default(),
             pinned: None,
             pinned_extra: Vec::new(),
+            #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
+            pinned_building: variant::PinnedState::for_warp(
+                rune_gpu::present_policy::is_dx12_warp(&adapter_info),
+            ),
+            #[cfg(not(all(target_os = "windows", any(feature = "uber-shaders", test))))]
             pinned_building: variant::PinnedState::default(),
             element_shader_worker: Default::default(),
             kinds: Vec::new(),
@@ -405,7 +443,7 @@ impl Renderer {
         }
         #[cfg(any(feature = "uber-shaders", test))]
         {
-            let wgsl = match uber {
+            let shader = match uber {
                 cache::UberKey::Windfoil { precompiled } => {
                     #[cfg(target_os = "windows")]
                     if precompiled && let Some(pair) = dxbc::uber(device, &mut make_pipeline) {
@@ -417,7 +455,7 @@ impl Renderer {
                     }
                     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     let _ = precompiled;
-                    variant::windfoil_wgsl()
+                    dxbc::Shaders::from_windfoil_wgsl(device, variant::windfoil_wgsl())
                 }
                 cache::UberKey::Classic { precompiled } => {
                     #[cfg(target_os = "macos")]
@@ -426,10 +464,9 @@ impl Renderer {
                     }
                     #[cfg(not(target_os = "macos"))]
                     let _ = precompiled;
-                    metallib::uber_wgsl()
+                    dxbc::Shaders::from_wgsl(device, Some("uber"), metallib::uber_wgsl())
                 }
             };
-            let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
             let built = make_pipeline(&shader);
             (shader, built)
         }
@@ -557,6 +594,10 @@ impl Renderer {
             cache::flush_pipeline_cache_async(device);
         } else if for_main_pass && format != self.format {
             self.ensure_compact_glyph_extra_format(device, format);
+        }
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
+        if format != self.format && self.warp_needs_reflatten_on_format_change() {
+            self.reflatten_warp_spatial_now(Some(device));
         }
     }
 
@@ -692,11 +733,16 @@ impl Renderer {
         #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
+            s.set_target_format(format);
         }
         if self.layer_format() != old_layer_fmt {
             self.invalidate_layer_format(old_layer_fmt);
         }
         self.register_dependent_format(device, format, true);
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
+        if self.warp_needs_reflatten_on_format_change() {
+            self.reflatten_warp_spatial_now(Some(device));
+        }
         Ok(())
     }
 

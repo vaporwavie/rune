@@ -74,6 +74,11 @@ mod heif;
 #[cfg(not(all(feature = "runtime", any(test, all(feature = "heif", any(unix, windows))))))]
 #[path = "heif/stub.rs"]
 mod heif;
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), any(test, all(feature = "webm", any(unix, windows)))))]
+mod webm;
+#[cfg(not(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown")), any(test, all(feature = "webm", any(unix, windows))))))]
+#[path = "webm/stub.rs"]
+mod webm;
 #[cfg(all(feature = "runtime", feature = "icc"))]
 mod icc;
 #[cfg(all(feature = "runtime", not(feature = "icc")))]
@@ -211,7 +216,7 @@ mod svg {
         max_side: u32,
         limits: ImageLimits,
         fonts: Vec<Arc<[u8]>>,
-        fallback_family: Option<Box<str>>,
+        fallback_family: Option<Box<str>>, reject_dropped_text: bool,
     }
 
     impl SvgRasterOptions {
@@ -220,7 +225,7 @@ mod svg {
                 max_side,
                 limits: ImageLimits::new(),
                 fonts: Vec::new(),
-                fallback_family: None,
+                fallback_family: None, reject_dropped_text: false,
             }
         }
 
@@ -237,10 +242,8 @@ mod svg {
             self
         }
 
-        pub fn limits(mut self, limits: ImageLimits) -> Self {
-            self.limits = limits;
-            self
-        }
+        pub fn limits(mut self, limits: ImageLimits) -> Self { self.limits = limits; self }
+        pub fn reject_dropped_text(mut self, reject: bool) -> Self { self.reject_dropped_text = reject; self }
     }
 
     #[cold]
@@ -334,16 +337,28 @@ mod webp {
 
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
+#[cfg(feature = "runtime")]
+pub use avif::avif_sequences_available;
+#[cfg(not(feature = "runtime"))]
+/// Returns `false` when `rune-image`'s `runtime` feature is disabled.
+#[inline]
+pub fn avif_sequences_available() -> bool {
+    false
+}
 #[doc(hidden)]
 pub use blocks::BlockPageMeta;
 pub use blocks::{BlockFormat, Blocks};
-pub use cache::{ImageCache, RgbaError};
+pub use cache::{ImageCache, ImageSlot, RgbaError};
 pub use color_info::{
     ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
     pq_eotf, pq_inv_eotf,
 };
 pub use contain::raster_rgba_contain;
 pub use cover::raster_rgba_cover;
+#[cfg(feature = "png")]
+pub use decode::ColorSpaceConversion;
+#[cfg(feature = "png")]
+pub use decode::PngDecodeOptions;
 pub use decode::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
 #[doc(hidden)]
@@ -353,6 +368,10 @@ pub use decode::png_rgba_bytes;
 pub use decode::png_rgba_bytes_srgb;
 #[cfg(feature = "png")]
 pub use decode::png_rgba8;
+#[cfg(feature = "png")]
+pub use decode::png_rgba8_with_limits;
+#[cfg(feature = "png")]
+pub use decode::png_rgba8_with_options;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
@@ -371,7 +390,8 @@ pub use gpu_upload::set_allowed_gpu_uploaders_for_test;
 pub use gpu_upload::test_scope::{
     ScopeGuard as GpuBudgetTestScopeGuard, enter as enter_gpu_budget_test_scope,
 };
-pub use heif::{HeifError, heif_available, heif_release};
+pub use heif::{HeifError, heif_available, heif_release, heif_sequences_available};
+pub use webm::{WebmError, webm_available, webm_release};
 pub use image::Image;
 pub use jpeg_encode::encode_jpeg_rgb8;
 pub use limits::ImageLimits;
@@ -419,6 +439,9 @@ pub use svg::sanitize::{
     SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };
 pub use svg::{SvgRasterOptions, svg_rgba_with_options};
+#[cfg(feature = "svg-text")]
+#[doc(hidden)]
+pub use svg::{SvgFontFallbackFn, SvgSharedFontBytes};
 #[cfg(feature = "svg")]
 #[doc(hidden)]
 pub mod native_svg {
@@ -460,7 +483,7 @@ use mips::mip_chain;
 #[cfg(all(
     test,
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png")
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(feature = "webm", any(unix, windows)))
 ))]
 #[allow(unused_imports)]
 use mips::mip_chain_eager;
@@ -548,11 +571,22 @@ const WAIT_DEFERRED: u8 = 1;
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const WAIT_READY: u8 = 2;
 
+/// Monotonic `WAIT_PENDING -> WAIT_DEFERRED -> WAIT_READY` state; writes hold `lock` (`Release`)
+/// so `WAIT_READY` returns lock-free (`Acquire`) and `cv` waits never miss a transition.
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
-type ReadyWait = (std::sync::Mutex<u8>, std::sync::Condvar);
+struct ReadyWait { state: std::sync::atomic::AtomicU8, lock: std::sync::Mutex<()>, cv: std::sync::Condvar }
 
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
-std::thread_local! {
+fn advance_ready_wait(ready_wait: &ReadyWait, target: u8) {
+    let _guard = ready_wait.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if target > ready_wait.state.load(std::sync::atomic::Ordering::Relaxed) {
+        ready_wait.state.store(target, std::sync::atomic::Ordering::Release);
+        ready_wait.cv.notify_all();
+    }
+}
+
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+rune_core::tls::thread_local! {
     /// Stack of `ReadyWait` allocation addresses whose post-ready notifications
     /// (`pixels.notify_all`, follower drains, cache `waker`) are currently running on this thread
     /// so a re-entrant `Image::wait()` on the same image returns immediately instead of
@@ -587,14 +621,7 @@ impl Drop for ReadyNotifyGuard {
                     }
                 })
                 .ok();
-            let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-            if self.target_wait == WAIT_READY {
-                *state = WAIT_READY;
-                self.ready_wait.1.notify_all();
-            } else if *state == WAIT_PENDING {
-                *state = WAIT_DEFERRED;
-                self.ready_wait.1.notify_all();
-            }
+            advance_ready_wait(&self.ready_wait, self.target_wait);
         }
     }
 }
@@ -654,7 +681,7 @@ impl State {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             last_requested_seq: std::sync::atomic::AtomicU64::new(next_request_seq()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            ready_wait: Arc::new((std::sync::Mutex::new(WAIT_PENDING), std::sync::Condvar::new())),
+            ready_wait: Arc::new(ReadyWait { state: std::sync::atomic::AtomicU8::new(WAIT_PENDING), lock: std::sync::Mutex::new(()), cv: std::sync::Condvar::new() }),
             reload: std::sync::Mutex::new(reload),
             gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
             waker,
@@ -767,32 +794,25 @@ impl State {
     /// Records that CPU decode completed while GPU tail publication is deferred, so pure-CPU
     /// `Image::wait` callers can return without deadlocking when no live uploader is registered.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn notify_wait_deferred(&self) {
-        let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *state == WAIT_PENDING {
-            *state = WAIT_DEFERRED;
-            self.ready_wait.1.notify_all();
-        }
-    }
+    pub(crate) fn notify_wait_deferred(&self) { advance_ready_wait(&self.ready_wait, WAIT_DEFERRED); }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn wait_ready(&self) {
+        use std::sync::PoisonError;
+        use std::sync::atomic::Ordering;
+        if self.ready_wait.state.load(Ordering::Acquire) == WAIT_READY { return; }
         let ptr = Arc::as_ptr(&self.ready_wait).addr();
-        if ACTIVE_READY_NOTIFY
-            .try_with(|stack| stack.borrow().contains(&ptr))
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let mut guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *guard == WAIT_PENDING || (*guard == WAIT_DEFERRED && self.has_any_live_uploader()) {
-            let (next, _) = self
-                .ready_wait
-                .1
-                .wait_timeout(guard, std::time::Duration::from_millis(5))
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next;
+        if ACTIVE_READY_NOTIFY.try_with(|s| s.borrow().contains(&ptr)).unwrap_or(false) { return; }
+        let mut guard = self.ready_wait.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            guard = match self.ready_wait.state.load(Ordering::Relaxed) {
+                WAIT_PENDING => self.ready_wait.cv.wait(guard).unwrap_or_else(PoisonError::into_inner),
+                // `GpuImageUploader` is weak and `is_live()` can flip false outside `rune-image`.
+                WAIT_DEFERRED if self.has_any_live_uploader() => self.ready_wait.cv
+                    .wait_timeout(guard, std::time::Duration::from_millis(5))
+                    .unwrap_or_else(PoisonError::into_inner).0,
+                _ => return,
+            };
         }
     }
-
 }

@@ -19,8 +19,10 @@ default = [
     "dbus",
     "desktop-shell",
     "devtools",
+    "dx12-backend",
     "headless",
     "json",
+    "kde-blur",
     "layer-effects",
     "macos-standard-menus",
     "media",
@@ -50,12 +52,14 @@ cpu-boot = ["dep:rune-cpu-boot"]
 dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-runtime/dbus"]
 desktop-shell = ["rune-el/desktop-shell", "rune-runtime/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
-frame-profile = ["tooling", "rune-el/frame-profile", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-runtime/frame-profile"]
+dx12-backend = ["rune-gpu/dx12-backend", "rune-media-surface?/dx12-backend", "rune-media-av?/dx12-backend", "rune-render-core/dx12-backend", "rune-render-fx?/dx12-backend"]
+frame-profile = ["dep:rune-json", "rune-el/frame-profile", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-runtime/frame-profile"]
 headless = ["rune-el/headless", "rune-runtime/headless"]
 hot = ["devtools", "rune-runtime/hot"]
 json = ["dep:rune-json", "rune-core/json", "rune-el/json", "rune-image/json", "rune-runtime/json"]
+kde-blur = ["rune-wayland/kde-blur"]
 keys-overlay = ["tooling"]
-layer-effects = ["rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "rune-present/retained-layers", "dep:rune-render-fx", "rune-render-core/uber-shaders", "rune-render-fx/uber-shaders"]
+layer-effects = ["rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "dep:rune-render-fx", "rune-render-core/uber-shaders", "rune-render-fx/uber-shaders"]
 macos-background-cursor = ["desktop-shell"]
 macos-standard-menus = ["desktop-shell"]
 native-surface = [
@@ -73,6 +77,7 @@ native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog"]
 partial-damage = ["rune-render-core/partial-damage"]
 png = ["text-full", "dep:rune-codecs", "rune-image/png", "rune-text/png", "rune-transfer/png"]
 retained-paint = ["rune-runtime/retained-paint"]
+svg-text = ["rune-image/svg-text"]
 test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render-core/test-gpu-noop", "rune-render-fx?/test-gpu-noop"]
 # Internal test hooks enabled by `rune`'s `[dev-dependencies]` for retained unit tests.
 test-hooks = [
@@ -85,6 +90,7 @@ test-hooks = [
     "rune-render-core/test-hooks",
     "rune-render-fx/test-hooks",
     "rune-runtime/test-helpers",
+    "rune-text/test-hooks",
 ]
 text-compare = ["png", "json"]
 text-edit = ["text-selection", "rune-el/text-edit", "rune-runtime/text-edit"]
@@ -98,6 +104,7 @@ virtual-list = ["rune-runtime/virtual-list"]
 # `rune_runtime::runtime::host_hooks::ensure_el_hooks()`. Never enable on standalone
 # `rune-host` WASM binaries that do not link `rune` (the extern symbol would fail to link).
 wasm-facade-bootstrap = []
+wayland-hdr10 = ["native-surface", "rune-gpu/effects-shaders"]
 web-surface = ["native-surface", "rune-media-surface?/web-surface"]
 web-video = ["media", "web-surface", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video"]
 wgpu-metal-fallback = []
@@ -129,7 +136,7 @@ rune-text = { workspace = true, default-features = false, features = ["lite-api"
 rune-transfer = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true }
@@ -156,6 +163,9 @@ rune-window = { workspace = true, features = ["windows"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rune-dbus = { workspace = true, optional = true }
+
+[dev-dependencies]
+rune-runtime = { workspace = true, features = ["test-helpers"] }
 
 [lints]
 workspace = true

@@ -31,12 +31,12 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 }
 
 fn scroll_max_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
     rt.core().semantic_view().scroll_state(n.id).map_or(0.0, |s| s.max)
 }
 
 fn scroll_max_x<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
     rt.core().semantic_view().scroll_state(n.id).map_or(0.0, |s| s.x.max)
 }
 
@@ -282,11 +282,14 @@ fn non_generic_virtual_rows_erased_serves_two_unrelated_state_types_and_remounts
     rt_a.frame(1.0 / 60.0);
     assert_eq!(rt_a.state.key_calls.get(), 0, "virtual_rows_version must skip full key scan");
 
-    // Append-only growth scans far fewer than all 402 keys.
+    // First append hydrates the demand-driven prefix-bootstrap tail once (#10230);
+    // subsequent append-only growth scans far fewer than the full list.
+    rt_a.update(|s, _| s.keys.push("a400".to_owned()));
+    rt_a.frame(1.0 / 60.0);
     rt_a.state.key_calls.set(0);
     rt_a.update(|s, _| {
-        s.keys.push("a400".to_owned());
         s.keys.push("a401".to_owned());
+        s.keys.push("a402".to_owned());
     });
     rt_a.frame(1.0 / 60.0);
     assert!(

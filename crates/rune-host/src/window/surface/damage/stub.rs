@@ -10,6 +10,7 @@
 
 use crate::pixels::DirtyAtlasRect;
 use crate::render::Instance;
+use crate::runtime::paint::damage_emit::FrameDamageHints;
 #[doc(hidden)] pub use rune_render_core::damaged::RectList;
 
 /// Above this integer percentage of the window, a frame draws all of it.
@@ -274,6 +275,33 @@ impl Damage {
         MOST_PCT
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_partial_present(
+        &mut self,
+        _gpu: &crate::render::Gpu,
+        _rects: &[[i32; 4]],
+        _size: (u32, u32),
+        _format: rune_gpu::TextureFormat,
+    ) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_partial_draw(
+        &mut self,
+        _rects: &[[u32; 4]],
+        _size: (u32, u32),
+        _format: rune_gpu::TextureFormat,
+    ) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_whole_damage(&mut self) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_scroll_damage(&mut self) {}
+
     #[inline]
     #[doc(hidden)] pub fn plan_with_images_surfaces_and_scroll_hint_inline(
         &mut self,
@@ -330,6 +358,15 @@ impl Damage {
         _skip_prefix: usize,
     ) -> ImagePlan {
         self.image_all(size)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn plan_with_hints(
+        &mut self, _prev: Option<&[Instance]>, _instances: &[Instance], size: (u32, u32),
+        _clear: [f32; 4], _swap: u64, _atlas: GlyphAtlas, _fade_stops: [f32; 2], _in_place: bool,
+        _whole_frames: bool, _allow_scroll: bool, _most_pct: u32, _hints: Option<&FrameDamageHints>,
+    ) -> Plan {
+        self.plan_all(size)
     }
 
     #[inline(always)]

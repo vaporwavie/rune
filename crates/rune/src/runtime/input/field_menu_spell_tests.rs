@@ -70,8 +70,7 @@ fn make_runtime() -> Runtime<State> {
 
 fn field_path(rt: &Runtime<State>) -> String {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("field"))
         .expect("field node")
         .path
@@ -87,6 +86,7 @@ fn pick_cached_suggestion(rt: &mut Runtime<State>, path: &str) {
         toggle: None,
         languages: None,
         custom_pick: None,
+        copy_text: None,
     };
     let (core, mut app) = rt.split_mut();
     let mut tx = core.transaction(&app);
@@ -225,11 +225,9 @@ fn desktop_right_click_blank_space_does_not_select_misspelled_word() {
         let c = rt.core();
         let i = c
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("field"))
+            .find_slot(|n| n.key.as_deref() == Some("field"))
             .unwrap();
-        let n = &c.tree.nodes[i];
+        let n = c.tree.node(i);
         let (spec, flow, s) = (
             n.text().unwrap(),
             n.text_layout().unwrap().view(),
@@ -237,7 +235,7 @@ fn desktop_right_click_blank_space_does_not_select_misspelled_word() {
         );
         let rect = c.drawn_box(i);
         let [ox, oy] =
-            crate::runtime::text_origin(c.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+            crate::runtime::text_origin(c.node_inset(n), spec, flow, rect, s, 1.0);
         let bb = flow.caret(7, crate::text::Affinity::Downstream, 1.5 * s);
         (ox + bb.x0 / s + 1.0, oy + ((bb.y0 + bb.y1) * 0.5) / s, rect)
     };
@@ -375,11 +373,9 @@ fn single_line_vertical_padding_and_empty_geometry_fall_back_consistently() {
         let c = rt.core();
         let i = c
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap();
-        let n = &c.tree.nodes[i];
+        let n = c.tree.node(i);
         let (spec, flow, s) = (
             n.text().unwrap(),
             n.text_layout().unwrap().view(),
@@ -387,7 +383,7 @@ fn single_line_vertical_padding_and_empty_geometry_fall_back_consistently() {
         );
         let rect = c.drawn_box(i);
         let [ox, oy] =
-            crate::runtime::text_origin(c.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+            crate::runtime::text_origin(c.node_inset(n), spec, flow, rect, s, 1.0);
         let bb = flow.caret(7, crate::text::Affinity::Downstream, 1.5 * s);
         (
             ox + bb.x0 / s + 1.0,
@@ -471,4 +467,230 @@ fn single_line_vertical_padding_and_empty_geometry_fall_back_consistently() {
     assert_eq!(rt.state.empty_geom.range(), (11, 11));
     rt.resolve_popup(None)
         .expect("dismiss empty-geom blank menu");
+}
+
+#[test]
+fn field_menu_custom_copy_skips_snapshot_and_deferred_non_copy_clears_pending() {
+    use crate::{App, AppSpec, ClipboardContent, FieldMenuRequest, Tx, el};
+    struct S {
+        show: bool,
+        custom_copy: bool,
+        edit: TextEdit,
+        menu: Option<FieldMenuRequest>,
+    }
+    fn v(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(320.0, 120.0);
+        if s.show {
+            let mut f = text_input(&s.edit, style()).key("f").size(220.0, 32.0).on_edit(|s: &mut S| &mut s.edit);
+            if s.custom_copy {
+                f = f.on_input_copy(|_: &mut S, _, _| Some(ClipboardContent::new("TRANSFORMED")));
+            }
+            root = root.child(f);
+        }
+        if s.menu.is_some() {
+            root = root.child(el().key("m").size(80.0, 40.0).modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                s.menu = None;
+                tx.resolve_field_menu(None);
+            }));
+        }
+        root
+    }
+    let init = || {
+        let mut edit = TextEdit::new("secret-raw");
+        edit.focused = true;
+        edit.set_selection(0, "secret-raw".len());
+        S { show: true, custom_copy: true, edit, menu: None }
+    };
+    let board = crate::clipboard::memory();
+    let mut rt = App::new(AppSpec::new("fm-policy", (320.0, 120.0), init, v))
+        .on_field_menu(|s: &mut S, req: FieldMenuRequest, _| s.menu = Some(req))
+        .headless_runtime((320.0, 120.0), Env::new(true, 1.0));
+    rt.core_mut().host.force_field_menu_fallback = true;
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // 1. Custom on_input_copy never snapshots copy_text; deferred Copy on unmount cancels and clears pending.
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    assert_eq!(rt.core().host.field_menu_fallback.as_ref().unwrap().field.copy_text, None);
+    rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_field_menu(Some("copy")); });
+    rt.frame(0.0);
+    assert!(board.content().is_none());
+    assert!(rt.core().host.field_menu_fallback.is_none());
+
+    // 2. Deferred Cut and Paste on an unmounted field discard pending menu and snapshot after modal closes.
+    for action in ["cut", "paste"] {
+        rt.update(|s, _| {
+            s.show = true; s.custom_copy = false; s.edit = TextEdit::new("hello");
+            s.edit.focused = true; s.edit.set_selection(0, 5);
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent::from(Key::ContextMenu));
+        rt.frame(0.0);
+        assert_eq!(rt.core().host.field_menu_fallback.as_ref().unwrap().field.copy_text.as_deref(), Some("hello"));
+        rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_field_menu(Some(action)); });
+        rt.frame(0.0);
+        assert!(rt.core().host.field_menu_fallback.is_none(), "deferred {action} must clear pending menu");
+        assert_eq!(rt.state.edit.text, "hello");
+        assert!(board.content().is_none());
+    }
+}
+
+#[test]
+fn keyboard_context_menu_offers_spelling_for_collapsed_caret_on_misspelled_word() {
+    let _guard = crate::spell::with_test_misspelled(fake_checker);
+    let mut rt = make_runtime();
+    let path = field_path(&rt);
+
+    let reset = |rt: &mut Runtime<State>| {
+        rt.state.secure_field = false;
+        rt.state.secure_parent = false;
+        rt.state.skip.clear();
+        rt.state.edit = TextEdit::new("Hello wrnog world").rich();
+        rt.state.edit.focused = true;
+    };
+    let triggers = [
+        ("ContextMenu", KeyEvent::from(Key::ContextMenu)),
+        (
+            "Shift+F10",
+            KeyEvent {
+                key: Key::Function(10),
+                mods: crate::Mods { shift: true, ..crate::Mods::default() },
+            },
+        ),
+    ];
+
+    // 1. Collapsed caret at start, middle, and end of "wrnog" (6..11) offers spelling items
+    //    while keeping the caret collapsed (so Cut/Copy stay disabled and Escape/Paste are safe).
+    for (label, ev) in triggers {
+        for caret in [6, 8, 11] {
+            reset(&mut rt);
+            rt.state.edit.set_caret(caret);
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+
+            rt.key(ev.clone());
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state.edit.range(),
+                (caret, caret),
+                "{label} at caret {caret} must keep the caret collapsed"
+            );
+            let menu = rt.popup_menu().expect("keyboard field menu opens");
+            assert!(
+                menu.find("learn-spelling").is_some(),
+                "{label} at caret {caret} must offer Learn Spelling"
+            );
+            assert!(
+                menu.find("suggestion-0").is_some() || menu.find("no-guesses").is_some(),
+                "{label} at caret {caret} must offer suggestions or No Guesses"
+            );
+            assert!(!menu.find("cut").unwrap().is_enabled());
+            assert!(!menu.find("copy").unwrap().is_enabled());
+            rt.resolve_popup(None).expect("dismiss keyboard field menu");
+        }
+    }
+
+    // 2. Collapsed caret outside "wrnog", or partial/multi-word selections, do not offer spelling.
+    for (a, b) in [(5, 5), (12, 12), (6, 8), (0, 11)] {
+        reset(&mut rt);
+        rt.state.edit.set_selection(a, b);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent::from(Key::ContextMenu));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.edit.range(), (a, b));
+        let menu = rt.popup_menu().expect("keyboard field menu opens");
+        assert!(menu.find("learn-spelling").is_none(), "range ({a}, {b}) must not offer Learn Spelling");
+        assert!(menu.find("suggestion-0").is_none() && menu.find("no-guesses").is_none());
+        rt.resolve_popup(None).expect("dismiss keyboard field menu");
+    }
+
+    // 3. Exclusions (secure field/ancestor, spellcheck_skip, pill, extra caret) suppress spelling.
+    let exclusions: [(&str, fn(&mut State)); 5] = [
+        ("secure field", |s| s.secure_field = true),
+        ("secure ancestor", |s| s.secure_parent = true),
+        ("spellcheck_skip", |s| s.skip = vec![6..11]),
+        ("pill", |s| { s.edit.replace_with_pill(6..11, "tag:wrnog", "wrnog"); s.edit.set_caret(6); }),
+        ("extra caret", |s| { s.edit.add_caret(0); }),
+    ];
+    for (label, mutate) in exclusions {
+        reset(&mut rt);
+        rt.state.edit.set_caret(8);
+        mutate(&mut rt.state);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent::from(Key::ContextMenu));
+        rt.frame(1.0 / 60.0);
+        let menu = rt.popup_menu().expect("keyboard field menu opens");
+        assert!(menu.find("learn-spelling").is_none(), "{label} must not offer Learn Spelling");
+        rt.resolve_popup(None).expect("dismiss keyboard field menu");
+    }
+
+    // 4. Active IME preedit suppresses collapsed-caret spelling lookup.
+    reset(&mut rt);
+    rt.state.edit.set_caret(8);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.ime(crate::Ime::Preedit("x".into(), None, Vec::new()));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(1.0 / 60.0);
+    if let Some(menu) = rt.popup_menu() {
+        assert!(menu.find("learn-spelling").is_none(), "active preedit must not offer Learn Spelling");
+        rt.resolve_popup(None).expect("dismiss preedit menu");
+    }
+
+    // 5. Picking Learn Spelling and picking a suggestion both work from a collapsed caret.
+    reset(&mut rt);
+    rt.state.edit.set_caret(8);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(1.0 / 60.0);
+    let learns_before = crate::spell::thread_learn_count();
+    rt.resolve_popup(Some("learn-spelling")).expect("resolve Learn Spelling");
+    assert_eq!(crate::spell::thread_learn_count(), learns_before + 1);
+
+    reset(&mut rt);
+    rt.state.edit.set_caret(8);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    pick_cached_suggestion(&mut rt, &path);
+    assert_eq!(rt.state.edit.text, "Hello wrong world");
+
+    // 6. Custom El::field_menu receives misspelled_word = Some((6, 11)) with hit_offset = None.
+    struct HookState {
+        edit: TextEdit,
+        seen: Vec<crate::FieldMenuContext>,
+    }
+    fn hook_view(s: &HookState, _: &mut Cx<HookState>) -> El {
+        text_input(&s.edit, style())
+            .key("hook-field")
+            .w(300.0)
+            .h(40.0)
+            .spellcheck(true)
+            .on_edit(|s: &mut HookState| &mut s.edit)
+            .field_menu(
+                |s: &mut HookState, ctx, menu| {
+                    s.seen.push(ctx.clone());
+                    menu
+                },
+                |_: &mut HookState, _, _, _| {},
+            )
+    }
+    let mut edit = TextEdit::new("Hello wrnog world");
+    edit.focused = true;
+    edit.set_caret(8);
+    let mut hrt = Runtime::new(HookState { edit, seen: Vec::new() }, hook_view, (320.0, 80.0), Env::new(true, 1.0));
+    hrt.frame(0.0);
+    hrt.key(KeyEvent::from(Key::ContextMenu));
+    hrt.frame(1.0 / 60.0);
+    let ctx = hrt.state.seen.last().expect("field_menu hook called");
+    assert_eq!(ctx.hit_offset(), None);
+    assert_eq!(ctx.caret(), 8);
+    assert_eq!(ctx.selection(), (8, 8));
+    assert_eq!(ctx.misspelled_word(), Some((6, 11)));
 }

@@ -3,7 +3,8 @@
 use rune_objc::app_kit::{NSEventModifierFlags, NSEventPhase, NSWindowStyleMask};
 use rune_objc::{NSPoint, NSRect, NSSize};
 
-use super::app::{device_events_allowed, should_activate_window_on_launch};
+use super::activation::should_activate_window_on_launch;
+use super::app::device_events_allowed;
 use super::keyboard::{
     code_to_key, code_to_location, extra_function_key_to_code, modifiers_from_flags,
 };
@@ -14,12 +15,12 @@ use super::fullscreen::{
 use super::gestures::{
     CursorRectKind, PHASE_BEGAN, PHASE_CANCELLED, PHASE_CHANGED, PHASE_ENDED, PHASE_MAY_BEGIN,
     PHASE_NONE, PHASE_STATIONARY, cursor_rect_action, cursor_rect_inset_flags,
-    mouse_moved_tracking_options, physical_position_key, scroll_wheel_phase,
+    mouse_moved_tracking_options, physical_position_key, scroll_wheel_phase, scroll_wheel_step,
     should_emit_synthetic_mouse_motion, swipe_button,
 };
 use super::view_ime::{
     ImeState, InputContextAction, InsertTextAction, LazyInputContext, MacosIme, MouseDownAction,
-    byte_of, utf16_of,
+    UnmarkTextAction, byte_of, utf16_of,
 };
 use crate::dpi::PhysicalPosition;
 use crate::event::{DeviceEvents, MouseButton, TouchPhase};
@@ -182,20 +183,24 @@ fn swipe_button_maps_horizontal_discrete_and_ended_swipes() {
 #[test]
 fn cursor_rect_inset_and_visibility_rules() {
     let bounds = rect(0.0, 0.0, 800.0, 600.0);
-    assert_eq!(cursor_rect_action(true, true, bounds, true, true), None);
     assert_eq!(
-        cursor_rect_action(false, true, bounds, true, true),
+        cursor_rect_action(true, bounds, false, false),
+        Some((CursorRectKind::Custom, bounds)),
+    );
+    assert_eq!(
+        cursor_rect_action(false, bounds, true, true),
         Some((CursorRectKind::Invisible, bounds)),
     );
     assert_eq!(
-        cursor_rect_action(true, false, bounds, true, false),
+        cursor_rect_action(true, bounds, true, false),
         Some((CursorRectKind::Custom, rect(4.0, 0.0, 792.0, 596.0))),
     );
     assert_eq!(
-        cursor_rect_action(true, false, bounds, true, true),
+        cursor_rect_action(true, bounds, true, true),
         Some((CursorRectKind::Custom, rect(4.0, 4.0, 792.0, 592.0))),
     );
-    assert_eq!(cursor_rect_action(true, false, rect(0.0, 0.0, 8.0, 100.0), true, true), None);
+    assert_eq!(cursor_rect_action(true, rect(0.0, 0.0, 8.0, 100.0), true, true), None);
+    assert_eq!(cursor_rect_action(true, rect(0.0, 0.0, 8.0, 8.0), true, true), None);
 
     let titled_resizable = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
     assert_eq!(cursor_rect_inset_flags(titled_resizable), (true, false));
@@ -220,6 +225,15 @@ fn scroll_wheel_phase_and_synthetic_motion_dedup() {
         scroll_wheel_phase(NSEventPhase::Cancelled, NSEventPhase::Ended),
         TouchPhase::Cancelled
     );
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::None), Some(NSEventPhase::Began)), (TouchPhase::Started, Some(false)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::None), Some(NSEventPhase::Changed)), (TouchPhase::Moved, Some(false)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::None), Some(NSEventPhase::Ended)), (TouchPhase::Ended, Some(false)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::None), Some(NSEventPhase::None)), (TouchPhase::Moved, Some(false)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::Began), Some(NSEventPhase::None)), (TouchPhase::Started, Some(true)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::Changed), Some(NSEventPhase::None)), (TouchPhase::Moved, Some(true)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::Ended), Some(NSEventPhase::None)), (TouchPhase::Ended, Some(true)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::Cancelled), Some(NSEventPhase::None)), (TouchPhase::Cancelled, Some(true)));
+    assert_eq!(scroll_wheel_step(None, Some(NSEventPhase::Began)), (TouchPhase::Started, None));
 
     let p0 = PhysicalPosition::new(100.0, 200.0);
     let p1 = PhysicalPosition::new(101.0, 200.0);
@@ -297,6 +311,7 @@ fn device_events_and_activation_hack_gating() {
     assert!(!should_activate_window_on_launch(true, false, false, true));
     assert!(!should_activate_window_on_launch(true, false, true, false));
 }
+
 
 #[test]
 fn cleared_wake_deadline_wakes_immediately_for_pending_redraw() {
@@ -376,6 +391,7 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
         option_as_alt: false,
         commit: None,
         replacement: None,
+        defer_dead_key_preedit: false, deferred_preedit: None,
     };
     assert!(should_direct_commit(&comma, false, "，", false));
     assert!(!should_direct_commit(&comma, false, ",", false));
@@ -392,6 +408,7 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
         option_as_alt: true,
         commit: None,
         replacement: None,
+        defer_dead_key_preedit: false, deferred_preedit: None,
     };
     assert!(!should_direct_commit(&alt_shortcut, false, "å", false));
 
@@ -405,6 +422,7 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
             option_as_alt,
             commit: None,
             replacement: None,
+            defer_dead_key_preedit: false, deferred_preedit: None,
         }
     };
     // Russian layout Ctrl+Option+, / . and Ctrl+, emit layout punctuation differing from base key.
@@ -492,11 +510,13 @@ fn deferred_keyboard_metadata_queue_preserves_fifo_order_without_overwriting() {
         key_commands: vec!["moveLeft:".into()],
         direct_commit: Some("，".into()),
         direct_commit_replacement: Some(None),
+        dead_key_preedit: None,
     });
     q.push_deferred(KeyEventMetadata {
         key_commands: vec!["moveRight:".into()],
         direct_commit: None,
         direct_commit_replacement: None,
+        dead_key_preedit: None,
     });
 
     let prev1 = q.activate_deferred();
@@ -514,11 +534,13 @@ fn deferred_keyboard_metadata_queue_preserves_fifo_order_without_overwriting() {
         key_commands: vec!["outer:".into()],
         direct_commit: None,
         direct_commit_replacement: None,
+        dead_key_preedit: None,
     });
     let inner = q.activate_immediate(KeyEventMetadata {
         key_commands: vec!["inner:".into()],
         direct_commit: Some("。".into()),
         direct_commit_replacement: Some(None),
+        dead_key_preedit: None,
     });
     assert_eq!(q.take_key_commands(), vec!["inner:".to_owned()]);
     assert_eq!(q.take_direct_commit().as_deref(), Some("。"));
@@ -551,13 +573,10 @@ fn event_loop_proxy_send_sync_requires_send_payload() {
     assert_send_sync::<super::event_loop::MacOsProxy<u32>>();
 }
 
-#[test]
 #[allow(unsafe_code)]
-fn rune_view_declares_native_accessibility_selectors() {
-    use std::ffi::CStr;
+fn rune_view_declared_methods() -> Vec<*mut rune_objc::Method> {
     use std::ptr;
     use std::slice;
-    use rune_objc::sel;
     use super::ffi;
     use super::view::RuneView;
 
@@ -565,15 +584,24 @@ fn rune_view_declares_native_accessibility_selectors() {
     // SAFETY: `RuneView::class()` is a registered Objective-C class; `class_copyMethodList`
     // returns a `malloc`-allocated array of `count` `Method` pointers freed below.
     let list = unsafe { ffi::class_copyMethodList(ptr::from_ref(RuneView::class()), &raw mut count) };
-    let methods: Vec<_> = if list.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
-        let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
-        // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
-        unsafe { ffi::free(list.cast()) };
-        copied
-    };
+    if list.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
+    let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
+    // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
+    unsafe { ffi::free(list.cast()) };
+    copied
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn rune_view_declares_native_accessibility_selectors() {
+    use std::ffi::CStr;
+    use rune_objc::sel;
+    use super::ffi;
+
+    let methods = rune_view_declared_methods();
     let bool_enc = if cfg!(target_arch = "aarch64") { "B@:" } else { "c@:" };
     let hit_test_enc = "@@:{CGPoint=dd}";
 
@@ -609,6 +637,39 @@ fn rune_view_declares_native_accessibility_selectors() {
 }
 
 #[test]
+#[allow(unsafe_code)]
+fn rune_view_declares_keyboard_selectors_and_gates_private_key_down() {
+    use rune_objc::{Sel, sel};
+    use super::ffi;
+
+    let methods = rune_view_declared_methods();
+    let declares = |selector: Sel| {
+        methods.iter().copied().any(|m| {
+            // SAFETY: `m` is a live Objective-C `Method` returned by `class_copyMethodList`.
+            unsafe { ffi::method_getName(m) == selector }
+        })
+    };
+
+    for (name, selector) in [
+        ("acceptsFirstResponder", sel!(acceptsFirstResponder)),
+        ("becomeFirstResponder", sel!(becomeFirstResponder)),
+        ("insertText:", sel!(insertText:)),
+        ("insertText:replacementRange:", sel!(insertText:replacementRange:)),
+        ("keyDown:", sel!(keyDown:)),
+        ("keyUp:", sel!(keyUp:)),
+        ("flagsChanged:", sel!(flagsChanged:)),
+    ] {
+        assert!(declares(selector), "RuneView must directly declare public selector {name}");
+    }
+
+    assert_eq!(
+        declares(sel!(_wantsKeyDownForEvent:)),
+        cfg!(feature = "apple-private-apis"),
+        "RuneView must declare _wantsKeyDownForEvent: only when apple-private-apis is enabled",
+    );
+}
+
+#[test]
 fn a11y_handler_token_clear_preserves_newer_registration() {
     use super::a11y::clear_slot_if_token;
 
@@ -625,6 +686,31 @@ fn a11y_handler_token_clear_preserves_newer_registration() {
     assert_eq!(slot, Some((2, "second")));
     assert_eq!(clear_slot_if_token(&mut slot, 2), Some("second"));
     assert_eq!(slot, None);
+}
+
+#[test]
+fn a11y_native_hit_test_guard_scopes_and_resets_on_unwind() {
+    use super::a11y::{enter_native_hit_test, in_native_hit_test};
+
+    assert!(!in_native_hit_test());
+    {
+        let _outer = enter_native_hit_test();
+        assert!(in_native_hit_test());
+        {
+            let _inner = enter_native_hit_test();
+            assert!(in_native_hit_test());
+        }
+        assert!(in_native_hit_test(), "dropping a nested guard must keep the outer guard active");
+    }
+    assert!(!in_native_hit_test());
+
+    let res = std::panic::catch_unwind(|| {
+        let _guard = enter_native_hit_test();
+        assert!(in_native_hit_test());
+        panic!("boom");
+    });
+    assert!(res.is_err());
+    assert!(!in_native_hit_test(), "guard must clear when unwinding");
 }
 
 #[test]
@@ -677,14 +763,18 @@ fn macos_ime_mouse_down_recovers_multiline_marked_text_without_double_commit() {
     assert_eq!(ime.finish_mouse_down(true, "first\nsecond"), MouseDownAction::ClearAndCommit);
     assert_eq!(ime.state(), ImeState::Ground);
 
-    // Marked multiline text unmarked by AppKit without insertText: still commits once.
+    // Marked multiline text unmarked by AppKit without insertText: commits once via unmarkText.
     assert!(!ime.set_marked_text(true));
     assert!(ime.begin_mouse_down(true));
-    assert!(ime.unmark_text());
-    assert_eq!(
-        ime.finish_mouse_down(false, "第一段\r\n第二段"),
-        MouseDownAction::CommitUnmarked,
-    );
+    assert_eq!(ime.unmark_text("第一段\r\n第二段"), UnmarkTextAction::Commit);
+    assert_eq!(ime.finish_mouse_down(false, "第一段\r\n第二段"), MouseDownAction::None);
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Marked multiline text cleared via empty setMarkedText: without committing still commits once.
+    assert!(!ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert!(!ime.set_marked_text(false));
+    assert_eq!(ime.finish_mouse_down(false, "第一段\r\n第二段"), MouseDownAction::CommitUnmarked);
     assert_eq!(ime.state(), ImeState::Ground);
 
     // Native commit during handleEvent takes precedence and never double-commits.
@@ -732,7 +822,7 @@ fn macos_ime_rejects_bare_line_breaks_and_control_sequences_and_keeps_committed_
 
         assert!(!ime.set_marked_text(true));
         assert!(ime.begin_mouse_down(true));
-        assert!(ime.unmark_text());
+        assert_eq!(ime.unmark_text(sample), UnmarkTextAction::ClearOnly);
         assert_eq!(ime.finish_mouse_down(false, sample), MouseDownAction::None);
         assert_eq!(ime.state(), ImeState::Ground);
     }
@@ -790,6 +880,7 @@ fn macos_ime_suppresses_silently_handled_key_down_and_tracks_marked_ranges() {
         option_as_alt: false,
         commit: None,
         replacement: None,
+        defer_dead_key_preedit: false, deferred_preedit: None,
     };
     assert!(!should_direct_commit(&e_kd, false, "e", false));
     assert!(should_direct_commit(&e_kd, false, "e", true));
@@ -803,6 +894,7 @@ fn macos_ime_suppresses_silently_handled_key_down_and_tracks_marked_ranges() {
         key_commands: Vec::new(),
         direct_commit: Some("é".into()),
         direct_commit_replacement: Some(Some(3..4)),
+        dead_key_preedit: None,
     });
     let prev = q.activate_deferred();
     assert_eq!(q.take_direct_commit().as_deref(), Some("é"));
@@ -860,11 +952,13 @@ fn macos_ime_nested_key_down_restores_outer_state_and_isolates_direct_replacemen
         key_commands: Vec::new(),
         direct_commit: Some("，".into()),
         direct_commit_replacement: Some(None),
+        dead_key_preedit: None,
     });
     q.push_deferred(KeyEventMetadata {
         key_commands: Vec::new(),
         direct_commit: Some("é".into()),
         direct_commit_replacement: Some(Some(3..4)),
+        dead_key_preedit: None,
     });
 
     let prev1 = q.activate_deferred();

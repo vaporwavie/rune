@@ -8,8 +8,8 @@
 #![allow(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, TryLockError};
 
 use rune_objc::cf::{
     CFArrayGetTypeID, CFDictionaryGetTypeID, CFGetTypeID, CFNumberGetTypeID, CFStringGetTypeID,
@@ -201,6 +201,29 @@ pub fn installed_families() -> Vec<super::installed::RawFamily> {
 /// CoreText's font registry is process-wide and needs no eager collection build.
 pub fn prewarm() {}
 
+fn take_if_nonempty<T: Default>(
+    mutex: &Mutex<T>,
+    is_empty: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    let mut guard = match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    (!is_empty(&guard)).then(|| std::mem::take(&mut *guard))
+}
+
+/// Releases cached Chinese fallback cascades (including retained `CTFont` handles) and
+/// hidden-family public-name lookups on idle rest, dropping them outside their mutexes.
+pub fn rest() {
+    let chinese = take_if_nonempty(&CHINESE, ChineseFallbacks::is_empty);
+    let public_families = take_if_nonempty(&PUBLIC_FAMILIES, PublicFamilyCache::is_empty);
+    drop(public_families);
+    if let Some(chinese) = chinese {
+        with_autorelease_pool(|| drop(chinese));
+    }
+}
+
 /// Non-blocking cache-only lookup (CoreText resolves on demand).
 pub fn try_cached_family_files(names: &[&str]) -> Option<Vec<PathBuf>> {
     names.is_empty().then(Vec::new)
@@ -248,7 +271,12 @@ pub fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
 pub fn family_files(names: &[&str]) -> Vec<PathBuf> {
     with_autorelease_pool(|| {
         let mut out: Vec<PathBuf> = Vec::with_capacity(names.len());
+        let mut seen_sys: Vec<SystemFace<'_>> = Vec::new();
         for name in names {
+            if let Some(face) = system_family(name) {
+                if seen_sys.contains(&face) { continue; }
+                seen_sys.push(face);
+            }
             for path in family_paths(name) {
                 if !out.contains(&path) {
                     out.push(path);
@@ -271,18 +299,18 @@ fn system_face_paths(face: SystemFace<'_>) -> Vec<PathBuf> {
     let Some(file) = path_of(unsafe { ui.copy_attribute(kCTFontURLAttribute) }) else {
         return Vec::new();
     };
-    let italic = ui
-        .copy_with_symbolic_traits(
-            0.0,
-            None,
-            CTFontSymbolicTraits::TraitItalic,
-            CTFontSymbolicTraits::TraitItalic,
-        )
-        .and_then(|f| {
-            // SAFETY: `f` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
-            path_of(unsafe { f.copy_attribute(kCTFontURLAttribute) })
-        });
     let Some(suffix) = face.suffix() else {
+        let italic = ui
+            .copy_with_symbolic_traits(
+                0.0,
+                None,
+                CTFontSymbolicTraits::TraitItalic,
+                CTFontSymbolicTraits::TraitItalic,
+            )
+            .and_then(|f| {
+                // SAFETY: `f` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
+                path_of(unsafe { f.copy_attribute(kCTFontURLAttribute) })
+            });
         return std::iter::once(file.clone()).chain(italic.filter(|p| *p != file)).collect();
     };
     let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
@@ -342,9 +370,27 @@ fn matching(name: &str) -> Vec<CfRef<CTFontDescriptor>> {
     }
 }
 
-/// The files of family `name` as a stand-in for PingFang, or none when the system answers the
-/// name with PingFang itself: each face CoreText matches is made a font, and that font's own
-/// family and file are what count, not the name asked for.
+/// Whether a resolved font is PingFang and lacks readable SFNT outlines, evaluated lazily so
+/// non-PingFang faces skip the table-directory query.
+fn is_unsupported_pingfang_with(
+    family: &str,
+    path: Option<&Path>,
+    has_supported_outlines: impl FnOnce() -> bool,
+) -> bool {
+    is_pingfang(family, path) && !has_supported_outlines()
+}
+
+/// Whether `font` is a PingFang face without supported SFNT outlines (`glyf`, `CFF `, `CFF2`,
+/// or `hvgl`). Standard outlines render directly and `hvgl`-only faces (iOS 18+ / macOS 15+)
+/// rasterize through CoreText in `rune-text-raster`.
+fn is_unsupported_pingfang(font: &CTFont, family: &str, path: Option<&Path>) -> bool {
+    is_unsupported_pingfang_with(family, path, || font.has_supported_outlines())
+}
+
+/// The files of family `name` as a stand-in for an unsupported PingFang face, or none when the
+/// system answers the name with PingFang lacking readable outlines: each face CoreText matches is
+/// made a font, and that font's own family, file, and tables are what count, not the name asked
+/// for.
 fn chinese_family_paths(name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for descriptor in matching(name) {
@@ -354,7 +400,7 @@ fn chinese_family_paths(name: &str) -> Vec<PathBuf> {
         // SAFETY: `font` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
         let (family, path) =
             unsafe { (font_family_name(&font), path_of(font.copy_attribute(kCTFontURLAttribute))) };
-        if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
+        if is_unsupported_pingfang(&font, family.as_deref().unwrap_or(""), path.as_deref()) {
             return Vec::new();
         }
         if let Some(path) = path
@@ -448,7 +494,8 @@ impl ChineseStore<'_> {
     }
 }
 
-/// The fonts of `base`'s cascade list for `language`, PingFang's own entries left out.
+/// The fonts of `base`'s cascade list for `language`, omitting PingFang entries that lack
+/// readable outlines (`glyf`, `CFF `, or `CFF2`).
 fn cascade_fonts(base: &CTFont, language: Option<&CFString>) -> Vec<CascadeFont> {
     let desc_ty = CTFontDescriptor::cf_type_id();
     // SAFETY: `language` (when present) is a live `CFString`, CoreText documents the cascade
@@ -465,7 +512,7 @@ fn cascade_fonts(base: &CTFont, language: Option<&CFString>) -> Vec<CascadeFont>
                 let font = CTFont::with_font_descriptor(&descriptor, 0.0, None)?;
                 let family = font_family_name(&font);
                 let path = path_of(font.copy_attribute(kCTFontURLAttribute));
-                if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
+                if is_unsupported_pingfang(&font, family.as_deref().unwrap_or(""), path.as_deref()) {
                     return None;
                 }
                 let via = if path.is_none() {
@@ -486,7 +533,7 @@ fn cascade_fonts(base: &CTFont, language: Option<&CFString>) -> Vec<CascadeFont>
 }
 
 /// The first of `fonts` that has `ch` and, once a role is resolved to the font behind it, is
-/// in a file and is neither PingFang nor the last-resort font.
+/// in a file and is neither an unsupported PingFang face nor the last-resort font.
 fn stand_in(fonts: &[CascadeFont], ch: char, text: &CFString) -> Option<CfRef<CTFont>> {
     fonts.iter().find_map(|entry| {
         if !covers(&entry.font, ch) {
@@ -501,7 +548,7 @@ fn stand_in(fonts: &[CascadeFont], ch: char, text: &CFString) -> Option<CfRef<CT
             unsafe { (font_family_name(&font), path_of(font.copy_attribute(kCTFontURLAttribute))) };
         let fam = family.as_deref().unwrap_or("");
         let path = path?;
-        (!is_pingfang(fam, Some(&path)) && !is_last_resort(fam)).then_some(font)
+        (!is_unsupported_pingfang(&font, fam, Some(&path)) && !is_last_resort(fam)).then_some(font)
     })
 }
 
@@ -575,14 +622,15 @@ fn fallback_family_files_for_base(
                 if skip(&family, &path, &seen) {
                     continue;
                 }
-                // PingFang (CoreText's Chinese fallback) draws with `hvgl` outlines, which no
-                // outline reader here can draw. Chinese takes the first of `cjk_candidates` the
-                // system has as a font of its own: Hiragino Sans GB, or Heiti TC for Traditional.
-                // Where it has none (or has Heiti only as another name for PingFang, as on iOS),
-                // the character goes to the first font of CoreText's cascade that has it and isn't
+                // PingFang faces exposing `glyf`, `CFF `, `CFF2`, or `hvgl` load directly
+                // (`hvgl`-only faces rasterize through CoreText). When a PingFang face has none,
+                // Chinese takes the first of `cjk_candidates` the system has as a font of its own:
+                // Hiragino Sans GB, or Heiti TC for Traditional. Where it has none (or has Heiti
+                // only as another name for unsupported PingFang, as on iOS 18+), the character
+                // goes to the first font of CoreText's cascade that has it and isn't unsupported
                 // PingFang, or to none. `chinese` remembers the family and the cascade, so only
                 // the first Chinese character of a kind asks CoreText for them.
-                if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
+                if is_unsupported_pingfang(&font, family.as_deref().unwrap_or(""), path.as_deref()) {
                     if let Some(files) = chinese.family(
                         cjk_candidates(family.as_deref().unwrap_or(""), locale),
                         chinese_family_paths,
@@ -654,6 +702,7 @@ const MAX_PUBLIC_FAMILY_BYTES: usize = 16 * 1024;
 
 /// Bounded cache mapping a hidden-family font file path to the first public family name in that
 /// file, so later fallback calls for the same hidden family avoid re-reading its descriptors.
+#[derive(Default)]
 struct PublicFamilyCache {
     entries: VecDeque<(Box<str>, Option<Box<str>>)>,
     bytes: usize,
@@ -662,6 +711,10 @@ struct PublicFamilyCache {
 impl PublicFamilyCache {
     const fn new() -> Self {
         Self { entries: VecDeque::new(), bytes: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.entries.capacity() == 0
     }
 
     fn entry_bytes(key: &str, value: Option<&str>) -> usize {
@@ -694,9 +747,10 @@ impl PublicFamilyCache {
     }
 }
 
+static PUBLIC_FAMILIES: Mutex<PublicFamilyCache> = Mutex::new(PublicFamilyCache::new());
+
 /// The family of the first face in `font`'s file whose family isn't hidden (`.`-prefixed).
 fn public_family(font: &CTFont) -> Option<String> {
-    static CACHE: Mutex<PublicFamilyCache> = Mutex::new(PublicFamilyCache::new());
     // SAFETY: `font` is a live `CTFont`, `kCTFontURLAttribute` is CoreText's constant URL
     // attribute key, and `CFURL::cf_type_id()` is the exact `CFTypeID` for `CFURL`.
     let url = unsafe {
@@ -709,14 +763,19 @@ fn public_family(font: &CTFont) -> Option<String> {
         return scan_public_family(&url);
     };
     let hit = {
-        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(&key)
     };
     if let Some(hit) = hit {
         return hit;
     }
-    let found = scan_public_family(&url);
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    // Read SFNT `name` tables from the cached/mapped blob first so large variable collections
+    // (e.g. `PingFangUI.ttc`, 268 instances) skip `CTFontManagerCreateFontDescriptorsFromURL`.
+    let found = super::blobs::load_blob(Path::new(&key))
+        .and_then(|blob| crate::fonts::collection::scan::first_public_family_name(blob.as_ref()))
+        .map(|name| name.filter(|n| system_family(n).is_none()))
+        .unwrap_or_else(|| scan_public_family(&url));
+    let mut guard = PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
     guard.insert(key, found.clone());
     found
 }

@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use super::{
-    FINISH_LIMIT, GlSyncPoll, GlSyncPollEffect, GlSyncPollEvent, HandoverEffect, HandoverEvent,
-    HandoverState, TIMEOUT_PAD, should_redraw_after_gpu_check, web_wants_frame,
+    BarrierWaitKind, FINISH_LIMIT, GlSyncPoll, GlSyncPollEffect, GlSyncPollEvent, HandoverEffect,
+    HandoverEvent, HandoverState, TIMEOUT_PAD, barrier_wait_kind,
+    handover_gpu_flip_samples_presented, should_redraw_after_gpu_check, web_wants_frame,
 };
 use crate::machine::Seq;
 
@@ -682,4 +683,27 @@ fn gpu_error_fails_closed_from_every_active_handover_state_and_blocks_complete()
     let mut done = HandoverState::Done;
     assert_eq!(effects(done.step(&mut seq, HandoverEvent::GpuError)), vec![]);
     assert_eq!(done, HandoverState::Done);
+}
+
+#[test]
+fn barrier_wait_kind_arms_timer_for_webgpu_timeout_and_polls_webgl2() {
+    assert_eq!(barrier_wait_kind(rune_gpu::Backend::BrowserWebGpu, true), BarrierWaitKind::Timer);
+    assert_eq!(barrier_wait_kind(rune_gpu::Backend::BrowserWebGpu, false), BarrierWaitKind::None);
+    assert_eq!(barrier_wait_kind(rune_gpu::Backend::Gl, true), BarrierWaitKind::DevicePoll);
+    assert_eq!(barrier_wait_kind(rune_gpu::Backend::Gl, false), BarrierWaitKind::DevicePoll);
+}
+
+#[test]
+fn handover_gpu_flip_samples_presented_only_on_clean_flip() {
+    for flipping in [false, true] {
+        for checking_gpu in [false, true] {
+            for cpu_drawn in [false, true] {
+                assert_eq!(
+                    handover_gpu_flip_samples_presented(flipping, checking_gpu, cpu_drawn),
+                    flipping && !checking_gpu && !cpu_drawn,
+                    "flipping={flipping} checking_gpu={checking_gpu} cpu_drawn={cpu_drawn}"
+                );
+            }
+        }
+    }
 }

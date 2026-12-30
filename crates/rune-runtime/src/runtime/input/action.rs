@@ -7,12 +7,13 @@ mod burst;
 pub use burst::run_with_burst_guard_for_test;
 #[doc(hidden)] pub mod dispatch;
 #[doc(hidden)] pub mod host_callbacks;
+#[doc(hidden)] pub mod meta;
 #[doc(hidden)] pub mod queue;
 
 #[doc(hidden)] pub use queue::action_path;
 #[doc(hidden)] pub use queue::merge;
 #[doc(hidden)] pub use queue::{
-    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler_for, nodes_local_only,
+    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler_for, nodes_local_only, nodes_local_only_old,
     order_drag_ends,
 };
 #[cfg(debug_assertions)]
@@ -65,10 +66,15 @@ use queue::{handler_name_for, stall_path};
     VisibleRowsDetail(types::NodePath, crate::el::VisibleRows),
     Layout(types::NodePath, [f32; 4]),
     ScreenLayout(types::NodePath, [f32; 4]),
+    /// `El::on_layout_bounds*`: laid-out rect and per-axis layout bounds.
+    LayoutBounds(types::NodePath, [f32; 4], crate::el::layout_watch::LayoutBounds),
     /// `El::on_drawn_layout`; true when only a live value, scroll or animation moved it.
     DrawnLayout(types::NodePath, [f32; 4], bool),
     /// `El::on_visible`: the element came on screen or left it.
     Visible(types::NodePath, bool),
+    /// `El::on_visible`: a previously visible element left the observer set (removed, exiting,
+    /// undrawn, or lost its handler), carrying its latest handler to report `false`.
+    VisibleGone(types::NodePath, crate::el::WindowFocusFn),
     /// `El::on_intersection`: the element crossed a configured ratio threshold.
     Intersection(types::NodePath, crate::IntersectionEntry),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>, u32), // true for a touch tap, consecutive press count
@@ -78,7 +84,9 @@ use queue::{handler_name_for, stall_path};
     /// `El::on_press_with`: pointer-only modifier-chord press (path, down-time modifiers, touch tap, press point, press count).
     ModifiedPress(String, crate::Mods, bool, Option<PointerEvent>, u32),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
-    AnyPress(String, crate::PointerButton, PointerEvent),
+    AnyPress(types::NodePath, crate::PointerButton, PointerEvent),
+    /// `El::on_press_within`: container button-down observer queued after focus moves.
+    PressWithin(types::NodePath, crate::PointerButton),
     /// A text's link, the button that clicked it, whether it was a touch tap, its pointer point, and consecutive press count.
     Link(String, usize, crate::PointerButton, bool, Option<PointerEvent>, u32),
     /// `El::on_link_secondary`: the text, its link, the press, whether a real pointer triggered it, and consecutive press count.
@@ -90,6 +98,9 @@ use queue::{handler_name_for, stall_path};
     /// whether any mouse button was held.
     TextHoverOffset(types::NodePath, Option<usize>, bool),
     SecondaryPress(String, PointerEvent, u32),
+    /// An outside primary press that dismissed a modal with `El::modal_primary_repost(true)` and
+    /// waits for dismissal to commit and rebuild hit-testing before replaying to what lies beneath.
+    PrimaryRepost(Box<PrimaryRepost>),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.
     SecondaryRepost {
@@ -102,7 +113,8 @@ use queue::{handler_name_for, stall_path};
     DragEnd(types::NodePath, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
     EdgeDrag(types::NodePath, Drag),
-    LongPress(types::NodePath, PointerEvent),
+    /// Trailing `bool` is `true` when fired from a held keyboard/remote activation key.
+    LongPress(types::NodePath, PointerEvent, bool),
     LongPressDrag(types::NodePath, Drag),
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
     Files(drop_dispatch::FileEvent),
@@ -156,7 +168,9 @@ use queue::{handler_name_for, stall_path};
     /// A `Tx::clipboard_formats` callback's id and the advertised MIME types.
     ClipboardFormats(u64, Vec<String>),
     /// A `Tx::read_clipboard_format` callback's id and the raw format bytes.
-    ClipboardFormatRead(u64, Option<Vec<u8>>),
+    ClipboardFormatRead(u64, Result<Vec<u8>, crate::ClipboardReadError>),
+    /// A `Tx::read_drop_format` callback and its bounded payload result.
+    DropFormatRead(crate::el::drop::DropReadFn, Result<Vec<u8>, crate::el::DropReadError>),
     /// A `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
     /// `Tx::copy_image_then` callback and what came of the copy.
     CopyImageDone(crate::el::CopyImageFn, Result<(), crate::CopyImageError>),
@@ -165,8 +179,12 @@ use queue::{handler_name_for, stall_path};
     FileDialog(u64, crate::file_dialog::DialogOutcome),
     /// A `Tx::share` callback and what the share sheet answered.
     Shared(crate::share::DoneFn, crate::ShareResult),
+    /// A `Tx::open_auth` callback and its outcome.
+    AuthSession(rune_el::auth_session::DoneFn, rune_el::auth_session::AuthResult),
     /// A `Tx::request_user_presence` callback's id and outcome.
     UserPresence(u64, crate::UserPresenceResult),
+    /// A `Tx::pay` callback's id and outcome.
+    Payment(u64, crate::PaymentResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(
         crate::open_url::OpenedFn,
@@ -206,6 +224,16 @@ use queue::{handler_name_for, stall_path};
     A11y(String, crate::runtime::semantic::A11yAct),
 }
 
+/// Boxed payload for [`Action::PrimaryRepost`].
+#[doc(hidden)] pub struct PrimaryRepost {
+    #[doc(hidden)] pub modal: String,
+    #[doc(hidden)] pub outer: Option<String>,
+    #[doc(hidden)] pub anchor: Option<String>,
+    #[doc(hidden)] pub down: (f32, f32),
+    #[doc(hidden)] pub up: Option<(f32, f32)>,
+    #[doc(hidden)] pub touch: bool,
+}
+
 /// Boxed payload for [`Action::SecondaryRepost`].
 #[doc(hidden)] pub struct SecondaryRepost {
     #[doc(hidden)] pub modal: String,
@@ -222,6 +250,7 @@ use queue::{handler_name_for, stall_path};
     #[doc(hidden)] pub chain: Option<Vec<types::NodePath>>,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
 // `Drag` and `DragRepeat` sit inline (`NodePath` + `Drag` + `PointerButton`, 188 B payload);
@@ -248,6 +277,7 @@ const _: () = assert!(std::mem::size_of::<Action>() <= 192);
     #[doc(hidden)] pub gesture: crate::machine::Attempt,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
 fn invoke_drag(
@@ -300,6 +330,7 @@ impl RuntimeCore {
                 self.handler_location(&action),
             )
         };
+        let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Handler);
         let stall = crate::runtime::tooling_hooks::Stall::start();
         let timed = self
             .interaction_note(&action)
@@ -307,10 +338,13 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         let checks = self.frame.live_checks();
         let res = self.dispatch_action(app, action, press_activation, mods_snapshot, tx);
-        if res.ran
-            && let Some((note, started)) = timed
-        {
-            self.interaction_ran(note, started);
+        if res.ran {
+            self.commit.note_state_mutated();
+            if let Some((note, started)) = timed {
+                self.interaction_ran(note, started);
+            }
+        } else if res.retained_only {
+            self.commit.note_retained_state_mutated();
         }
         #[cfg(debug_assertions)]
         if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {
@@ -359,7 +393,8 @@ impl RuntimeCore {
         // paragraphs only on the action's target subtree or focused node. Typing at the caret
         // needs none, and unrelated off-target `by_line` blocks stay on background `fill_text`.
         if reads_text_layout(&action)
-            && (!self.paint.text_rows.is_empty()
+            && (self.tree.has_released_text_layouts
+                || !self.paint.text_rows.is_empty()
                 || self
                     .tree
                     .fresh_input_indices()
@@ -650,21 +685,21 @@ impl RuntimeCore {
         if self.is_node_read_only(i) || self.node_disabled(i) {
             return None;
         }
-        let input = self.tree.nodes[i].input.as_deref()?;
+        let input = self.tree.node(i).input.as_deref()?;
         if !input.coalesce_edits || input.access.is_none() || input.edit.is_composing() {
             return None;
         }
-        let len = self.tree.nodes.len();
-        let has_preview = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
+        let len = self.tree.live_len();
+        let has_preview = std::iter::successors(Some(i).filter(|&k| self.tree.is_alive(k)), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                .or_else(|| self.tree.nodes.get(j)?.parent())
-                .filter(|&p| p < len)
+                .or_else(|| self.tree.get_node(j)?.parent())
+                .filter(|&p| self.tree.is_alive(p))
         })
         .take(len)
-        .any(|j| self.tree.nodes[j].focus.key_preview.is_some());
+        .any(|j| self.tree.node(j).focus.key_preview.is_some());
         let key_route_stable = !has_preview
             && input.key.is_none()
-            && self.tree.nodes[i].focus.physical.is_none()
+            && self.tree.node(i).focus.physical.is_none()
             && !app.has_on_key_capture()
             && !self.kbd.keymap.is_routing_active()
             && self.active_key_layer().is_none()

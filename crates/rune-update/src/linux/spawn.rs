@@ -17,7 +17,7 @@ use rune_core::time::{Instant, now};
 use crate::apply::{LinuxApplyArgs, build_linux_apply_argv};
 
 use super::LinuxUpdateConfig;
-use super::appimage::{self, PidfdOpen, pgid_gone, pidfd_open};
+use super::appimage::{self, PidfdOpen, pidfd_open, wait_child_timeout, wait_pgid_gone};
 use super::env;
 use super::receipt::StagedMeta;
 
@@ -403,15 +403,10 @@ pub(super) fn abort_parked_child(child: &mut SpawnedChild, wait_w: OwnedFd) {
     drop(wait_w);
     let pgid = child.child.id() as libc::pid_t;
     let deadline = now() + REAP_GRACE;
-    let mut leader_reaped = false;
-    while now() < deadline {
-        if !leader_reaped && child.child.try_wait().ok().flatten().is_some() {
-            leader_reaped = true;
-        }
-        if leader_reaped && pgid_gone(pgid) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    if matches!(wait_child_timeout(&mut child.child, REAP_GRACE), Ok(Some(_)))
+        && wait_pgid_gone(pgid, deadline)
+    {
+        return;
     }
     let _ = appimage::reap_or_kill_child(&mut child.child, "aborted parked child");
 }
@@ -652,12 +647,11 @@ pub fn spawn_supervisor_with_exe(
 /// if a slow filesystem rollback is still in flight, hands `supervisor` to a detached reaper
 /// thread instead of signaling it — preserving 100% rollback ownership with zero zombie leaks.
 fn reap_supervisor_after_failure(mut supervisor: Child) {
-    let rollback_deadline = now() + DEFAULT_SUPERVISOR_ROLLBACK_WAIT;
-    while now() < rollback_deadline {
-        if supervisor.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    if matches!(
+        wait_child_timeout(&mut supervisor, DEFAULT_SUPERVISOR_ROLLBACK_WAIT),
+        Ok(Some(_))
+    ) {
+        return;
     }
     std::thread::Builder::new()
         .name("updater-reap".into())
@@ -730,6 +724,40 @@ fn wait_for_ctrl_reply(ctrl_r: OwnedFd, timeout: Duration) -> Result<(), String>
         }
     }
 }
+/// Spawns a detached `--rune-relaunch-after <wait_pid> <target_exe> [-- <args...>]` helper in its
+/// own session so `/usr/bin/<package>` is launched only after the old process exits.
+pub(super) fn spawn_relaunch_after(
+    helper_exe: &Path,
+    wait_pid: u32,
+    target_exe: &Path,
+    args: &[OsString],
+) -> Result<(), String> {
+    let safe_cwd = env::safe_cwd(None, None, target_exe.parent());
+    let mut cmd = Command::new(helper_exe);
+    cmd.arg(super::deb::RELAUNCH_AFTER_FLAG)
+        .arg(wait_pid.to_string())
+        .arg(target_exe);
+    if !args.is_empty() {
+        cmd.arg("--").args(args);
+    }
+    cmd.current_dir(&safe_cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: closure invokes only the async-signal-safe POSIX call `setsid`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not start relaunch helper: {e}"))
+}
+
 pub use super::detect::sweep_stale_siblings;
 
 pub(super) use super::appimage::reap_or_kill_child;

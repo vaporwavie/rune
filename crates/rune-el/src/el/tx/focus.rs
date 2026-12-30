@@ -10,8 +10,10 @@ use crate::Tx;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum FocusAsk {
     Focus,
+    FocusReveal,
     FocusPath,
     WhenShown,
+    WhenShownReveal,
     Return,
     NextIn,
     PreviousIn,
@@ -29,6 +31,12 @@ use crate::Tx;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum SelectRequest {
     Range(String, std::ops::Range<usize>),
+    Span {
+        anchor_key: String,
+        anchor_byte: usize,
+        focus_key: String,
+        focus_byte: usize,
+    },
     All(String),
     Clear,
 }
@@ -46,8 +54,11 @@ impl Tx {
     /// Focus the element keyed `key` once this handler's change is on screen, as a web page's
     /// `element.focus()`: a menu's trigger as the menu closes, say. The first shown, focusable
     /// element with that key takes it (or its first focusable child), drawing its focus ring when
-    /// `ring` (`:focus-visible`). A text field focused through its model (`TextEdit::focused`)
-    /// in the same change wins over it. Nothing happens when no such element shows.
+    /// `ring` (`:focus-visible`). In handlers reachable from both pointer and keyboard, pass
+    /// [`Self::by_keys`] (such as `tx.focus(key, tx.by_keys())` or
+    /// `tx.return_focus(key, tx.by_keys())`) so pointer clicks do not show a focus ring. A text
+    /// field focused through its model (`TextEdit::focused`) in the same change wins over it.
+    /// Nothing happens when no such element shows.
     pub fn focus(&mut self, key: impl Into<String>, ring: bool) {
         rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Focus));
     }
@@ -57,6 +68,22 @@ impl Tx {
     /// handle keyed `"grip"` inside each row of a list) never collide across rows.
     pub fn focus_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
         rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::Focus));
+    }
+
+    /// [`Tx::focus`], and scrolls the element into view in every enclosing scroll viewport on both
+    /// axes on the frame that focuses it, leaving room for its active focus ring as Tab does.
+    ///
+    /// Scrolls nothing when the element already has focus or is already in view (ring included),
+    /// yields per viewport and axis to a scroll requested by the same handler or an `on_focus_change` callback, stops at
+    /// out-of-flow anchored overlays (such as popovers), and lets a text field with
+    /// [`El::reveal_caret_on_focus`] reveal its caret instead.
+    pub fn focus_and_reveal(&mut self, key: impl Into<String>, ring: bool) {
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::FocusReveal));
+    }
+
+    /// [`Tx::focus_in`], with the same reveal as [`Tx::focus_and_reveal`].
+    pub fn focus_in_and_reveal(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::FocusReveal));
     }
 
     /// [`Tx::focus_in`] scoped strictly to elements inside an ancestor whose canonical element
@@ -91,6 +118,18 @@ impl Tx {
     /// [`Tx::focus_in`] and [`Tx::scroll_into_view_in`]).
     pub fn focus_when_shown_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
         rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::WhenShown));
+    }
+
+    /// [`Tx::focus_when_shown`], with the same reveal as [`Tx::focus_and_reveal`] on the frame that
+    /// focuses it.
+    pub fn focus_when_shown_and_reveal(&mut self, key: impl Into<String>, ring: bool) {
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::WhenShownReveal));
+    }
+
+    /// [`Tx::focus_when_shown_in`], with the same reveal as [`Tx::focus_and_reveal`] on the frame
+    /// that focuses it.
+    pub fn focus_when_shown_in_and_reveal(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::WhenShownReveal));
     }
 
     /// Move keyboard focus to the next Tab stop strictly inside the element keyed `scope` once
@@ -233,6 +272,44 @@ impl Tx {
         cold.select_from_change = false;
     }
 
+    /// Select from byte `anchor_byte` of the [`El::selectable`] text named `anchor_key` to byte
+    /// `focus_byte` of the selectable text named `focus_key`, preserving forward or backward
+    /// direction, after this handler's commit.
+    ///
+    /// Both endpoints may name the same selectable text (including with `focus_byte < anchor_byte`
+    /// for a backward selection) or two selectable texts in the same [`El::selection_group`],
+    /// whether mounted or in unbuilt [`El::virtual_rows`] or [`El::virtualize`] rows (which are
+    /// built and pinned without scrolling). Offsets are clamped to each text and its UTF-8
+    /// character boundaries. Nothing happens when either endpoint names no selectable text or when
+    /// two distinct endpoints do not share an [`El::selection_group`].
+    pub fn select_text_span(
+        &mut self,
+        anchor_key: impl Into<String>,
+        anchor_byte: usize,
+        focus_key: impl Into<String>,
+        focus_byte: usize,
+    ) {
+        self.select_text_span_inner(anchor_key.into(), anchor_byte, focus_key.into(), focus_byte);
+    }
+
+    fn select_text_span_inner(
+        &mut self,
+        anchor_key: String,
+        anchor_byte: usize,
+        focus_key: String,
+        focus_byte: usize,
+    ) {
+        crate::el::used::mark_selection();
+        let cold = self.cold_mut();
+        cold.select = Some(SelectRequest::Span {
+            anchor_key,
+            anchor_byte,
+            focus_key,
+            focus_byte,
+        });
+        cold.select_from_change = false;
+    }
+
     /// Select all of the [`El::selectable`] text named `key`, or, for any other element, every
     /// selectable text inside it that shares the first one's [`El::selection_group`], as Cmd+A
     /// does (including from the first to the last row of a virtual list): `select_all_text("note")`
@@ -250,5 +327,21 @@ impl Tx {
         let cold = self.cold_mut();
         cold.select = Some(SelectRequest::Clear);
         cold.select_from_change = false;
+    }
+
+    /// Override the active [`El::ime_cursor`] candidate-window rect in view points
+    /// (`[x, y, width, height]`), or pass `None` to return to the element's drawn bounds.
+    ///
+    /// Useful for off-screen-rendered hosts (such as an embedded browser or canvas editor) whose
+    /// real text caret lives inside a surface marked with [`El::ime_cursor`]. The override applies
+    /// only while an [`El::ime_cursor`] element is active and no built-in `text_input` has focus,
+    /// is always suppressed on [`El::secure`] focus, and clears automatically when keyboard focus
+    /// moves to another element. Non-finite rectangles clear the override, and negative widths or
+    /// heights clamp to `0.0`. When called multiple times in one turn, the last call wins.
+    pub fn set_ime_area_override(&mut self, area: Option<[f32; 4]>) {
+        if area.is_some() {
+            crate::el::used::mark_edit();
+        }
+        self.cold_mut().ime_area_override = Some(area);
     }
 }

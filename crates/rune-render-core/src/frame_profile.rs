@@ -16,6 +16,11 @@ pub fn pinned_forced() -> Option<bool> {
 pub(crate) static PINNED_DRAWN: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+fn pinned_env_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUNE_PINNED").is_some())
+}
+
 pub(crate) fn glyph_pack_env_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUNE_GLYPH_PACK_STATS").is_some())
@@ -36,7 +41,7 @@ pub(crate) fn record_glyph_pack_report(stats: &GlyphPackStats) {
 pub fn report_pinned() {
     static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let frame = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pinned_env = std::env::var_os("RUNE_PINNED").is_some();
+    let pinned_env = pinned_env_enabled();
     let pack_env = glyph_pack_env_enabled();
     if (!pinned_env && !pack_env) || frame % 60 != 0 {
         return;
@@ -44,7 +49,7 @@ pub fn report_pinned() {
     if pinned_env {
         let [whole, split] =
             [0, 1].map(|i| PINNED_DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-        eprintln!(
+        rune_core::eprintln_lossy!(
             "rune-pinned: {split} instances split into runs, {whole} drawn unsplit (frame {frame})"
         );
     }
@@ -55,7 +60,7 @@ pub fn report_pinned() {
             || snap.compact_upload_glyphs > 0
             || snap.compact_style_upload_bytes > 0
         {
-            eprintln!("rune-glyph-pack (frame {frame}): {}", snap.format_summary());
+            rune_core::eprintln_lossy!("rune-glyph-pack (frame {frame}): {}", snap.format_summary());
         }
     }
 }

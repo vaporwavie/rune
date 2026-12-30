@@ -9,10 +9,11 @@
 //!
 //! The blend is in sRGB-encoded values, as apps blend by default (`App::srgb_blend`).
 
-use rune::Color;
+use crate::compat::Color;
 
 use super::Op;
 use super::hover::Trace;
+use crate::layout::layered::Csr;
 
 /// `ops` with their ink made opaque over `surface`: every stroke, and every fill in a stroke's
 /// colour (arrowheads and other filled heads). The hover `traces` draw over `ops`; their ink is
@@ -61,7 +62,7 @@ struct Backdrop {
     y_min: f32,
     y_max: f32,
     inv_strip: f32,
-    strips: Vec<Vec<usize>>,
+    strips: Csr<usize>,
 }
 
 impl Backdrop {
@@ -75,22 +76,24 @@ impl Backdrop {
             }
         }
         if areas.len() < 16 || y_min > y_max {
-            return Backdrop { areas, surface, y_min: 0.0, y_max: 0.0, inv_strip: 0.0, strips: Vec::new() };
+            return Backdrop { areas, surface, y_min: 0.0, y_max: 0.0, inv_strip: 0.0, strips: Csr::new() };
         }
         let span = (y_max - y_min).max(1.0);
         let count = ((span / 128.0).ceil() as usize).clamp(1, 128);
         let inv_strip = count as f32 / span;
-        let mut strips = vec![Vec::new(); count];
-        for (idx, a) in areas.iter().enumerate() {
-            if !a.bounds[1].is_finite() || !a.bounds[3].is_finite() {
-                continue;
+        let max_strip = count as isize - 1;
+        let strips = Csr::build(count, |w| {
+            for (idx, a) in areas.iter().enumerate() {
+                if !a.bounds[1].is_finite() || !a.bounds[3].is_finite() {
+                    continue;
+                }
+                let s0 = (((a.bounds[1] - y_min) * inv_strip).floor() as isize).clamp(0, max_strip) as usize;
+                let s1 = (((a.bounds[3] - y_min) * inv_strip).floor() as isize).clamp(0, max_strip) as usize;
+                for s in s0..=s1 {
+                    w.push(s, idx);
+                }
             }
-            let s0 = (((a.bounds[1] - y_min) * inv_strip).floor() as isize).clamp(0, count as isize - 1) as usize;
-            let s1 = (((a.bounds[3] - y_min) * inv_strip).floor() as isize).clamp(0, count as isize - 1) as usize;
-            for strip in &mut strips[s0..=s1] {
-                strip.push(idx);
-            }
-        }
+        });
         Backdrop { areas, surface, y_min, y_max, inv_strip, strips }
     }
 
@@ -145,11 +148,11 @@ pub(crate) fn over(top: Color, bottom: Color) -> Color {
 }
 
 fn enc(c: f32) -> f32 {
-    rune::color::srgb_encode(c.clamp(0.0, 1.0))
+    crate::compat::color::srgb_encode(c.clamp(0.0, 1.0))
 }
 
 fn dec(c: f32) -> f32 {
-    rune::color::srgb_decode(c.clamp(0.0, 1.0))
+    crate::compat::color::srgb_decode(c.clamp(0.0, 1.0))
 }
 
 fn bounds(points: &[[f32; 2]]) -> [f32; 4] {

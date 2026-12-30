@@ -3,7 +3,7 @@
 //! Run on Windows with:
 //! `cargo test -p rune-gpu --features direct-dx12 --test dx12_backend`
 
-#![cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+#![cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,16 +67,6 @@ fn assemble_uber_wgsl() -> (String, String, String) {
     (classic, windfoil, dual)
 }
 
-fn dxbc_path(name: &str) -> std::path::PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let core = manifest.join("../rune-render-core/shaders/dxbc").join(name);
-    if core.is_file() {
-        core
-    } else {
-        manifest.join("../rune-render-fx/shaders/dxbc").join(name)
-    }
-}
-
 fn open_warp() -> (Dx12Instance, Dx12Device, Dx12Queue) {
     let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
     let adapter = instance
@@ -91,11 +81,16 @@ fn open_warp() -> (Dx12Instance, Dx12Device, Dx12Queue) {
     (instance, device, queue)
 }
 
-fn windfoil_bind_entries() -> [BindGroupLayoutEntry; 7] {
+fn windfoil_bind_entries() -> [BindGroupLayoutEntry; 8] {
     let uniform = BindingType::Buffer {
         ty: BufferBindingType::Uniform,
         has_dynamic_offset: false,
         min_binding_size: None,
+    };
+    let spatial = BindingType::Buffer {
+        ty: BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: std::num::NonZeroU64::new(12_288),
     };
     let atlas = BindingType::Texture {
         sample_type: TextureSampleType::Float { filterable: false },
@@ -121,6 +116,7 @@ fn windfoil_bind_entries() -> [BindGroupLayoutEntry; 7] {
         BindGroupLayoutEntry { binding: 4, visibility: ShaderStages::FRAGMENT, ty: sampler, count: None },
         BindGroupLayoutEntry { binding: 5, visibility: ShaderStages::FRAGMENT, ty: outlines, count: None },
         BindGroupLayoutEntry { binding: 6, visibility: ShaderStages::FRAGMENT, ty: images, count: None },
+        BindGroupLayoutEntry { binding: 7, visibility: ShaderStages::VERTEX_FRAGMENT, ty: spatial, count: None },
     ]
 }
 
@@ -380,9 +376,9 @@ fn persistent_upload_texture_write_subrect_copy_and_exact_rgba_readback() {
     queue.submit([enc2.finish().expect("finish 2")]).expect("submit 2");
     device.poll(PollType::wait_indefinitely()).expect("poll 2");
 
-    // Verify persistent upload slab reuse: 2 uploads fit into 1 persistently mapped 4 MiB slab!
+    // Verify persistent upload slab reuse: 2 uploads fit into 1 persistently mapped 2 MiB slab!
     let ring_stats = device.upload_ring_stats();
-    assert_eq!(ring_stats.total_map_calls, 1, "upload ring must map 4 MiB slab once and recycle");
+    assert_eq!(ring_stats.total_map_calls, 1, "upload ring must map 2 MiB slab once and recycle");
 
     readback.map_async(MapMode::Read, 0..total_bytes as u64, |r| assert!(r.is_ok()));
     device.poll(PollType::Poll).expect("poll immediate");
@@ -576,16 +572,17 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
             immediate_size: 0,
         })
         .expect("alpha pipeline layout");
+    let alpha_wgsl = render_file("src/shaders/surface_alpha.wgsl");
     let alpha_vs = device
         .create_shader_dxbc(
             Some("alpha.vs"),
-            &std::fs::read(dxbc_path("alpha.vs.dxbc")).expect("read alpha.vs.dxbc"),
+            rune_gpu::lookup_builtin_dxbc(&alpha_wgsl, "vs").expect("lookup alpha.vs in uber_dx12.dxbc"),
         )
         .expect("load alpha.vs");
     let alpha_fs = device
         .create_shader_dxbc(
             Some("alpha.fs"),
-            &std::fs::read(dxbc_path("alpha.fs.dxbc")).expect("read alpha.fs.dxbc"),
+            rune_gpu::lookup_builtin_dxbc(&alpha_wgsl, "fs").expect("lookup alpha.fs in uber_dx12.dxbc"),
         )
         .expect("load alpha.fs");
     let alpha_pso = device
@@ -957,7 +954,7 @@ fn mapped_range_exclusivity_present_barrier_and_color_space_guards() {
         .create_buffer(&BufferDescriptor {
             label: Some("excl_upload"),
             size: 128,
-            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: true,
         })
         .expect("excl_upload");

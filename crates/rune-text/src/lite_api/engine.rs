@@ -13,6 +13,20 @@ pub use super::views::{
 
 pub use rune_text_types::engine_types::*;
 
+static UNICODE_LINE_BREAKS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables pure Unicode (UAX #14) line breaking for the whole process.
+pub fn set_unicode_line_breaks(enabled: bool) {
+    UNICODE_LINE_BREAKS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether pure Unicode (UAX #14) line breaking is enabled.
+#[inline]
+pub fn unicode_line_breaks() -> bool {
+    UNICODE_LINE_BREAKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Whitespace {
@@ -106,6 +120,7 @@ impl ShapedRun {
     #[inline] pub const fn cluster_range(&self) -> Range<usize> { self.cluster_start as usize..self.cluster_end as usize }
     #[inline] pub const fn is_rtl(&self) -> bool { self.bidi_level.is_rtl() }
     #[inline] pub const fn has_multi_span(&self) -> bool { false }
+    #[inline] pub const fn has_mark_pos(&self) -> bool { false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,6 +201,8 @@ pub struct LineRecord {
     pub baseline: f32,
     pub bottom: f32,
     pub advance: f32,
+    pub byte_start: u32,
+    pub byte_end: u32,
 }
 
 impl LineRecord {
@@ -198,7 +215,10 @@ impl LineRecord {
         bottom: f32,
         advance: f32,
     ) -> Self {
-        Self { item_start, item_len, flags: reason as u16, top, baseline, bottom, advance }
+        Self { item_start, item_len, flags: reason as u16, top, baseline, bottom, advance, byte_start: 0, byte_end: 0 }
+    }
+    #[inline] pub const fn with_byte_range(mut self, byte_start: u32, byte_end: u32) -> Self {
+        self.byte_start = byte_start; self.byte_end = byte_end; self
     }
     #[inline] pub const fn break_reason(self) -> BreakReason { BreakReason::from_bits(self.flags as u8) }
     #[inline] pub const fn has_extra(self) -> bool { self.flags & (1 << 2) != 0 }
@@ -231,7 +251,6 @@ pub(super) struct SysLine {
 pub struct BrokenParagraph {
     pub shaped: Arc<ShapedParagraph>,
     pub lines: Vec<LineRecord>,
-    pub line_byte_ranges: Vec<(u32, u32)>,
     pub line_extras: Vec<LineExtra>,
     pub width: f32,
     pub full_width: f32,
@@ -253,7 +272,6 @@ impl BrokenParagraph {
         Self {
             shaped: ShapedParagraph::empty(),
             lines: Vec::new(),
-            line_byte_ranges: Vec::new(),
             line_extras: Vec::new(),
             width: 0.0,
             full_width: 0.0,
@@ -269,7 +287,6 @@ impl BrokenParagraph {
     pub fn clear(&mut self) {
         self.shaped = ShapedParagraph::empty();
         self.lines.clear();
-        self.line_byte_ranges.clear();
         self.line_extras.clear();
         self.width = 0.0;
         self.full_width = 0.0;
@@ -306,7 +323,6 @@ impl BrokenParagraph {
     pub fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.lines.capacity() * std::mem::size_of::<LineRecord>()
-            + self.line_byte_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
             + self.line_extras.capacity() * std::mem::size_of::<LineExtra>()
     }
     #[inline] pub fn has_inline_glyphs(&self) -> bool { false }

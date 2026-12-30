@@ -185,6 +185,14 @@ impl FrameHost for OverlayFrame<'_> {
 
     fn gate(&mut self) -> Gate { gate(self) }
 
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> {
+        if self.prewarm { return None; }
+        let now = crate::time::now();
+        let period = self.core.surface.live().and_then(|l| l.pacing.as_ref()).map(|p| p.effective_period_at(now));
+        Some(crate::frame::work_interval::frame_budget(period, self.target, now))
+    }
+
     fn needs_reblend(&self) -> bool { needs_reblend(self) }
 
     fn reblend(&mut self) -> bool { reblend(self) }
@@ -228,6 +236,8 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     let timer = !overlay.core.quiet.step(frame::QuietEvent::FrameStarts).is_empty();
     overlay.core.poll_pending_layer(overlay.app);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    overlay.core.sync_layer_drop_interest(overlay.app.rt());
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() {
         let changes = layer.dispatch();
         if let Some(kind) = changes.closed {
@@ -254,40 +264,18 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         }
         if overlay.core.surface.live().is_none() { return Gate::Skip; }
         overlay.core.sync_layer_secure_focus(overlay.app.rt());
+        overlay.core.sync_layer_drop_interest(overlay.app.rt());
         if let Some((w, h)) = changes.size {
-            let layer_scale = changes.scale.unwrap_or_else(|| {
-                match overlay.core.surface.live().map(|l| &l.backing) {
-                    Some(Backing::Layer(layer)) => layer.current_scale(),
-                    _ => crate::platform::layer_shell_machine::scale::SurfaceScale::from_monitor(
-                        f64::from(layer_resize_scale(overlay.app.rt())),
-                        false,
-                    ),
-                }
-            });
-            let live_px = overlay.core.surface.live().map(|l| (l.config.width, l.config.height));
-            let max_dim = crate::window::max_surface_dim(overlay.core.gpu.as_deref());
-            if let Some(configured) = super::sizing::apply_wayland_configure_with_scale(
-                &mut overlay.core.wayland_resize,
+            overlay.core.apply_live_layer_configure(
                 (w, h),
-                overlay.core.at.size,
+                changes.scale,
+                layer_resize_scale(overlay.app.rt()),
                 overlay.app.rt().window_viewport(),
-                live_px,
-                layer_scale,
-                max_dim,
-            ) {
-                overlay.core.at.size = configured.size;
-                if configured.needs_rescale
-                    && let Some(live) = overlay.core.surface.live_mut()
-                {
-                    live.scale = 0.0;
-                }
-                overlay.core.dirty = true;
-                overlay.core.release_frame_hold();
-            }
+            );
         }
         if let Some(scale) = changes.scale {
             if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() {
-                layer.apply_scale_and_size(overlay.core.at.size, scale);
+                layer.stage_scale_and_size(overlay.core.at.size, scale);
             }
             if let Some(gpu) = overlay.core.gpu.clone() {
                 overlay.core.rescale(overlay.app, &gpu, scale.as_f32());
@@ -323,8 +311,23 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     // notification that should uncover it may never come.
     #[cfg(target_os = "macos")]
     if !overlay.prewarm { overlay.core.sync_occlusion(overlay.app); }
-    overlay.core.tick_frame_hold(crate::time::now());
+    let now = crate::time::now();
+    overlay.core.tick_frame_hold(now);
+    let wants_draw = overlay.core.dirty
+        || overlay.app.rt().has_input_waiting()
+        || (!overlay.prewarm && overlay.app.rt().has_pending_after_presented())
+        || (!overlay.prewarm && overlay.core.after_committed.has_waiting_commit())
+        || !overlay.core.idle;
     let mut bypass_layer_frame = false;
+    match overlay.core.poll_staged_frame_wait(overlay.prewarm, wants_draw, now) {
+        after_presented::StagedFrameWait::DrawPastFrame => {
+            bypass_layer_frame = true;
+            #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+            { overlay.covered_commit_bypass = true; }
+        }
+        after_presented::StagedFrameWait::CommitBufferless => overlay.core.commit_staged_live_layer_geometry_only(),
+        after_presented::StagedFrameWait::Inactive | after_presented::StagedFrameWait::Wait(_) => {}
+    }
     if !overlay.prewarm && overlay.core.after_committed.has_waiting_commit() {
         if cfg!(target_os = "macos") && overlay.core.presence.occluded() {
             overlay.core.fail_waiting_after_committed(overlay.app);
@@ -386,8 +389,17 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             }
             return Gate::Skip;
         }
+        frame::Turn::Rest => {
+            if !gate.held { overlay.core.commit_staged_live_layer_on_rest(); }
+            return Gate::Skip;
+        }
         // `wake_due` runs due timers while it backs off.
-        frame::Turn::Rest | frame::Turn::BackedOff => return Gate::Skip,
+        frame::Turn::BackedOff => {
+            if bypass_layer_frame && overlay.core.staged_layer_deadline.is_none() && overlay.core.has_staged_live_layer_geometry() {
+                overlay.core.staged_layer_deadline = gate.retry;
+            }
+            return Gate::Skip;
+        }
         frame::Turn::AwaitingFrame => {
             if overlay.app.rt().has_pending_input() {
                 overlay.core.commit_at(overlay.app, crate::time::now());
@@ -730,6 +742,7 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<rune_gpu::SurfaceTexture> 
 
 #[inline]
 fn step_runtime(overlay: &mut OverlayFrame<'_>) -> StepInfo {
+    overlay.core.flush_placement(overlay.app);
     let now = crate::time::now();
     overlay.now = Some(now);
     #[cfg(not(target_os = "macos"))]

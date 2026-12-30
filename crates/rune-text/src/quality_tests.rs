@@ -388,7 +388,7 @@ fn four_hundred_scales_never_exhaust_the_atlas_or_poison_glyphs() {
         assert!(text.icon_quad(&ICON, icon_px, [0.0, 0.0]).is_some(), "missing icon at step {i}");
     }
     assert!(text.atlas.resets() >= 4, "72 wide scales must cycle the atlas multiple times (resets={})", text.atlas.resets());
-    assert!(text.atlas.page_count() <= MAX_STEADY_PAGES, "steady single-page frames stay within 2 pages");
+    assert!(text.atlas.page_count() <= MAX_STEADY_PAGES, "steady single-page frames stay within {MAX_STEADY_PAGES} pages");
 
     // Fresh string at scale 1.0 after 400 scales must have every glyph present and non-empty.
     text.begin_frame();
@@ -589,7 +589,7 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         wrap_anywhere: false,
         pretty: false,
         total_fit: false,
-        redacted: false, masked_display: false,
+        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
         by_line: false,
         by_paragraph: true,
         dir: TextDir::Plaintext(None), language: None,

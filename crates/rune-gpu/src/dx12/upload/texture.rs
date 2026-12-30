@@ -18,6 +18,7 @@ use crate::dx12::command::{
 };
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, SamplerDescKey};
 use crate::dx12::device::{Dx12Counters, Dx12Live};
+use crate::dx12::sync::Dx12SyncState;
 use crate::dx12::{
     Dx12Error, borrow_interface_temporarily, map_texture_format, map_texture_format_typeless,
     set_debug_name,
@@ -48,6 +49,7 @@ pub struct Dx12TextureInner {
     pub sample_count: u32,
     pub dimension: types::TextureDimension,
     pub format: types::TextureFormat,
+    pub(crate) view_formats: Box<[types::TextureFormat]>,
     pub usage: types::TextureUsages,
     pub plane_slice: u32,
     pub(crate) subresource_states: Mutex<SmallVec<D3D12_RESOURCE_STATES, 1>>,
@@ -55,9 +57,15 @@ pub struct Dx12TextureInner {
     pub(crate) copy_subrects: Mutex<Vec<[u32; 4]>>,
     pub(crate) device: ID3D12Device,
     pub(crate) heaps: Arc<DescriptorHeaps>,
+    pub(crate) sync: Weak<Dx12SyncState>,
     /// Weak so `ErrorHub` callbacks capturing textures, views, or bind groups cannot form a cycle.
     pub(crate) hub: OnceLock<Weak<ErrorHub>>,
     pub(crate) counters: OnceLock<Arc<Dx12Counters>>,
+    /// Non-owning link to a swapchain-owned cached default view (populated only via
+    /// [`Dx12Texture::init_default_view_cache`]). `Weak` prevents a cycle back through
+    /// `Dx12TextureViewInner::texture`, and the leaf mutex serializes upgrades against swapchain
+    /// resize refcount checks.
+    default_view: Option<Mutex<Weak<Dx12TextureViewInner>>>,
     _placed: Option<PlacedAllocation>,
     _live: Option<Dx12Live>,
 }
@@ -132,11 +140,10 @@ impl Dx12Texture {
         device: &ID3D12Device,
         allocator: &Arc<Dx12MemoryAllocator>,
         heaps: &Arc<DescriptorHeaps>,
+        sync: &Arc<Dx12SyncState>,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Self, Dx12Error> {
-        if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
-            return Err(Dx12Error::InvalidArgument("texture dimensions must be non-zero".into()));
-        }
+        super::validate::validate_texture_desc(desc)?;
         let is_depth = desc.format.has_depth_aspect() || desc.format.has_stencil_aspect();
         let needs_typeless = !desc.view_formats.is_empty()
             || (is_depth && desc.usage.contains(types::TextureUsages::TEXTURE_BINDING));
@@ -164,7 +171,7 @@ impl Dx12Texture {
             types::TextureDimension::D2 => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             types::TextureDimension::D3 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         };
-        let mips = desc.mip_level_count.max(1);
+        let mips = desc.mip_level_count;
         let depth_or_layers = u16::try_from(desc.size.depth_or_array_layers)
             .map_err(|_| Dx12Error::InvalidArgument("texture depth_or_array_layers exceeds u16::MAX".into()))?;
         let mips_u16 = u16::try_from(mips)
@@ -182,14 +189,14 @@ impl Dx12Texture {
             DepthOrArraySize: depth_or_layers,
             MipLevels: mips_u16,
             Format: dxgi_fmt,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: desc.sample_count.max(1), Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: desc.sample_count, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: flags,
         };
         let rtds_mask = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
         let class = if flags.0 & rtds_mask != 0 { HeapClass::RtDsTextures } else { HeapClass::NonRtDsTextures };
         let use_placed = class == HeapClass::RtDsTextures
-            || can_zero_via_copy(desc.format, dxgi_fmt, desc.dimension, desc.size, mips, desc.sample_count.max(1));
+            || can_zero_via_copy(desc.format, dxgi_fmt, desc.dimension, desc.size, mips, desc.sample_count);
         let (resource, placed) = allocator.alloc_default_resource(
             device, class, &rdesc, D3D12_RESOURCE_STATE_COMMON, None, use_placed,
         )?;
@@ -202,9 +209,10 @@ impl Dx12Texture {
                 size: desc.size,
                 mip_level_count: mips,
                 array_layer_count: array_layers,
-                sample_count: desc.sample_count.max(1),
+                sample_count: desc.sample_count,
                 dimension: desc.dimension,
                 format: desc.format,
+                view_formats: desc.view_formats.into(),
                 usage: desc.usage,
                 plane_slice: 0,
                 subresource_states: Mutex::new(init_subresource_states(
@@ -215,8 +223,10 @@ impl Dx12Texture {
                 copy_subrects: Mutex::new(Vec::new()),
                 device: device.clone(),
                 heaps: Arc::clone(heaps),
+                sync: Arc::downgrade(sync),
                 hub: OnceLock::new(),
                 counters: OnceLock::new(),
+                default_view: None,
                 _placed: placed,
                 _live: None,
             }),
@@ -227,16 +237,18 @@ impl Dx12Texture {
     pub(crate) fn from_existing(
         device: ID3D12Device,
         heaps: Arc<DescriptorHeaps>,
+        sync: &Arc<Dx12SyncState>,
         resource: ID3D12Resource,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
         initial_state: D3D12_RESOURCE_STATES,
     ) -> Self {
-        Self::from_existing_plane(device, heaps, resource, desc, initial_state, 0)
+        Self::from_existing_plane(device, heaps, sync, resource, desc, initial_state, 0)
     }
 
     pub(crate) fn from_existing_plane(
         device: ID3D12Device,
         heaps: Arc<DescriptorHeaps>,
+        sync: &Arc<Dx12SyncState>,
         resource: ID3D12Resource,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
         initial_state: D3D12_RESOURCE_STATES,
@@ -259,6 +271,7 @@ impl Dx12Texture {
                 sample_count: desc.sample_count.max(1),
                 dimension: desc.dimension,
                 format: desc.format,
+                view_formats: desc.view_formats.into(),
                 usage: desc.usage,
                 plane_slice,
                 subresource_states: Mutex::new(init_subresource_states(initial_state, sub_count)),
@@ -266,12 +279,30 @@ impl Dx12Texture {
                 copy_subrects: Mutex::new(Vec::new()),
                 device,
                 heaps,
+                sync: Arc::downgrade(sync),
                 hub: OnceLock::new(),
                 counters: OnceLock::new(),
+                default_view: None,
                 _placed: None,
                 _live: None,
             }),
         }
+    }
+
+    /// Validates device ownership and `COPY_DST` usage for `write_texture`.
+    #[inline]
+    pub(crate) fn check_write(&self, expected: &Arc<Dx12SyncState>) -> Result<(), Dx12Error> {
+        if !std::ptr::eq(self.sync.as_ptr(), Arc::as_ptr(expected)) {
+            return Err(Dx12Error::InvalidArgument(
+                "write_texture texture belongs to a different device".into(),
+            ));
+        }
+        if !self.usage.contains(types::TextureUsages::COPY_DST) {
+            return Err(Dx12Error::InvalidArgument(
+                "write_texture destination lacks COPY_DST".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[inline] #[must_use] pub fn size(&self) -> types::Extent3d { self.size }
@@ -359,6 +390,24 @@ impl Dx12Texture {
             .unwrap_or(D3D12_RESOURCE_STATE_COMMON)
     }
 
+    /// Advances `subresource`'s state to `D3D12_RESOURCE_STATE_COPY_DEST`, snapshotting the prior
+    /// state slice into `shadow` and returning `Some(prev)` when a barrier is needed before
+    /// copying.
+    pub(crate) fn take_subresource_copy_dest_transition(
+        &self,
+        subresource: u32,
+        shadow: &mut crate::dx12::command::LazyInitShadow,
+    ) -> Option<D3D12_RESOURCE_STATES> {
+        let mut states = self.subresource_states.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = states.get(subresource as usize).copied()?;
+        if cur == D3D12_RESOURCE_STATE_COPY_DEST {
+            return None;
+        }
+        shadow.save_tex_state_snapshot(self, &states);
+        states[subresource as usize] = D3D12_RESOURCE_STATE_COPY_DEST;
+        Some(cur)
+    }
+
     pub(crate) fn transition_subresource_on(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -404,11 +453,60 @@ impl Dx12Texture {
         *cur = target;
     }
 
+    /// Creates and links a cached default view on a newly constructed swapchain backbuffer,
+    /// storing only a `Weak` handle inside `Dx12TextureInner` and returning the owning
+    /// [`Dx12TextureView`] for the swapchain to hold until resize, unconfigure, or drop.
+    pub(crate) fn init_default_view_cache(&mut self) -> Result<Dx12TextureView, Dx12Error> {
+        Arc::get_mut(&mut self.inner)
+            .expect("newly created swapchain backbuffer is uniquely owned")
+            .default_view = Some(Mutex::new(Weak::new()));
+        let view = self.create_view_uncached(&types::TextureViewDescriptor::default())?;
+        if let Some(slot) = self.inner.default_view.as_ref() {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&view.inner);
+        }
+        Ok(view)
+    }
+
+    /// Returns whether any reference to this backbuffer or its swapchain-owned `cached` default
+    /// view exists outside the swapchain's own `(buffers[i], default_views[i])` pair.
+    ///
+    /// Holds the leaf `default_view` mutex while reading `cached` strong count (`Acquire`) before
+    /// `self` strong count (`Acquire`) so a holder cannot transfer its reference between
+    /// `cached.texture` and a `Weak::upgrade` across the two reads.
+    pub(crate) fn has_external_ref_with_cached_view(&self, cached: &Dx12TextureView) -> bool {
+        let guard = self
+            .inner
+            .default_view
+            .as_ref()
+            .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
+        let external = Arc::strong_count(&cached.inner) > 1 || Arc::strong_count(&self.inner) > 2;
+        drop(guard);
+        external
+    }
+
     pub fn create_view(
         &self,
         desc: &types::TextureViewDescriptor<types::Label<'_>>,
     ) -> Result<Dx12TextureView, Dx12Error> {
-        let (format, base_mip, base_layer) = (desc.format.unwrap_or(self.format), desc.base_mip_level, desc.base_array_layer);
+        if let Some(slot) = self.inner.default_view.as_ref()
+            && is_default_view_desc(desc)
+        {
+            let cached = slot.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+            if let Some(inner) = cached {
+                return Ok(Dx12TextureView { inner });
+            }
+        }
+        self.create_view_uncached(desc)
+    }
+
+    fn create_view_uncached(
+        &self,
+        desc: &types::TextureViewDescriptor<types::Label<'_>>,
+    ) -> Result<Dx12TextureView, Dx12Error> {
+        let (format, effective_usage) = super::validate::validate_texture_view(
+            self.format, &self.view_formats, self.usage, self.sample_count, desc,
+        )?;
+        let (base_mip, base_layer) = (desc.base_mip_level, desc.base_array_layer);
         let (view_dim, mip_count, layer_count) = resolve_texture_view_range(
             self.dimension, self.size, self.mip_level_count, self.array_layer_count, desc,
         )?;
@@ -417,16 +515,16 @@ impl Dx12Texture {
             texture: self.clone(), format, dimension: view_dim,
             base_mip, mip_count, base_layer, layer_count, aspect: desc.aspect,
             rtv: None, dsv: None, ro_dsvs: Default::default(), srv: None, uav: None,
-            heaps: Arc::clone(&self.heaps), _live: None,
+            heaps: Arc::clone(&self.heaps), _live: OnceLock::new(),
         };
-        if !is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
+        if !is_depth && effective_usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.rtv.alloc(&self.device)?;
             inner.rtv = Some(h);
             let rtv_desc = build_rtv_desc(self, format, view_dim, base_mip, base_layer, layer_count);
             // SAFETY: `self.resource` and `h.raw` are valid for creating an RTV.
             unsafe { self.device.CreateRenderTargetView(&self.resource, Some(&rtv_desc), h.raw) };
         }
-        if is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
+        if is_depth && effective_usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.dsv.alloc(&self.device)?;
             inner.dsv = Some(h);
             let dsv_desc = build_dsv_desc(
@@ -435,7 +533,7 @@ impl Dx12Texture {
             // SAFETY: `self.resource` and `h.raw` are valid for creating a DSV.
             unsafe { self.device.CreateDepthStencilView(&self.resource, Some(&dsv_desc), h.raw) };
         }
-        if self.usage.contains(types::TextureUsages::TEXTURE_BINDING) {
+        if effective_usage.contains(types::TextureUsages::TEXTURE_BINDING) {
             let h = self.heaps.cbv_cpu.alloc(&self.device)?;
             inner.srv = Some(h);
             let srv_plane =
@@ -447,7 +545,7 @@ impl Dx12Texture {
             // SAFETY: `self.resource` and `h.raw` are valid for creating an SRV.
             unsafe { self.device.CreateShaderResourceView(&self.resource, Some(&srv_desc), h.raw) };
         }
-        if self.usage.contains(types::TextureUsages::STORAGE_BINDING)
+        if effective_usage.contains(types::TextureUsages::STORAGE_BINDING)
             && let Some(uav_desc) = build_uav_desc(
                 self.sample_count, format, view_dim, base_mip, base_layer, layer_count, self.size.depth_or_array_layers,
             )
@@ -500,10 +598,34 @@ impl Dx12Texture {
                 layer_count: 1,
                 aspect: types::TextureAspect::All,
                 rtv, dsv, ro_dsvs: Default::default(), srv: None, uav: None,
-                heaps: Arc::clone(&self.heaps), _live: None,
+                heaps: Arc::clone(&self.heaps), _live: OnceLock::new(),
             }),
         }))
     }
+}
+
+#[inline]
+fn is_default_view_desc(desc: &types::TextureViewDescriptor<types::Label<'_>>) -> bool {
+    let types::TextureViewDescriptor {
+        label,
+        format,
+        dimension,
+        usage,
+        aspect,
+        base_mip_level,
+        mip_level_count,
+        base_array_layer,
+        array_layer_count,
+    } = desc;
+    label.is_none()
+        && format.is_none()
+        && dimension.is_none()
+        && usage.is_none()
+        && matches!(aspect, types::TextureAspect::All)
+        && *base_mip_level == 0
+        && mip_level_count.is_none()
+        && *base_array_layer == 0
+        && array_layer_count.is_none()
 }
 
 #[doc(hidden)]
@@ -523,7 +645,7 @@ pub struct Dx12TextureViewInner {
     srv: Option<CpuHandle>,
     uav: Option<CpuHandle>,
     heaps: Arc<DescriptorHeaps>,
-    _live: Option<Dx12Live>,
+    _live: OnceLock<Dx12Live>,
 }
 
 impl Drop for Dx12TextureViewInner {
@@ -559,9 +681,8 @@ impl Deref for Dx12TextureView {
 
 impl Dx12TextureView {
     pub(crate) fn attach_live(&mut self, live: Dx12Live) {
-        Arc::get_mut(&mut self.inner)
-            .expect("newly created Dx12TextureView is uniquely owned")
-            ._live = Some(live);
+        // Cached swapchain default views are shared across frames; keep the first counter guard.
+        drop(self.inner._live.set(live));
     }
 
     #[inline]

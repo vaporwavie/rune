@@ -30,7 +30,7 @@ impl RuntimeCore {
             }
             // Replace handler trait objects before queued input can call an old vtable.
             // A regular commit preserves keyed nodes, scrolls and spring velocities.
-            self.commit.clear_memo();
+            self.commit.clear_memo(&mut self.tree, &mut self.scene);
             self.commit(app, &Tx::default());
         }
     }
@@ -77,8 +77,10 @@ impl RuntimeCore {
             self.fire_touch_hold(app);
         }
         self.fire_mouse_long_press();
+        self.fire_key_long_press();
         self.fire_keymap_timeout();
         self.fire_paste_timeout();
+        self.fire_web_wheel_phase_timeout();
         let (wake, spell_marked) =
             hooks::spell_pause_tick(&mut self.edit.spell_watch, self.clock);
         if let Some(at) = wake
@@ -108,7 +110,7 @@ impl RuntimeCore {
         self.fire_touch_press_delay();
         self.fire_touch_hold(app);
         if !self.frame.queue.is_empty() {
-            let hold_queue = std::mem::take(&mut self.frame.queue);
+            let hold_queue = self.take_action_queue();
             self.run_action_queue(
                 app,
                 hold_queue,
@@ -190,7 +192,8 @@ impl RuntimeCore {
         let mut popup_input = StageGuard::enter(FrameStage::Input);
         if self.release_pointer_for_popup() {
             let mut popup_handler_ran = false;
-            for queued in std::mem::take(&mut self.frame.queue) {
+            let mut taken = self.take_action_queue().into_vec();
+            for queued in taken.drain(..) {
                 if !matches!(
                     queued.action,
                     Action::HoverChange(..)
@@ -225,10 +228,12 @@ impl RuntimeCore {
                     *why |= if queued.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
                 }
             }
+            self.recycle_action_vec(taken);
             popup_input.end();
             let cold_follow = tx.cold().is_some_and(|c| {
                 !c.keys.is_empty()
                     || !c.dispatch_actions.is_empty()
+                    || !c.scoped_pointers.is_empty()
                     || c.keymap_op.is_some()
                     || c.cancel_pending_key_sequence
             });
@@ -296,8 +301,7 @@ impl RuntimeCore {
             || !self.paint.materials().is_empty()
             || self.paint.videos_active()
             || self.paint.animated_icons()
-            || self.paint.shader_clocks_active()
-            || hooks::paint::has_active_retained_layers(&self.paint);
+            || self.paint.shader_clocks_active();
         let title = self.host.window_title.current();
         self.frame.idle_frame_ends(
             self.clock,
@@ -312,6 +316,7 @@ impl RuntimeCore {
             opaque,
             title,
         );
+        self.check_scroll_spill_warnings_cold();
     }
 
     #[cold]
@@ -339,5 +344,91 @@ impl RuntimeCore {
             let now = self.clock;
             self.host.haptics.push_at(end_of_frame.haptics, now);
         }
+    }
+
+    /// Flushes a pending scroll-triggered layout-read swap (from a `PoseOnly` rejection or a
+    /// deferred post-clamp / timer-substep follow-up) as unprompted `CommitWhy::READ` commit(s)
+    /// before `poll` or queued input handlers mutate app state on the new frame. Loops up to
+    /// `MAX_CLAMP_FLUSH` times while `apply_keeps` / `step_scroll(0.0)` clamps across another
+    /// threshold, reopening `Feedback::Quiet` at most once per outer frame and recording
+    /// `scroll_read_recommitted_frame`. Returns `true` when the cap is hit with a pending read
+    /// still moved so `frame_step` leaves it deferred to the next outer frame.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn flush_pending_unprompted_scroll_read_cold(
+        &mut self,
+        app: &mut dyn AppDriver,
+    ) -> bool {
+        // Strictly below `layout_read::ECHOES` (4) so a fresh flush defers before tripping `Quiet`.
+        const MAX_CLAMP_FLUSH: usize = 3;
+        self.commit.layout_seen.pending_unprompted_scroll_read = false;
+        let frame_id = self.frame.last_outer_frame_id();
+        let can_reopen = if frame_id != 0 {
+            self.commit.layout_seen.scroll_read_recommitted_frame != Some(frame_id)
+        } else {
+            !self.commit.layout_seen.scroll_read_recommitted
+        };
+        let mut flushed = false;
+        let mut still_pending = false;
+        for _ in 0..MAX_CLAMP_FLUSH {
+            let moved = if !flushed && can_reopen {
+                self.layout_reads_moved()
+            } else {
+                self.layout_feedback_open() && self.layout_moved(None, None, false)
+            };
+            if !moved {
+                break;
+            }
+            if !flushed {
+                flushed = true;
+                if frame_id != 0 {
+                    self.commit.layout_seen.scroll_read_recommitted_frame = Some(frame_id);
+                } else {
+                    self.commit.layout_seen.scroll_read_recommitted = true;
+                }
+            }
+            self.count_layout_echo(true, false);
+            let follow_tx = Tx {
+                commit: if self.settled {
+                    crate::el::Commit::SettleKeepScroll
+                } else {
+                    crate::el::Commit::Unprompted
+                },
+                unprompted: true,
+                preserve_scroll_slack: true,
+                ..Tx::default()
+            };
+            let state_unchanged = !self.commit.dirty
+                && !self.commit.state_dirty
+                && !self.commit.relayout
+                && !self.scroll_tell_pending()
+                && self.commit.commits > 0;
+            self.commit.dirty = false;
+            self.commit.set_read_moved(true);
+            self.commit.set_state_unchanged(state_unchanged);
+            self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::READ);
+            {
+                let _motion = StageGuard::enter(FrameStage::Motion);
+                self.apply_keeps(app);
+                self.step_scroll(0.0);
+            }
+            let clamped = std::mem::take(&mut self.scroll.clamp_pending);
+            if clamped && !self.commit.virtuals.is_empty() && self.virtual_viewport_uncovered() {
+                self.commit_uncovered_virtual_scroll_cold(app);
+            }
+            self.scene.present();
+            hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+            hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
+            self.commit.sync_scene_gauge(&self.scene);
+            still_pending = (clamped || self.scroll_offset_changed_for_reads())
+                && self.layout_reads_moved_peek();
+            if !still_pending {
+                break;
+            }
+        }
+        if still_pending {
+            self.commit.layout_seen.pending_unprompted_scroll_read = true;
+        }
+        still_pending
     }
 }

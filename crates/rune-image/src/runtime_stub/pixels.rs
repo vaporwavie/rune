@@ -250,6 +250,9 @@ impl Pixels {
     }
 
     #[inline]
+    pub fn rearm_gpu_only_reload(&self) {}
+
+    #[inline]
     pub fn with_animation_control(&self, _control: &AnimationControl) -> Pixels {
         self.clone()
     }
@@ -277,6 +280,20 @@ impl Pixels {
 
     pub fn to_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
         self.with_rgba(|w, h, bytes| (w, h, bytes.to_vec()))
+    }
+
+    pub fn to_png(&self) -> Result<Vec<u8>, crate::ImageError> {
+        match self.with_rgba(|w, h, bytes| crate::encode_png_rgba8(w, h, bytes)) {
+            Some(res) => res,
+            None => Err(crate::ImageError("cannot encode empty pixels as PNG".into())),
+        }
+    }
+
+    pub async fn to_png_async(&self) -> Result<Vec<u8>, crate::ImageError> {
+        match self.to_rgba() {
+            Some((w, h, rgba)) => crate::to_png(w, h, rgba).await,
+            None => Err(crate::ImageError("cannot encode empty pixels as PNG".into())),
+        }
     }
 
     #[doc(hidden)]
@@ -307,6 +324,18 @@ impl Pixels {
     #[doc(hidden)]
     pub fn is_opaque(&self) -> bool {
         false
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn cache_signature(&self) -> Option<(u64, u64)> {
+        Some(self.signature())
     }
 
     #[doc(hidden)]
@@ -360,6 +389,22 @@ impl Pixels {
 
     pub fn set_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
         self.set_gamut(width, height, rgba, ColorGamut::Srgb);
+    }
+
+    pub fn restore_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        self.set_gamut(width, height, rgba, ColorGamut::Srgb);
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn restore_gpu_only_if_generation(
+        &self,
+        _expected_generation: u64,
+        _width: u32,
+        _height: u32,
+        _rgba: Vec<u8>,
+    ) -> bool {
+        false
     }
 
     pub fn set_gpu_only_gamut(&self, width: u32, height: u32, rgba: Vec<u8>, gamut: ColorGamut) {

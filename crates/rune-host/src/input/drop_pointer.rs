@@ -29,6 +29,16 @@ impl DropPointer {
     /// The pointer over `window`'s content, in the points of a view zoomed `zoom` times
     /// (`Cx::zoom`) from its top-left, when the platform can say.
     #[doc(hidden)] pub fn sample(&self, window: &Window, zoom: f32) -> Option<(f32, f32)> {
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        {
+            use winit::platform::x11::WindowExtX11;
+            if let Some(pos) = window
+                .x11_dnd_drop_root_position()
+                .or_else(|| window.x11_dnd_hover_root_position())
+            {
+                return screen_to_window(window, pos).map(|(x, y)| (x / zoom, y / zoom));
+            }
+        }
         self.sample_window(window).map(|(x, y)| (x / zoom, y / zoom))
     }
 
@@ -100,7 +110,7 @@ fn wayland_pointer_position(window: &Window) -> Option<Option<(f32, f32)>> {
 /// A screen point in physical pixels, in `window`'s content in points. `None` when the window
 /// can't say where it is (Wayland, including an X11 connection under XWayland).
 #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
-fn screen_to_window(window: &Window, (x, y): (i32, i32)) -> Option<(f32, f32)> {
+pub(crate) fn screen_to_window(window: &Window, (x, y): (i32, i32)) -> Option<(f32, f32)> {
     let origin = window.inner_position().ok()?;
     let scale = window.scale_factor() as f32;
     Some(((x - origin.x) as f32 / scale, (y - origin.y) as f32 / scale))

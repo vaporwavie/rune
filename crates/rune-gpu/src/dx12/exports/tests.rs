@@ -211,22 +211,18 @@ float4 ps_main(VsOut i) : SV_Target {
     return float4(0.0, 1.0, 0.0, 1.0);
 }
 ";
-    let vs = super::resources::ShaderModule {
-        raw: Some(Arc::new(
-            device
-                .0
-                .create_shader_hlsl(Some("vs"), hlsl, "vs_main", "vs_5_1")
-                .expect("compile HLSL VS"),
-        )),
-    };
-    let ps = super::resources::ShaderModule {
-        raw: Some(Arc::new(
-            device
-                .0
-                .create_shader_hlsl(Some("ps"), hlsl, "ps_main", "ps_5_1")
-                .expect("compile HLSL PS"),
-        )),
-    };
+    let vs = super::resources::ShaderModule::from_module(
+        device
+            .0
+            .create_shader_hlsl(Some("vs"), hlsl, "vs_main", "vs_5_1")
+            .expect("compile HLSL VS"),
+    );
+    let ps = super::resources::ShaderModule::from_module(
+        device
+            .0
+            .create_shader_hlsl(Some("ps"), hlsl, "ps_main", "ps_5_1")
+            .expect("compile HLSL PS"),
+    );
     let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
         label: Some("empty_pl"),
         bind_group_layouts: &[],
@@ -659,7 +655,7 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
     use rune_win32::Win32::Foundation::HWND;
 
     use super::super::device::Dx12Instance;
-    use super::super::sync::{PendingMapCallback, PendingWorkCallback};
+    use super::super::sync::{PendingMapCallback, PendingMapKind, PendingWorkCallback};
     use crate::types::{CompositeAlphaMode, InstanceFlags};
 
     const WS_POPUP: u32 = 0x8000_0000;
@@ -747,10 +743,10 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
     let map_cb = Arc::clone(&map_fired);
     device.sync.push_map_callback(PendingMapCallback {
         submission: serial,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             assert!(res.is_ok());
             map_cb.store(true, Ordering::Release);
-        }),
+        })),
     });
 
     assert!(!work_fired.load(Ordering::Acquire));
@@ -764,7 +760,7 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
 
 #[test]
 fn dx12_exports_queue_submit_reports_errors_and_device_loss_to_error_hub() {
-    use super::super::sync::PendingMapCallback;
+    use super::super::sync::{PendingMapCallback, PendingMapKind};
     use crate::types::{BufferDescriptor, Error, SubmissionIndex};
 
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
@@ -852,11 +848,11 @@ fn dx12_exports_queue_submit_reports_errors_and_device_loss_to_error_hub() {
     let mf2 = Arc::clone(&map_failed);
     lost_dev.0.sync.push_map_callback(PendingMapCallback {
         submission: 1,
-        callback: Box::new(move |res| {
+        kind: PendingMapKind::Callback(Box::new(move |res| {
             if res.is_err() {
                 mf2.store(true, Ordering::Release);
             }
-        }),
+        })),
     });
 
     lost_dev.0.sync.removed.store(true, Ordering::Release);
@@ -912,13 +908,13 @@ fn dx12_upload_ring_retains_capacity_and_fifo_order() {
         let (ac, ic, act, inf) = ring.queue_state_for_test();
         assert!((ac, ic) == (active_cap, in_flight_cap) && act.is_empty() && inf.is_empty());
     }
-    assert_eq!((ring.stats().recycled_slabs, ring.stats().total_map_calls), (3, 3));
+    assert_eq!((ring.stats().recycled_slabs, ring.stats().total_map_calls), (2, 3));
 
     drop(ring.alloc_upload_slice(raw, 2 * 1024 * 1024 + 256, 256).expect("transient slab"));
     ring.seal_active_serial(11);
     ring.retire_up_to(11);
     let (ac_t, ic_t, _, _) = ring.queue_state_for_test();
-    assert_eq!((ac_t, ic_t, ring.stats().recycled_slabs), (active_cap, in_flight_cap, 3));
+    assert_eq!((ac_t, ic_t, ring.stats().recycled_slabs), (active_cap, in_flight_cap, 2));
 
     drop(ring.alloc_upload_slice(raw, 64, 16).expect("unsealed slab"));
     ring.retire_up_to(u64::MAX);

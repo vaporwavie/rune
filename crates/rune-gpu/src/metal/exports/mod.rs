@@ -134,7 +134,9 @@ impl Instance {
                 incompatible_surface_backends: Backends::empty(),
             }));
         }
-        let Some(dev) = super::preferred(super::devices(), options.power_preference) else {
+        let devices = super::devices();
+        let defer_intel_macos = devices.len() > 1 && super::defer_intel_macos();
+        let Some(dev) = super::preferred(devices, options.power_preference, defer_intel_macos) else {
             return ready(Err(RequestAdapterError::NotFound {
                 active_backends: Backends::METAL,
                 requested_backends: Backends::METAL,
@@ -259,6 +261,7 @@ impl Adapter {
     #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
         PresentationTimestamp(super::query::presentation_timestamp().0)
     }
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> { None }
 
     pub fn request_device(
         &self,
@@ -299,6 +302,7 @@ pub(super) struct ExportsEncoderScratch {
 #[derive(Default)]
 pub(super) struct ExportsScratchPool {
     items: Mutex<Vec<Arc<ExportsEncoderScratch>>>,
+    mipmap_cache: crate::mipmap::DeviceMipmapCache,
 }
 
 impl ExportsScratchPool {
@@ -337,11 +341,16 @@ impl ExportsScratchPool {
         drop(overflow);
     }
 
+    /// Called only from `Device::destroy()`; marks `mipmap_cache` destroyed.
     pub(super) fn clear(&self) {
         let drained = core::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
         drop(drained);
+        self.mipmap_cache.destroy();
     }
 }
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[inline] pub(crate) fn sampler_is_valid(sampler: &resources::Sampler) -> bool { sampler.raw.raw.raw.is_some() }
 
 /// Zero-vtable concrete Apple Metal logical device.
 #[derive(Clone)]
@@ -365,6 +374,9 @@ impl core::hash::Hash for Device {
 
 impl Device {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.shared.key }
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    #[inline] pub(crate) fn mipmap_cache(&self) -> &crate::mipmap::DeviceMipmapCache { &self.1.mipmap_cache }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn error_hub(&self) -> Arc<crate::error_hub::ErrorHub> { Arc::clone(&self.0.shared.error_hub) }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.shared.is_lost() || self.0.shared.error_hub.is_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 {
         self.0.shared.error_gen.load(Ordering::Acquire).saturating_add(self.0.shared.error_hub.error_gen())
@@ -521,7 +533,7 @@ impl Device {
             );
             return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
         }
-        let texture = MetalTexture::new(&self.0.shared, self.0.features, desc);
+        let texture = MetalTexture::new(&self.0.shared, self.0.features, &self.0.limits, desc);
         let raw = texture.raw.clone();
         if !raw.is_valid() || raw.is_shared() || raw.is_lazy() {
             return Texture::new(texture);
@@ -622,6 +634,17 @@ impl Device {
         pipeline_direct::create_compute_pipeline_direct(&self.0.shared, desc, layouts)
     }
 
+    /// Creates an empty pipeline cache with no initial serialized bytes.
+    ///
+    /// Safe for `#![forbid(unsafe_code)]` callers because no caller-supplied bytes reach Metal's
+    /// binary archive parser. Reloading persisted bytes remains on [`Self::create_pipeline_cache`].
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, label: Label<'_>) -> PipelineCache {
+        let desc = PipelineCacheDescriptor { label, data: None, fallback: true };
+        let (cache, _refused) = RawPipelineCache::new(&self.0.shared.device, &desc);
+        PipelineCache { raw: Arc::new(cache) }
+    }
+
     /// # Safety
     /// Caller guarantees serialized binary archive bytes come from a trusted source.
     #[must_use]
@@ -692,6 +715,10 @@ impl Device {
 
 #[cfg(test)]
 mod bind_group_tests;
+#[cfg(test)]
+mod binding_array_tests;
+#[cfg(test)]
+mod pipeline_direct_tests;
 #[cfg(test)]
 mod tests;
 

@@ -14,7 +14,7 @@ use crate::{
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
     for _ in 0..240 {
-        if !rt.frame(1.0 / 120.0) {
+        if !rt.frame(1.0 / 120.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -80,6 +80,7 @@ fn assert_bit_exact_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, labe
 
 #[test]
 fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROWS: usize = 5_001;
     const ROW_H: f32 = 40.0; // 200,040 pt total (> 40 * 4,096 pt and > 131,072 pt rebase)
     const VIEW_H: f32 = 480.0;
@@ -272,6 +273,7 @@ fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across
 
 #[test]
 fn settled_virtual_rows_leaves_growth_vecs_empty_while_active_growth_populates_bit_identically() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         tall: bool,
     }
@@ -337,9 +339,9 @@ fn settled_virtual_rows_leaves_growth_vecs_empty_while_active_growth_populates_b
         assert_bit_exact_parity(&rt, &fresh, &format!("active growth step={step}"));
         if !rt.paint.row_h.is_empty() {
             saw_active = true;
-            assert_eq!(rt.paint.row_dy.len(), rt.tree.nodes.len());
-            assert_eq!(rt.paint.row_h.len(), rt.tree.nodes.len());
-            assert_eq!(rt.paint.row_mask.len(), rt.tree.nodes.len());
+            assert_eq!(rt.paint.row_dy.len(), rt.tree.live_len());
+            assert_eq!(rt.paint.row_h.len(), rt.tree.live_len());
+            assert_eq!(rt.paint.row_mask.len(), rt.tree.live_len());
             assert_eq!(rt.paint.row_dy, fresh.paint.row_dy, "active growth row_dy must match fresh");
             assert_eq!(rt.paint.row_h, fresh.paint.row_h, "active growth row_h must match fresh");
             assert_eq!(rt.paint.row_mask, fresh.paint.row_mask, "active growth row_mask must match fresh");
@@ -354,6 +356,7 @@ fn settled_virtual_rows_leaves_growth_vecs_empty_while_active_growth_populates_b
 
 #[test]
 fn shifted_sibling_coalescing_absorbs_mounted_rows_and_bounds_inh_cold_before_and_after_rebase() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROWS: usize = 5_001;
     const ROW_H: f32 = 40.0;
     const VIEW_H: f32 = 480.0;

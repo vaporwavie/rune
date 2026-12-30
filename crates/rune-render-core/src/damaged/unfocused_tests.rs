@@ -83,13 +83,7 @@ fn unfocused_arm_scroll_primes_allocates_and_expires_after_2s_idle() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn unfocused_arm_scroll_reuses_allocated_retained_across_sustained_scroll_and_reclaims_idle() {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
-    let Some(device) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default()))
-            .ok()
-            .map(|(d, _)| d)
-    }) else {
+    let Some(device) = crate::test_gpu::real_device() else {
         return;
     };
 
@@ -188,11 +182,7 @@ fn unfocused_suppression_reports_unfocused_reason_and_skips_surface_forces_whole
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocused_reason() {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
-    let Some((device, queue)) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
-    }) else {
+    let Some((device, queue)) = crate::test_gpu::real_device_and_queue() else {
         return;
     };
 
@@ -226,10 +216,17 @@ fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocus
 
     // Size-cap policy rejection takes precedence over unfocused suppression.
     renderer.set_retained_damage_policy(RetainedDamagePolicy::Standard);
+    assert!(!renderer.uploads.occlusion.is_disabled());
     assert_eq!(renderer.damage_size_cap_reason((5120, 2696), format), None);
     super::super::lock(&renderer.damage).policy = RetainedDamagePolicy::AppleTbdr;
     assert_eq!(renderer.damage_size_cap_reason((5120, 2696), format), Some("apple tbdr size"));
     assert_eq!(renderer.damage_size_cap_reason(size, format), None);
+    renderer.set_retained_damage_policy(RetainedDamagePolicy::Disabled);
+    assert_eq!(renderer.retained_damage_policy(), RetainedDamagePolicy::Disabled);
+    assert!(renderer.uploads.occlusion.is_disabled());
+    assert_eq!(renderer.damage_size_cap_reason(size, format), Some("discrete gpu"));
+    renderer.set_retained_damage_policy(RetainedDamagePolicy::Standard);
+    assert!(!renderer.uploads.occlusion.is_disabled());
 
     // Regaining focus clears the suppression predicate.
     renderer.set_window_focused_at(true, t0 + Duration::from_secs(3));
@@ -239,13 +236,7 @@ fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocus
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn finish_draw_on_current_updates_partial_frame_counter_and_timestamp() {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
-    let Some(device) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default()))
-            .ok()
-            .map(|(d, _)| d)
-    }) else {
+    let Some(device) = crate::test_gpu::real_device() else {
         return;
     };
 
@@ -366,17 +357,7 @@ fn unfocused_partial_refresh_helper_enforces_cadence_streak_and_ttl() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn unfocused_high_cadence_partial_stays_warm_and_reclaims_after_idle_or_slow_cadence() {
-    let instance =
-        rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(
-        instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-    )
-    .ok();
-    let Some(device) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default()))
-            .ok()
-            .map(|(d, _)| d)
-    }) else {
+    let Some(device) = crate::test_gpu::real_device() else {
         return;
     };
 
@@ -651,17 +632,7 @@ fn unfocused_arm_partial_rearms_only_on_high_cadence_and_clears_on_gap_whole_foc
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn unfocused_arm_partial_rearms_after_idle_stays_warm_5s_and_releases_on_idle_or_hide() {
-    let instance =
-        rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(
-        instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-    )
-    .ok();
-    let Some(device) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default()))
-            .ok()
-            .map(|(d, _)| d)
-    }) else {
+    let Some(device) = crate::test_gpu::real_device() else {
         return;
     };
     let make_retained = |label| {

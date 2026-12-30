@@ -15,15 +15,17 @@ use crate::timing::build::{
     FrameAcquireTiming, LayerTargetAllocEvent, PipelineBuildEvent, PresentWorkerTiming,
     clear_background_pipeline_builds, clear_background_present_workers,
 };
-use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode};
+use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode, PresentMarginTiming};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
+use crate::timing::touch::{TouchEncodedTiming, TouchPresentTiming};
 use rune_core::time::Instant;
 
 pub use super::scope::{
     FrameStageScope, HostObservability, ObservationSlot, StageGuard, StageScopeGuard, active,
-    current_observer_id, current_observer_session, emit, emit_layer_target_allocated,
-    emit_pipeline_built, mask_outer_scope, obs_active,
+    current_observer_id, current_observer_session, current_stage_breadcrumb, emit,
+    emit_layer_target_allocated, emit_pipeline_built, enable_stage_breadcrumb, mask_outer_scope,
+    obs_active,
 };
 
 static ACTIVE_GATES: AtomicUsize = AtomicUsize::new(0);
@@ -81,11 +83,14 @@ impl Drop for GateState {
 pub(super) struct WeakGate(Weak<GateState>);
 
 impl WeakGate {
+    /// Upgrades to a strong `FrameGate` without dropping it inside the caller's lock guard.
+    /// Callers must bind and drop the returned handle strictly outside any mutex so
+    /// `GateState::drop` cannot run while holding a lock.
     #[inline]
-    pub(super) fn state(&self) -> Option<(bool, u64)> {
-        let strong = self.0.upgrade()?;
-        let raw = strong.0.load(Ordering::Acquire);
-        Some(((raw & 1) != 0, raw >> 1))
+    pub(super) fn upgrade(&self) -> Option<FrameGate> {
+        Some(FrameGate {
+            state: self.0.upgrade()?,
+        })
     }
 
     #[inline]
@@ -172,6 +177,14 @@ impl FrameGate {
         ((raw & 1) != 0, raw >> 1)
     }
 
+    /// Returns `(enabled, epoch)` with acquire ordering so the caller observes all prior
+    /// transitions published by [`Self::set_enabled`].
+    #[inline]
+    pub(super) fn state_acquire(&self) -> (bool, u64) {
+        let raw = self.state.0.load(Ordering::Acquire);
+        ((raw & 1) != 0, raw >> 1)
+    }
+
     #[inline]
     pub(super) fn downgrade(&self) -> WeakGate {
         WeakGate(Arc::downgrade(&self.state))
@@ -195,6 +208,9 @@ pub enum FrameObservation<'a> {
     GpuMeta(&'a GpuMeta),
     /// An asynchronously completed display scanout/present timing sample correlated to `seq`.
     PresentedTime(CompletedPresentTime),
+    /// Asynchronously completed presentation margin and earliest-to-actual delay from
+    /// `VK_GOOGLE_display_timing` (currently Android Vulkan), correlated to `seq`.
+    PresentMargin(&'a PresentMarginTiming),
     /// A pacing gate-skip classification emitted when a frame tick was skipped before drawing.
     GateSkip(FramePacingCode),
     /// A GPU render pipeline compilation recorded on a pipeline-cache miss, element-shader build,
@@ -208,6 +224,12 @@ pub enum FrameObservation<'a> {
     /// Asynchronously completed off-thread `PresentWorker` submit and present-call timings tagged
     /// with the originating frame's `seq`.
     PresentWorker(&'a PresentWorkerTiming),
+    /// Encode-time touch-latency attribution for a touch-driven `Drawn`, `Unchanged`, or
+    /// `Skipped` frame, delivered immediately before the matching [`Self::Encoded`] report.
+    TouchEncoded(&'a TouchEncodedTiming),
+    /// Presentation-time touch-latency resolution for a touch-driven `Drawn` frame, correlated to
+    /// [`Self::TouchEncoded`] and [`Self::Encoded`] via `seq`.
+    TouchPresented(&'a TouchPresentTiming),
     /// Another host entered a nested scope while this window's redraw scope was open,
     /// invalidating exclusive stage and UI-thread allocation attribution for the outer attempt.
     Interrupted,
@@ -260,6 +282,12 @@ pub enum FrameStage {
     /// Encoding GPU draw commands (or painting on CPU-first windows).
     Encode,
     /// Submitting encoded commands to the GPU queue.
+    ///
+    /// On offloaded Android Vulkan frames, this UI-thread stage covers pre-submit preparation and
+    /// enqueuing the job onto `PresentWorker` (ending at
+    /// [`FrameEncoded::at()`](crate::timing::encoded::FrameEncoded::at)); the worker-thread submit
+    /// and present spans (`[completed_at - duration, completed_at]`) are reported separately by
+    /// [`PresentWorkerTiming::submit`] and [`PresentWorkerTiming::present`].
     Submit,
     /// Presenting the rendered frame (`queue.present`, CPU blit, or resize-sync commit).
     Present,
@@ -284,6 +312,94 @@ pub enum FrameStage {
     Occlude,
     /// Layer tree partitioning, pooling, and retained-layer composition.
     Layers,
+}
+
+impl FrameStage {
+    const ALL_BREADCRUMBS: [(&'static str, Self); 24] = [
+        ("redraw", Self::Redraw),
+        ("display_link", Self::DisplayLink),
+        ("acquire", Self::Acquire),
+        ("runtime", Self::Runtime),
+        ("view", Self::View),
+        ("commit", Self::Commit),
+        ("layout", Self::Layout),
+        ("text", Self::Text),
+        ("glyph_atlas", Self::GlyphAtlas),
+        ("paint", Self::Paint),
+        ("apply", Self::Apply),
+        ("upload", Self::Upload),
+        ("encode", Self::Encode),
+        ("submit", Self::Submit),
+        ("present", Self::Present),
+        ("text_warm", Self::TextWarm),
+        ("system_font_fallback", Self::SystemFontFallback),
+        ("input", Self::Input),
+        ("motion", Self::Motion),
+        ("a11y", Self::A11y),
+        ("poll", Self::Poll),
+        ("damage", Self::Damage),
+        ("occlude", Self::Occlude),
+        ("layers", Self::Layers),
+    ];
+
+    /// Compact index used by the opt-in async-signal-safe crash-capture breadcrumb.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn to_breadcrumb(self) -> u8 {
+        match self {
+            Self::Redraw => 0,
+            Self::DisplayLink => 1,
+            Self::Acquire => 2,
+            Self::Runtime => 3,
+            Self::View => 4,
+            Self::Commit => 5,
+            Self::Layout => 6,
+            Self::Text => 7,
+            Self::GlyphAtlas => 8,
+            Self::Paint => 9,
+            Self::Apply => 10,
+            Self::Upload => 11,
+            Self::Encode => 12,
+            Self::Submit => 13,
+            Self::Present => 14,
+            Self::TextWarm => 15,
+            Self::SystemFontFallback => 16,
+            Self::Input => 17,
+            Self::Motion => 18,
+            Self::A11y => 19,
+            Self::Poll => 20,
+            Self::Damage => 21,
+            Self::Occlude => 22,
+            Self::Layers => 23,
+        }
+    }
+
+    /// Decodes a breadcrumb index produced by [`Self::to_breadcrumb`].
+    #[doc(hidden)]
+    #[inline]
+    pub const fn from_breadcrumb(raw: u8) -> Option<Self> {
+        let idx = raw as usize;
+        if idx < Self::ALL_BREADCRUMBS.len() {
+            Some(Self::ALL_BREADCRUMBS[idx].1)
+        } else {
+            None
+        }
+    }
+
+    /// Short lowercase identifier for crash reports and diagnostics.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn breadcrumb_name(self) -> &'static str {
+        Self::ALL_BREADCRUMBS[self.to_breadcrumb() as usize].0
+    }
+
+    /// Parses a stage name produced by [`Self::breadcrumb_name`].
+    #[doc(hidden)]
+    pub fn from_breadcrumb_name(name: &str) -> Option<Self> {
+        Self::ALL_BREADCRUMBS
+            .iter()
+            .find_map(|&(label, stage)| (label == name).then_some(stage))
+    }
 }
 
 /// One stage boundary event delivered to `App::on_frame_stage`

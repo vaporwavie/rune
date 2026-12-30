@@ -6,8 +6,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::calls::parse_vec_ctor;
-use super::layout::MAX_COMPOSITE_CONSTITUENTS;
-use super::matrix::{OP_CONSTANT_NULL, resolve_array_len};
+use super::f16::{round_cv_f16, round_cv_f16_bits, round_to_f16};
+use super::layout::{MAX_COMPOSITE_CONSTITUENTS, try_push_inst_parts};
+use super::matrix::{OP_CONSTANT_NULL, can_zero_init, resolve_array_len};
 use super::{OP_CONSTANT_COMPOSITE, SpvBuilder, ptr_wg, push_inst};
 use crate::WgslError;
 use crate::ast::{AccessMode, BinOp, ConstDecl, Expr, Literal, TemplateArg, TypeExpr, UnOp};
@@ -173,7 +174,11 @@ fn resolve_ast_type_depth(
                 let len = resolve_array_len(module, args.get(1))?;
                 Ok(Type::Array { elem: Box::new(elem), len, stride: 0 })
             }
-            "texture_2d" | "texture_multisampled_2d" | "texture_2d_array" => {
+            "texture_2d"
+            | "texture_multisampled_2d"
+            | "texture_2d_array"
+            | "texture_3d"
+            | "texture_cube" => {
                 let s = match args.first() {
                     Some(TemplateArg::Type(t)) => {
                         match resolve_ast_type_depth(module, t, depth + 1)? {
@@ -183,22 +188,23 @@ fn resolve_ast_type_depth(
                     }
                     _ => Scalar::F32,
                 };
-                Ok(if name == "texture_2d_array" {
-                    Type::Texture2dArray(s)
-                } else {
-                    Type::Texture2d(s)
+                Ok(match name.as_str() {
+                    "texture_2d_array" => Type::Texture2dArray(s),
+                    "texture_3d" => Type::Texture3d(s),
+                    "texture_cube" => Type::TextureCube(s),
+                    _ => Type::Texture2d(s),
                 })
             }
-            "texture_storage_2d" => {
+            "texture_storage_2d" | "texture_storage_2d_array" | "texture_storage_3d" => {
                 if args.len() != 2 {
-                    return Err(WgslError::msg(
-                        "SPIR-V: texture_storage_2d requires (format, access) arguments",
-                    ));
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: {name} requires (format, access) arguments"
+                    )));
                 }
                 let Some(TemplateArg::Type(TypeExpr::Named(format))) = args.first() else {
-                    return Err(WgslError::msg(
-                        "SPIR-V: texture_storage_2d requires a texel format name",
-                    ));
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: {name} requires a texel format name"
+                    )));
                 };
                 let access = match args.get(1) {
                     Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read" => AccessMode::Read,
@@ -209,9 +215,9 @@ fn resolve_ast_type_depth(
                         AccessMode::ReadWrite
                     }
                     _ => {
-                        return Err(WgslError::msg(
-                            "SPIR-V: texture_storage_2d access must be 'read', 'write', or 'read_write'",
-                        ));
+                        return Err(WgslError::msg(format!(
+                            "SPIR-V: {name} access must be 'read', 'write', or 'read_write'"
+                        )));
                     }
                 };
                 Ok(Type::TextureStorage2d { format: format.clone(), access })
@@ -222,20 +228,6 @@ fn resolve_ast_type_depth(
             "ptr" => ptr_wg::resolve_ptr_type(args, |t| resolve_ast_type_depth(module, t, depth + 1)),
             other => Err(WgslError::msg(format!("SPIR-V: unsupported template type '{other}'"))),
         },
-    }
-}
-
-fn can_const_null(module: &ValidatedModule, ty: &Type, depth: usize) -> bool {
-    if depth > MAX_TYPE_DEPTH {
-        return false;
-    }
-    match ty {
-        Type::Scalar(_) | Type::Vec(..) | Type::Mat(..) => true,
-        Type::Array { elem, len: Some(n), .. } => *n > 0 && can_const_null(module, elem, depth + 1),
-        Type::Struct(sn) => module.struct_layout(sn).is_some_and(|sl| {
-            !sl.fields.is_empty() && sl.fields.iter().all(|f| can_const_null(module, &f.ty, depth + 1))
-        }),
-        _ => false,
     }
 }
 
@@ -256,57 +248,14 @@ fn check_not_override(module: &ValidatedModule, name: &str) -> Result<(), WgslEr
     Ok(())
 }
 
-/// Rounds `v` directly to IEEE-754 binary16 (round-to-nearest, ties-to-even) and widens to `f32`.
-fn round_to_f16(v: f64) -> f32 {
-    let b = v.to_bits();
-    let sign = ((b >> 32) as u32) & 0x8000_0000;
-    let exp = ((b >> 52) & 0x7ff) as i32;
-    let mant = b & 0x000f_ffff_ffff_ffff;
-    if exp == 0x7ff {
-        return f32::from_bits(sign | if mant == 0 { 0x7f80_0000 } else { 0x7fc0_0000 });
-    }
-    let rne = |sig: u64, sh: u32| -> u32 {
-        let q = (sig >> sh) as u32;
-        let r = sig & ((1u64 << sh) - 1);
-        let half = 1u64 << (sh - 1);
-        q + u32::from(r > half || (r == half && (q & 1) != 0))
-    };
-    let e = exp - 1008; // rebias binary64 (1023) to binary16 (15)
-    let (h_exp, h_mant) = if e >= 31 {
-        (31, 0)
-    } else if e > 0 {
-        let m = rne(mant, 42);
-        (e as u32 + (m >> 10), m & 0x3ff)
-    } else if e >= -10 {
-        let m = rne(mant | (1u64 << 52), (43 - e) as u32);
-        (m >> 10, m & 0x3ff)
-    } else {
-        (0, 0)
-    };
-    f32::from_bits(if h_exp >= 31 {
-        sign | 0x7f80_0000
-    } else if h_exp == 0 && h_mant == 0 {
-        sign
-    } else if h_exp == 0 {
-        let sh = h_mant.leading_zeros() - 21;
-        sign | ((113 - sh) << 23) | (((h_mant << sh) & 0x3ff) << 13)
-    } else {
-        sign | ((h_exp + 112) << 23) | (h_mant << 13)
-    })
-}
 
-fn round_cv_f16(cv: ConstValue) -> Option<f32> {
-    Some(round_to_f16(match cv {
-        ConstValue::F32(v) => f64::from(v),
-        ConstValue::AbstractFloat(v) => v,
-        ConstValue::AbstractInt(v) => v as f64,
-        _ => return None,
-    }))
-}
 
 #[derive(Default)]
 pub(super) struct PrivConstCtx<'a> {
     memo: HashMap<&'a str, ConstValue>,
+    init_memo: HashMap<(Type, &'a str), u32>,
+    vec_memo: HashMap<(Scalar, &'a str), Vec<u32>>,
+    composites: HashMap<(u32, Vec<u32>), u32>,
     decls: Option<HashMap<&'a str, &'a ConstDecl>>,
 }
 
@@ -522,6 +471,10 @@ impl<'a> SpvBuilder<'a> {
             Scalar::U32 => self.intern_const_u32(cv.as_u32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
             Scalar::I32 => self.intern_const_i32(cv.as_i32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
             Scalar::F32 => self.intern_const_f32(cv.as_f32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
+            Scalar::F16 if self.native_f16() => {
+                let bits = round_cv_f16_bits(cv).ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?;
+                self.intern_const_f16_bits(bits)
+            }
             Scalar::F16 => self.intern_const_f32(round_cv_f16(cv).ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
         }
     }
@@ -531,12 +484,13 @@ impl<'a> SpvBuilder<'a> {
             Scalar::Bool => self.intern_const_bool(false),
             Scalar::U32 => self.intern_const_u32(0),
             Scalar::I32 => self.intern_const_i32(0),
+            Scalar::F16 if self.native_f16() => self.intern_const_f16_bits(0),
             Scalar::F32 | Scalar::F16 => self.intern_const_f32(0.0),
         }
     }
 
     fn intern_const_null(&mut self, ty: &Type) -> Result<u32, WgslError> {
-        if !can_const_null(self.module, ty, 0) {
+        if !can_zero_init(self.module, ty) {
             return Err(WgslError::msg(format!("SPIR-V: cannot zero-init {ty:?}")));
         }
         let tid = self.intern_type(self.spv_type_for(ty, false)?)?;
@@ -545,19 +499,25 @@ impl<'a> SpvBuilder<'a> {
         Ok(id)
     }
 
-    fn push_const_composite(&mut self, ty: &Type, elems: &[u32]) -> Result<u32, WgslError> {
+    fn push_const_composite(
+        &mut self,
+        ty: &Type,
+        elems: &[u32],
+        ctx: &mut PrivConstCtx<'a>,
+    ) -> Result<u32, WgslError> {
         if elems.len() > MAX_COMPOSITE_CONSTITUENTS as usize {
             return Err(WgslError::msg(
                 "SPIR-V: constant composite exceeded maximum constituent count",
             ));
         }
         let tid = self.intern_type(self.spv_type_for(ty, false)?)?;
+        let key = (tid, elems.to_vec());
+        if let Some(&id) = ctx.composites.get(&key) {
+            return Ok(id);
+        }
         let id = self.alloc_id();
-        let mut words = Vec::with_capacity(2 + elems.len());
-        words.push(tid);
-        words.push(id);
-        words.extend_from_slice(elems);
-        push_inst(&mut self.types_consts, OP_CONSTANT_COMPOSITE, &words);
+        try_push_inst_parts(&mut self.types_consts, OP_CONSTANT_COMPOSITE, &[tid, id], elems)?;
+        ctx.composites.insert(key, id);
         Ok(id)
     }
 
@@ -583,7 +543,14 @@ impl<'a> SpvBuilder<'a> {
                         let cv = eval_named_const(module, name, depth, ctx)?;
                         out.push(self.intern_const_scalar(s, cv)?);
                     } else if let Some(decl) = ctx.decl(module, name) {
-                        self.collect_vec_const_elems(s, std::slice::from_ref(&decl.init), out, depth + 1, ctx)?;
+                        let key = (s, decl.name.as_str());
+                        if let Some(cached) = ctx.vec_memo.get(&key) {
+                            out.extend_from_slice(cached);
+                        } else {
+                            let before = out.len();
+                            self.collect_vec_const_elems(s, std::slice::from_ref(&decl.init), out, depth + 1, ctx)?;
+                            ctx.vec_memo.insert(key, out[before..].to_vec());
+                        }
                     } else {
                         return Err(WgslError::msg(PRIV_INIT_ERR));
                     }
@@ -641,7 +608,13 @@ impl<'a> SpvBuilder<'a> {
                     "SPIR-V: non-constant identifier '{name}' in private variable initializer"
                 )));
             };
-            return self.emit_private_const_init(ty, &decl.init, depth + 1, ctx);
+            let key = (ty.clone(), decl.name.as_str());
+            if let Some(&id) = ctx.init_memo.get(&key) {
+                return Ok(id);
+            }
+            let id = self.emit_private_const_init(ty, &decl.init, depth + 1, ctx)?;
+            ctx.init_memo.insert(key, id);
+            return Ok(id);
         }
         let Expr::Call { callee, template_args, args } = expr else {
             return Err(WgslError::msg(PRIV_INIT_ERR));
@@ -659,14 +632,15 @@ impl<'a> SpvBuilder<'a> {
                     && let Ok(cv) = eval_scalar_const(module, &args[0], depth + 1, ctx)
                 {
                     let sid = self.intern_const_scalar(*s, cv)?;
-                    return self.push_const_composite(ty, &vec![sid; usize::from(*n)]);
+                    let splat = [sid; 4];
+                    return self.push_const_composite(ty, &splat[..usize::from(*n)], ctx);
                 }
                 let mut elems = Vec::with_capacity(usize::from(*n));
                 self.collect_vec_const_elems(*s, args, &mut elems, depth + 1, ctx)?;
                 if elems.len() != usize::from(*n) {
                     return Err(WgslError::msg(PRIV_INIT_ERR));
                 }
-                self.push_const_composite(ty, &elems)
+                self.push_const_composite(ty, &elems, ctx)
             }
             Type::Mat(c, r, s) => {
                 if resolve_mat_ctor_dims(module, callee) != Some((*c, *r)) {
@@ -676,24 +650,25 @@ impl<'a> SpvBuilder<'a> {
                     return self.intern_const_null(ty);
                 }
                 let col_ty = Type::Vec(*r, *s);
-                let mut cols = Vec::with_capacity(usize::from(*c));
-                if args.len() == usize::from(*c) {
-                    for a in args {
-                        cols.push(self.emit_private_const_init(&col_ty, a, depth + 1, ctx)?);
+                let (nc, nr) = (usize::from(*c), usize::from(*r));
+                let mut cols = [0u32; 4];
+                if args.len() == nc {
+                    for (slot, a) in cols[..nc].iter_mut().zip(args) {
+                        *slot = self.emit_private_const_init(&col_ty, a, depth + 1, ctx)?;
                     }
-                } else if args.len() == usize::from(*c) * usize::from(*r) {
+                } else if args.len() == nc * nr {
                     let scalar_ty = Type::Scalar(*s);
-                    for chunk in args.chunks_exact(usize::from(*r)) {
-                        let mut col_elems = Vec::with_capacity(usize::from(*r));
-                        for a in chunk {
-                            col_elems.push(self.emit_private_const_init(&scalar_ty, a, depth + 1, ctx)?);
+                    for (slot, chunk) in cols[..nc].iter_mut().zip(args.chunks_exact(nr)) {
+                        let mut col_elems = [0u32; 4];
+                        for (eslot, a) in col_elems[..nr].iter_mut().zip(chunk) {
+                            *eslot = self.emit_private_const_init(&scalar_ty, a, depth + 1, ctx)?;
                         }
-                        cols.push(self.push_const_composite(&col_ty, &col_elems)?);
+                        *slot = self.push_const_composite(&col_ty, &col_elems[..nr], ctx)?;
                     }
                 } else {
                     return Err(WgslError::msg(PRIV_INIT_ERR));
                 }
-                self.push_const_composite(ty, &cols)
+                self.push_const_composite(ty, &cols[..nc], ctx)
             }
             Type::Array { elem, len: Some(n), .. } => {
                 if callee != "array"
@@ -711,7 +686,7 @@ impl<'a> SpvBuilder<'a> {
                 for a in args {
                     ids.push(self.emit_private_const_init(elem, a, depth + 1, ctx)?);
                 }
-                self.push_const_composite(ty, &ids)
+                self.push_const_composite(ty, &ids, ctx)
             }
             Type::Struct(sn) => {
                 if callee != sn
@@ -732,7 +707,7 @@ impl<'a> SpvBuilder<'a> {
                 for (a, fl) in args.iter().zip(&sl.fields) {
                     ids.push(self.emit_private_const_init(&fl.ty, a, depth + 1, ctx)?);
                 }
-                self.push_const_composite(ty, &ids)
+                self.push_const_composite(ty, &ids, ctx)
             }
             _ => Err(WgslError::msg(PRIV_INIT_ERR)),
         }

@@ -126,6 +126,24 @@ impl Win {
         }
     }
 
+    /// Whether the native window is visible to the OS, treating pre-first-frame staging windows
+    /// and macOS miniaturized Dock windows (where AppKit reports `isVisible == false`) as visible.
+    #[doc(hidden)] pub fn is_visible_native(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        if matches!(&self.native.mode, crate::window::win32::handover::SurfaceMode::Cpu { cpu, .. } if cpu.show.is_some()) {
+            return true;
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        if self.native.x11_pending_show.get().is_some() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.is_minimized_native() {
+            return true;
+        }
+        self.window.is_visible().unwrap_or(true)
+    }
+
     #[doc(hidden)] pub fn show(&mut self, focus: bool) {
         #[cfg(target_os = "macos")]
         {
@@ -135,6 +153,7 @@ impl Win {
             }
             if let Some(panel) = &self.native.panel {
                 panel.show(std::time::Duration::ZERO);
+                crate::platform::macos::transient::ensure_attached_weak(&self.window, &self.native.transient_parent);
                 if focus {
                     panel.request_keys();
                 }
@@ -147,23 +166,37 @@ impl Win {
             // keep presuming shown until AppKit reports occlusion or `REVEAL_PRIME_LIMIT` expires.
             self.native.prime.arm_window(crate::time::now());
             if !focus {
-                crate::platform::macos::show_without_focus(&self.window);
+                if !crate::platform::macos::transient::show_attached_without_focus(&self.window, &self.native.transient_parent)
+                    && !crate::platform::macos::handover::apply_incoming_placement(&self.window)
+                {
+                    crate::platform::macos::show_without_focus(&self.window);
+                }
                 return;
             }
         }
         // What it presented before it was hidden is gone, or never was: cloaked until it draws.
         #[cfg(target_os = "windows")]
         {
+            self.damage.reset();
+            self.presented = None;
             self.reset_cpu_pacing();
             let until = crate::time::now() + READY_FALLBACK;
-            if self.is_full_screen() {
+            let handover_win = crate::platform::win32::handover::is_incoming_window(&self.window);
+            if self.is_full_screen() && !handover_win {
                 self.native.cloak.hold_fullscreen(&self.window, until, false);
+            } else if handover_win {
+                self.native.cloak.hold_without_transitions(&self.window, until, false);
             } else {
                 self.native.cloak.hold(&self.window, until, false);
             }
             self.request_redraw();
+            if crate::platform::win32::handover::show_incoming_underneath(&self.window) {
+                return;
+            }
         }
         self.window.set_visible(true);
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::transient::ensure_attached_weak(&self.window, &self.native.transient_parent);
         if focus {
             self.window.focus_window();
         }
@@ -210,10 +243,10 @@ impl Win {
     }
 
     /// Records a successfully presented GPU frame and maps any deferred X11 replacement window.
-    #[doc(hidden)] pub fn note_gpu_frame_presented(&self) {
+    #[doc(hidden)] pub fn note_gpu_frame_presented(&self, text_unresolved: bool) {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         self.reveal_x11_pending();
-        crate::window::frame_presented();
+        crate::window::frame_presented_for(text_unresolved);
         crate::render::gpu_events::presented();
     }
 
@@ -238,7 +271,10 @@ impl Win {
             crate::overlay::runtime_hooks::shell_presenters::file_dialog_window_hidden(&self.window);
         }
         #[cfg(target_os = "macos")]
-        self.native.attention.cancel();
+        {
+            self.native.attention.cancel();
+            crate::platform::macos::transient::detach(&self.window);
+        }
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &self.native.shadow {
             shadow.hidden();
@@ -260,6 +296,8 @@ impl Win {
         self.reset_frame_cap();
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         self.native.x11_pending_show.set(None);
+        #[cfg(target_os = "windows")]
+        self.native.tooltip.hide_window();
         self.window.set_visible(false);
         // Hidden before its frame: the next show cloaks it again.
         #[cfg(target_os = "windows")]
@@ -447,8 +485,10 @@ impl Win {
     /// Stops a coasting macOS display link once its keep-alive budget hits zero (zero redraws).
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn stop_expired_pacing(&mut self) {
-        if let Some(pacing) = &mut self.native.pacing {
-            pacing.stop_expired();
+        if self.native.pacing.as_mut().is_some_and(|p| p.stop_expired())
+            && let Some(log) = self.native.present_log.as_ref()
+        {
+            log.note_fifo_acquire(None, None);
         }
     }
 
@@ -461,6 +501,10 @@ impl Win {
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing {
             pacing.stop();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(log) = self.native.present_log.as_ref() {
+            log.note_fifo_acquire(None, None);
         }
         #[cfg(target_os = "macos")]
         self.native.slot_wake.clear_retry();
@@ -542,5 +586,26 @@ impl Win {
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn set_sync_resize_transaction(&mut self, on: bool) {
         self.native.materials.set_sync_resize(self.surface.as_ref(), on);
+    }
+
+    /// Enters borderless full screen on `monitor` (or the current/compositor-chosen display when
+    /// `None`). Adopted macOS panels ignore it.
+    #[doc(hidden)] pub fn set_full_screen_on(&self, monitor: Option<winit::monitor::MonitorHandle>) {
+        if self.is_panel() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let changing = !self.is_full_screen() || monitor.is_some();
+        #[cfg(target_os = "windows")]
+        if changing {
+            self.native
+                .cloak
+                .hold_transition(&self.window, crate::time::now() + READY_FALLBACK);
+        }
+        crate::window::chrome::set_full_screen_on(&self.window, monitor);
+        #[cfg(target_os = "windows")]
+        if changing {
+            self.request_redraw();
+        }
     }
 }

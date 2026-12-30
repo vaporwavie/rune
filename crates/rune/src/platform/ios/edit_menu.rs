@@ -17,6 +17,10 @@ use crate::{PopupEntry, PopupMenu};
 use super::context_menu::ItemAttributes;
 use super::edit_actions::EditAction;
 
+/// `UIEditMenuArrowDirectionDown` (`NSInteger` = 2, iOS 16+): points the menu arrow down toward
+/// the selection so UIKit prefers presenting the edit menu above it when space permits.
+pub(crate) const UI_EDIT_MENU_ARROW_DIRECTION_DOWN: isize = 2;
+
 /// Bitmask of enabled standard editing actions for the iOS edit menu.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EditMenuActions(pub(crate) u32);
@@ -155,9 +159,12 @@ fn plan_edit_sections(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let title =
+                    crate::popup_menu::format_title_with_badge(item.title(), item.badge_text())
+                        .into_owned();
                 current.push(EditMenuNode::Action {
                     id: id.to_owned(),
-                    title: item.title().to_owned(),
+                    title,
                     symbol,
                     attributes: ItemAttributes {
                         enabled: effective_enabled,
@@ -176,7 +183,7 @@ fn plan_edit_sections(
                     plan_edit_sections(child_menu, can_select_all, effective_enabled);
                 if !child_sections.is_empty() {
                     current.push(EditMenuNode::Submenu {
-                        title: title.clone(),
+                        title: crate::popup_menu::format_title_with_badge(title, child_menu.badge_text()).into_owned(),
                         enabled: effective_enabled,
                         sections: child_sections,
                     });
@@ -616,8 +623,37 @@ pub(crate) fn step_edit_menu(
     effects
 }
 
+/// Whether an Objective-C `UICommand` / `UIAction` selector name identifies UIKit's public
+/// Writing Tools responder action (`UIResponderStandardEditActions.showWritingTools:`).
+#[inline]
+pub(crate) fn is_writing_tools_selector(name: &str) -> bool {
+    name == "showWritingTools:"
+}
+
+/// Whether a `UIMenu.identifier` string identifies UIKit's Writing Tools menu container.
+#[inline]
+pub(crate) fn is_writing_tools_menu_identifier(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower == "com.apple.menu.writing-tools"
+        || lower.ends_with(".writing-tools")
+        || lower.ends_with(".writingtools")
+}
+
+/// Whether a `Standard` edit menu should append UIKit's suggested Writing Tools actions when
+/// Writing Tools is enabled (skips the three-finger tap Undo/Redo bar).
+#[inline]
+pub(crate) const fn standard_menu_allows_writing_tools(
+    actions: EditMenuActions,
+    writing_tools_enabled: bool,
+) -> bool {
+    writing_tools_enabled && (actions.0 & !(EditMenuActions::UNDO | EditMenuActions::REDO)) != 0
+}
+
 // ── UIKit `UIEditMenuInteraction` (iOS 16+) with iOS 15 `UIMenuController` fallback ─────────
 
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+mod suggested;
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit;

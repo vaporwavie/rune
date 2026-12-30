@@ -2,6 +2,7 @@
 //! active shaping, commit, reset, trim, rest, and drop with zero overhead on cache hits and when
 //! gauges are disabled.
 
+use std::cell::OnceCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 
@@ -61,9 +62,18 @@ enum ScratchTrim {
     Oversized { touched_this_commit: bool, quiet_commits: u8 },
 }
 
+#[cold]
+#[inline(never)]
+fn alloc_scratch(per_glyph_letter_spacing: bool) -> Box<EngineScratch> {
+    let mut scratch = Box::new(EngineScratch::new());
+    scratch.shaper.per_glyph_letter_spacing = per_glyph_letter_spacing;
+    scratch
+}
+
 pub(crate) struct TrackedEngineScratch {
-    scratch: EngineScratch,
+    scratch: OnceCell<Box<EngineScratch>>,
     dirty: bool,
+    per_glyph_letter_spacing: bool,
     trim: ScratchTrim,
     _sync_on_drop: ShaperGaugeDrop,
 }
@@ -71,7 +81,30 @@ pub(crate) struct TrackedEngineScratch {
 impl TrackedEngineScratch {
     #[inline]
     pub(crate) fn new() -> Self {
-        Self { scratch: EngineScratch::new(), dirty: false, trim: ScratchTrim::Normal, _sync_on_drop: ShaperGaugeDrop }
+        Self {
+            scratch: OnceCell::new(),
+            dirty: false,
+            per_glyph_letter_spacing: false,
+            trim: ScratchTrim::Normal,
+            _sync_on_drop: ShaperGaugeDrop,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn per_glyph_letter_spacing(&self) -> bool {
+        self.per_glyph_letter_spacing
+    }
+
+    #[inline]
+    pub(crate) fn set_per_glyph_letter_spacing(&mut self, enabled: bool) -> bool {
+        if self.per_glyph_letter_spacing == enabled {
+            return false;
+        }
+        self.per_glyph_letter_spacing = enabled;
+        if let Some(scratch) = self.scratch.get_mut() {
+            scratch.shaper.per_glyph_letter_spacing = enabled;
+        }
+        true
     }
 
     #[inline]
@@ -113,7 +146,9 @@ impl TrackedEngineScratch {
             return;
         }
         self.dirty = false;
-        self.scratch.clear_caches();
+        if let Some(scratch) = self.scratch.get_mut() {
+            scratch.clear_caches();
+        }
         sync_shaper_gauge();
     }
 }
@@ -121,14 +156,17 @@ impl TrackedEngineScratch {
 impl Deref for TrackedEngineScratch {
     type Target = EngineScratch;
     #[inline]
-    fn deref(&self) -> &Self::Target { &self.scratch }
+    fn deref(&self) -> &Self::Target {
+        self.scratch.get_or_init(|| alloc_scratch(self.per_glyph_letter_spacing))
+    }
 }
 
 impl DerefMut for TrackedEngineScratch {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.dirty = true;
-        &mut self.scratch
+        self.scratch.get_or_init(|| alloc_scratch(self.per_glyph_letter_spacing));
+        self.scratch.get_mut().expect("scratch initialized above")
     }
 }
 

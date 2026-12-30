@@ -101,6 +101,8 @@ pub struct Device {
     cmd_draw_indexed: unsafe extern "system" fn(CommandBuffer, u32, u32, u32, i32, u32),
     cmd_draw_indirect: unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize, u32, u32),
     cmd_draw_indexed_indirect: unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize, u32, u32),
+    cmd_draw_indirect_count_khr: Option<unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize, Buffer, DeviceSize, u32, u32)>,
+    cmd_draw_indexed_indirect_count_khr: Option<unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize, Buffer, DeviceSize, u32, u32)>,
     cmd_dispatch: unsafe extern "system" fn(CommandBuffer, u32, u32, u32),
     cmd_dispatch_indirect: unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize),
     cmd_copy_buffer: unsafe extern "system" fn(CommandBuffer, Buffer, Buffer, u32, *const BufferCopy),
@@ -247,6 +249,8 @@ impl Device {
             cmd_draw_indirect: load_dev_req!(gdpa, h, c"vkCmdDrawIndirect", _),
             cmd_draw_indexed_indirect: load_dev_req!(gdpa, h, c"vkCmdDrawIndexedIndirect", _),
             cmd_dispatch: load_dev_req!(gdpa, h, c"vkCmdDispatch", _),
+            cmd_draw_indirect_count_khr: load_dev_opt!(gdpa, h, exts.khr_draw_indirect_count, c"vkCmdDrawIndirectCountKHR", _),
+            cmd_draw_indexed_indirect_count_khr: load_dev_opt!(gdpa, h, exts.khr_draw_indirect_count, c"vkCmdDrawIndexedIndirectCountKHR", _),
             cmd_dispatch_indirect: load_dev_req!(gdpa, h, c"vkCmdDispatchIndirect", _),
             cmd_copy_buffer: load_dev_req!(gdpa, h, c"vkCmdCopyBuffer", _),
             cmd_copy_image: load_dev_req!(gdpa, h, c"vkCmdCopyImage", _),
@@ -289,9 +293,13 @@ impl Device {
     #[inline] #[must_use] pub const fn has_timeline_semaphore(&self) -> bool {
         self.get_semaphore_counter_value.is_some() && self.wait_semaphores.is_some()
     }
+    #[inline] #[must_use] pub const fn has_draw_indirect_count(&self) -> bool {
+        self.cmd_draw_indirect_count_khr.is_some() && self.cmd_draw_indexed_indirect_count_khr.is_some()
+    }
     #[inline] #[must_use] pub const fn has_display_timing(&self) -> bool {
         self.get_refresh_cycle_duration_google.is_some() && self.get_past_presentation_timing_google.is_some()
     }
+    #[inline] #[must_use] pub const fn has_get_image_memory_requirements2(&self) -> bool { self.get_image_memory_requirements2.is_some() }
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn has_trim_command_pool(&self) -> bool { self.trim_command_pool.is_some() }
@@ -409,10 +417,16 @@ impl Device {
             // SAFETY: two-call query on live `cache`.
             vk_ok(unsafe { (self.get_pipeline_cache_data)(self.handle, cache, &mut len, ptr::null_mut()) })?;
             if len == 0 { return Ok(Vec::new()); }
-            let mut out = vec![0u8; len];
-            // SAFETY: `out` has capacity `len`.
+            let cap = len;
+            let mut out = Vec::<u8>::with_capacity(cap);
+            // SAFETY: `out` has `cap` writable uninitialized bytes (`cap == len > 0`) on live `cache`.
             let res = unsafe { (self.get_pipeline_cache_data)(self.handle, cache, &mut len, out.as_mut_ptr().cast()) };
-            if res == Result::SUCCESS { out.truncate(len); return Ok(out); }
+            if res == Result::SUCCESS {
+                if len > cap { return Err(Result::ERROR_UNKNOWN); }
+                // SAFETY: `vkGetPipelineCacheData` returned `SUCCESS` and initialized `len <= cap` bytes.
+                unsafe { out.set_len(len); }
+                return Ok(out);
+            }
             if res != Result::INCOMPLETE { return Err(res); }
         }
     }
@@ -571,6 +585,20 @@ impl Device {
     pub unsafe fn cmd_draw_indexed_indirect(&self, cmd: CommandBuffer, buf: Buffer, offset: DeviceSize, count: u32, stride: u32) {
         // SAFETY: `cmd` is inside a render pass and `buf` holds indexed indirect commands.
         unsafe { (self.cmd_draw_indexed_indirect)(cmd, buf, offset, count, stride) };
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cmd_draw_indirect_count(&self, cmd: CommandBuffer, buf: Buffer, offset: DeviceSize, count_buf: Buffer, count_offset: DeviceSize, max_count: u32, stride: u32) {
+        if let Some(f) = self.cmd_draw_indirect_count_khr {
+            // SAFETY: caller verified `VK_KHR_draw_indirect_count` is enabled and both buffers are valid.
+            unsafe { f(cmd, buf, offset, count_buf, count_offset, max_count, stride) };
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn cmd_draw_indexed_indirect_count(&self, cmd: CommandBuffer, buf: Buffer, offset: DeviceSize, count_buf: Buffer, count_offset: DeviceSize, max_count: u32, stride: u32) {
+        if let Some(f) = self.cmd_draw_indexed_indirect_count_khr {
+            // SAFETY: caller verified `VK_KHR_draw_indirect_count` is enabled and both buffers are valid.
+            unsafe { f(cmd, buf, offset, count_buf, count_offset, max_count, stride) };
+        }
     }
     pub unsafe fn cmd_dispatch(&self, cmd: CommandBuffer, x: u32, y: u32, z: u32) {
         // SAFETY: `cmd` has a bound compute pipeline.
@@ -795,5 +823,69 @@ mod tests {
             unsafe { dev.allocate_command_buffers_into(&CommandBufferAllocateInfo { command_buffer_count: 2, ..Default::default() }, &mut [CommandBuffer::null(); 1]) }
         }));
         assert!(ds_empty.is_ok() && cb_empty.is_ok() && ds_err.is_err() && cb_err.is_err());
+    }
+    #[test]
+    fn get_pipeline_cache_data_handles_empty_shrink_incomplete_overflow_and_error() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static RETRIES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn fake_get(
+            _: DeviceHandle,
+            cache: PipelineCache,
+            size: *mut usize,
+            data: *mut c_void,
+        ) -> Result {
+            if data.is_null() {
+                let n = match cache.as_raw() {
+                    0 => 0,
+                    1 => 5,
+                    2 => 8,
+                    3 => if RETRIES.load(Ordering::Relaxed) == 0 { 3 } else { 6 },
+                    4 => 4,
+                    5 => 4,
+                    _ => return Result::ERROR_DEVICE_LOST,
+                };
+                // SAFETY: caller passes a valid writable `size` out-pointer.
+                unsafe { *size = n; }
+                return Result::SUCCESS;
+            }
+            // SAFETY: caller passes `size` initialized to `data`'s writable byte capacity.
+            let cap = unsafe { *size };
+            let src: &[u8] = match cache.as_raw() {
+                1 => b"abcde",
+                2 => b"xyz",
+                3 => {
+                    if RETRIES.fetch_add(1, Ordering::Relaxed) == 0 { return Result::INCOMPLETE; }
+                    b"123456"
+                }
+                4 => {
+                    // SAFETY: `size` is a valid writable out-pointer; simulate buggy `len > cap`.
+                    unsafe { *size = cap + 1; }
+                    return Result::SUCCESS;
+                }
+                5 => return Result::ERROR_OUT_OF_HOST_MEMORY,
+                _ => return Result::ERROR_DEVICE_LOST,
+            };
+            if cap < src.len() { return Result::ERROR_INITIALIZATION_FAILED; }
+            // SAFETY: `data` points to `cap >= src.len()` writable bytes disjoint from `src`.
+            unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr(), data.cast::<u8>(), src.len());
+                *size = src.len();
+            }
+            Result::SUCCESS
+        }
+        RETRIES.store(0, Ordering::Relaxed);
+        let mut dev = dummy_dev();
+        dev.get_pipeline_cache_data = fake_get;
+        // SAFETY: `fake_get` implements the two-call `vkGetPipelineCacheData` contract for modes 0..=6.
+        unsafe {
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(0)), Ok(Vec::new()));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(1)), Ok(b"abcde".to_vec()));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(2)), Ok(b"xyz".to_vec()));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(3)), Ok(b"123456".to_vec()));
+            assert_eq!(RETRIES.load(Ordering::Relaxed), 2);
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(4)), Err(Result::ERROR_UNKNOWN));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(5)), Err(Result::ERROR_OUT_OF_HOST_MEMORY));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(6)), Err(Result::ERROR_DEVICE_LOST));
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! natively.
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use winit::event::{ElementState, MouseScrollDelta, TouchPhase};
+use winit::event::{ElementState, MouseScrollDelta, MouseScrollSource, TouchPhase};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::keyboard::{ModifiersState, PhysicalKey};
 
@@ -27,7 +27,7 @@ use crate::window::{
 #[doc(hidden)] pub mod ime_hooks;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
-#[doc(hidden)] pub use ime_hooks::{ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands};
+#[doc(hidden)] pub use ime_hooks::{ime_blur_cleanup, ime_take_dead_key_preedit, ime_take_direct_commit, ime_take_key_commands};
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
 #[doc(hidden)] pub use ime_hooks::{ime_install, ime_take_layout_changed};
@@ -140,6 +140,30 @@ impl std::fmt::Debug for CompactOptF32 {
     pub notch: bool,
     /// Whether Ctrl+wheel (without Alt/Option) tries `pinch_wheel` before scrolling.
     pub pinch: bool,
+    /// Physical scroll-device classification behind this input (1 byte; keeps `WheelInput <= 36 B`).
+    pub source: WheelSourceKind,
+}
+
+/// How a backend classified the physical scroll device behind a [`WheelInput`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum WheelSourceKind {
+    /// Device kind not identified; `WheelLock` keeps its 500 ms `DeltaKind` latch.
+    #[default]
+    Unknown = 0,
+    /// Identified non-sub-detent source (macOS AppKit, touchpad, discrete buttons, or Wayland
+    /// `axis_discrete`): updates `WheelLock` immediately without sub-detent snap accumulation.
+    Known = 1,
+    /// Identified high-resolution sub-detent wheel (X11 XI2 `Wheel` or Wayland `axis_value120`):
+    /// updates `WheelLock` immediately and accumulates `|ticks| < 1.0` on `Mandatory` snap axes.
+    HiResWheel = 2,
+}
+
+impl WheelSourceKind {
+    #[inline]
+    #[doc(hidden)] pub const fn is_known(self) -> bool { !matches!(self, Self::Unknown) }
+    #[inline]
+    #[doc(hidden)] pub const fn is_sub_detent(self) -> bool { matches!(self, Self::HiResWheel) }
 }
 
 const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
@@ -359,6 +383,17 @@ const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
             true
         }
     } else {
+        // Unmapped/unidentified key presses (such as Windows' unassigned `0xE8` mask key sent by
+        // hotkey and push-to-talk tools before releasing `Alt`) still break a lone-Alt tap and the
+        // `Ctrl+Shift` direction chord without requesting a redraw.
+        if input.pressed
+            && !matches!(
+                logical_modifier,
+                Some(crate::Modifier::AltLeft | crate::Modifier::AltRight)
+            )
+        {
+            rt.disarm_modifier_chords_in_order();
+        }
         false
     }
 }
@@ -449,6 +484,31 @@ const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
     )
 }
 
+/// Queues a macOS Option dead-key press paired with its deferred IME preedit so key handlers get
+/// first refusal before composition begins.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub fn dead_key_with_preedit(
+    rt: &mut RuntimeCore,
+    event: &winit::event::KeyEvent,
+    mods: ModifiersState,
+    preedit: crate::edit::Ime,
+) {
+    rt.set_key_modifier_state(map_key_modifier_state(mods));
+    let mapped_mods = map_mods(mods);
+    let logical = map_key_event_with_mods(event, mods, mapped_mods);
+    let physical = match event.physical_key {
+        PhysicalKey::Code(key) => Some(key),
+        PhysicalKey::Unidentified(_) => None,
+    };
+    let base = key_base_from(event, key_without_modifiers_ref(event), mapped_mods);
+    if let Some(ev) = logical {
+        rt.dead_key(ev, physical, base, preedit);
+    } else {
+        rt.ime(preedit);
+    }
+}
+
 /// Releases held keys, cancels active pointer/drag capture, finishes open IME composition,
 /// and clears host modifier/control-click tracking when a host hides without a blur.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -475,6 +535,11 @@ const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 #[doc(hidden)] pub fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    rt.set_natural_scrolling(crate::platform::preferences::natural_scrolling());
+    let screen_reader = crate::a11y_host::system_screen_reader_active();
+    rt.set_system_screen_reader(screen_reader);
+    #[cfg(all(feature = "accessibility", target_os = "windows"))]
+    rt.set_a11y_expand_static_text_runs(screen_reader);
     rt.set_system_caret_blink(crate::platform::caret_blink::current());
     rt.set_system_double_click_interval(crate::platform::preferences::double_click_interval());
     let contrast = crate::platform::preferences::contrast();

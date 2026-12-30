@@ -161,12 +161,12 @@ fn wayland_found_and_reveal_preserve_confirmed_system_cover_until_unsuspended() 
     let hidden = Life::Hidden { at: 1 };
 
     // Wayland keeps confirmed Cover::System on an existing toplevel.
-    assert_eq!(found_for_window(sys_covered, false, true), Found::ShownSuspended);
+    assert_eq!(found_for_window(sys_covered, false, true, true), Found::ShownSuspended);
     // Speculative Cover::Surface, visible windows, hidden windows, and non-Wayland keep normal paths.
-    assert_eq!(found_for_window(surf_covered, false, true), COVERED);
-    assert_eq!(found_for_window(seen, false, true), SHOWN);
-    assert_eq!(found_for_window(hidden, false, true), HIDDEN);
-    assert_eq!(found_for_window(sys_covered, false, false), COVERED);
+    assert_eq!(found_for_window(surf_covered, false, true, true), COVERED);
+    assert_eq!(found_for_window(seen, false, true, true), SHOWN);
+    assert_eq!(found_for_window(hidden, false, true, true), HIDDEN);
+    assert_eq!(found_for_window(sys_covered, false, true, false), COVERED);
 
     // Reveal::Show keeps Cover::System without settling, focusing, or redrawing.
     assert_eq!(
@@ -232,7 +232,7 @@ fn wayland_suspended_visibility_lifecycle_deduplicates_survives_denied_activate_
     assert!(rt.state.events.is_empty());
 
     // Denied AppHandle::activate(expired_token) while minimized -> Focus runs, cover preserved.
-    let open_effects = effects(Reveal::Open, found_for_window(life, false, true));
+    let open_effects = effects(Reveal::Open, found_for_window(life, false, true, true));
     assert!(open_effects.contains(&KeepSystemCover) && open_effects.contains(&Focus));
     assert!(!open_effects.iter().any(|e| matches!(e, Shown { .. } | Settle | Redraw)));
     assert!(life.show_preserving_system_cover() && life.covered_by(Cover::System));
@@ -241,7 +241,7 @@ fn wayland_suspended_visibility_lifecycle_deduplicates_survives_denied_activate_
     assert!(!rt.live_visible());
 
     // AppHandle::show() while minimized -> cover preserved without Focus.
-    let show_effects = effects(Reveal::Show, found_for_window(life, false, true));
+    let show_effects = effects(Reveal::Show, found_for_window(life, false, true, true));
     assert!(show_effects.contains(&KeepSystemCover) && !show_effects.contains(&Focus));
     assert!(life.show_preserving_system_cover() && life.covered_by(Cover::System));
     rt.set_live_visible(false);
@@ -272,7 +272,7 @@ fn host_show_and_vendored_winit_wire_wayland_suspended_occlusion() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let show = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/lifecycle/show.rs")).unwrap();
     assert!(
-        show.contains("found_for_window(self.life, w.is_minimized_native(), self.wayland)"),
+        show.contains("found_for_window(self.life, w.is_minimized_native(), w.is_visible_native(), self.wayland)"),
         "Host::found must route through found_for_window",
     );
     assert!(
@@ -280,6 +280,186 @@ fn host_show_and_vendored_winit_wire_wayland_suspended_occlusion() {
             && show.contains("self.life.show_preserving_system_cover();"),
         "Host::reveal must preserve Cover::System on RevealEffect::KeepSystemCover",
     );
+}
 
+#[test]
+fn found_for_window_treats_natively_hidden_shown_window_as_hidden() {
+    use super::found_for_window;
+    use crate::window::state::{Cover, Life, Sight};
 
+    let seen = Life::Shown { sight: Sight::Seen };
+    let covered = Life::Shown { sight: Sight::Seen.step(Cover::Surface, true) };
+    let sys_covered = Life::Shown { sight: Sight::Seen.step(Cover::System, true) };
+    let hidden = Life::Hidden { at: 7 };
+
+    // Externally hidden while `Life::Shown` (non-minimized): Open orders in + focuses, Show omits Focus.
+    let found = found_for_window(seen, false, false, false);
+    assert_eq!(found, Found::Hidden { minimized: false });
+    let open = effects(Reveal::Open, found);
+    assert!(open.contains(&OrderIn { focus: false }) && open.contains(&Focus));
+    let show = effects(Reveal::Show, found);
+    assert!(show.contains(&OrderIn { focus: false }) && !show.contains(&Focus));
+
+    // Externally hidden while `Life::Shown` and minimized: Open orders in + unminimizes + focuses; Show omits Unminimize.
+    let found_min = found_for_window(seen, true, false, false);
+    assert_eq!(found_min, Found::Hidden { minimized: true });
+    let open_min = effects(Reveal::Open, found_min);
+    assert!(open_min.contains(&OrderIn { focus: false }) && open_min.contains(&Unminimize) && open_min.contains(&Focus));
+    let show_min = effects(Reveal::Show, found_min);
+    assert!(show_min.contains(&OrderIn { focus: false }) && !show_min.contains(&Unminimize) && !show_min.contains(&Focus));
+
+    // `!native_visible` takes precedence over Wayland `ShownSuspended`, while visible Wayland stays suspended.
+    assert_eq!(found_for_window(sys_covered, false, false, true), Found::Hidden { minimized: false });
+    assert_eq!(found_for_window(sys_covered, false, true, true), Found::ShownSuspended);
+
+    // Natively visible minimized window stays `Found::Shown { covered, minimized: true }`.
+    assert_eq!(found_for_window(seen, true, true, false), Found::Shown { covered: false, minimized: true });
+    assert_eq!(found_for_window(covered, true, true, false), Found::Shown { covered: true, minimized: true });
+
+    // `Unopened` and `Hidden` remain `Found::Hidden` regardless of `native_visible`.
+    for native_visible in [false, true] {
+        assert_eq!(found_for_window(Life::Unopened, false, native_visible, false), Found::Hidden { minimized: false });
+        assert_eq!(found_for_window(hidden, true, native_visible, false), Found::Hidden { minimized: true });
+    }
+}
+
+#[test]
+fn first_present_hold_state_machine_is_one_shot_and_handles_retry_and_cancel() {
+    use super::{FirstPresentEffect, FirstPresentEvent, FirstPresentHold};
+
+    let step = |s: &mut FirstPresentHold, ev: FirstPresentEvent| -> Vec<FirstPresentEffect> {
+        s.step(ev).into_iter().collect()
+    };
+
+    // Default (disabled): never holds and release is a no-op.
+    let mut off = FirstPresentHold::new(false);
+    assert_eq!(off, FirstPresentHold::Released);
+    assert!(!off.hold_on_create(true, true));
+    assert!(step(&mut off, FirstPresentEvent::Release).is_empty());
+
+    // Armed -> Held on visible creation; retry while Held stays Held; CreateFailed re-arms.
+    let mut hold = FirstPresentHold::new(true);
+    assert_eq!(hold, FirstPresentHold::Armed);
+    assert!(!hold.is_held());
+    assert!(hold.hold_on_create(true, true));
+    assert_eq!(hold, FirstPresentHold::Held { focus: true });
+    assert!(hold.is_held());
+    assert!(hold.hold_on_create(true, false));
+    assert_eq!(hold, FirstPresentHold::Held { focus: false });
+    hold.create_failed();
+    assert_eq!(hold, FirstPresentHold::Armed);
+
+    // Release emits Reveal once and never re-arms on later creations (hide/recreate cycles).
+    assert!(hold.hold_on_create(true, true));
+    assert_eq!(step(&mut hold, FirstPresentEvent::Release), [FirstPresentEffect::Reveal { focus: true }]);
+    assert_eq!(hold, FirstPresentHold::Released);
+    assert!(step(&mut hold, FirstPresentEvent::Release).is_empty());
+    assert!(!hold.hold_on_create(true, true));
+
+    // Pre-create release (e.g. queued before Host::resume) clears Armed without revealing.
+    let mut early = FirstPresentHold::new(true);
+    assert!(step(&mut early, FirstPresentEvent::Release).is_empty());
+    assert_eq!(early, FirstPresentHold::Released);
+    assert!(!early.hold_on_create(true, true));
+
+    // A hidden creation (visible(false)) does not enter Held, so Release won't unexpectedly show it.
+    let mut hidden = FirstPresentHold::new(true);
+    assert!(!hidden.hold_on_create(false, true));
+    assert_eq!(hidden, FirstPresentHold::Armed);
+    assert!(step(&mut hidden, FirstPresentEvent::Release).is_empty());
+    assert_eq!(hidden, FirstPresentHold::Released);
+
+    // Explicit hide or show cancels an active hold so a late Release is a no-op.
+    let mut cancelled = FirstPresentHold::new(true);
+    assert!(cancelled.hold_on_create(true, true));
+    cancelled.cancel();
+    assert_eq!(cancelled, FirstPresentHold::Released);
+    assert!(step(&mut cancelled, FirstPresentEvent::Release).is_empty());
+}
+
+#[test]
+fn first_present_reveal_and_cpu_first_bypass_policies() {
+    use super::{FirstPresentHold, first_present_reveal};
+    use crate::CpuFirst;
+
+    // Wayland maps on first buffer commit using the creation-time activation token (no tokenless
+    // attention request); other desktop platforms preserve the deferred focus request.
+    assert_eq!(first_present_reveal(true, true), Reveal::Show);
+    assert_eq!(first_present_reveal(false, true), Reveal::Show);
+    assert_eq!(first_present_reveal(true, false), Reveal::Open);
+    assert_eq!(first_present_reveal(false, false), Reveal::Show);
+
+    // Only an actively Held creation with a compiled-in GPU backend bypasses CPU-first startup,
+    // and explicit CpuFirst::Only always stays on the CPU renderer.
+    let mut held = FirstPresentHold::new(true);
+    assert!(!held.bypasses_cpu_first(CpuFirst::Auto, true));
+    assert!(held.hold_on_create(true, true));
+    assert!(held.bypasses_cpu_first(CpuFirst::Auto, true));
+    assert!(held.bypasses_cpu_first(CpuFirst::Gpu, true));
+    assert!(held.bypasses_cpu_first(CpuFirst::Off, true));
+    assert!(!held.bypasses_cpu_first(CpuFirst::Only, true));
+    assert!(!held.bypasses_cpu_first(CpuFirst::Auto, false));
+    assert!(!FirstPresentHold::Released.bypasses_cpu_first(CpuFirst::Auto, true));
+}
+
+#[test]
+fn window_options_defer_first_present_preserves_size_and_survives_apply_pending_extra() {
+    use crate::{LinuxWindowOptions, MacWindowOptions, ResizeEdges, WindowOptions, WindowsWindowOptions};
+    use crate::window::spec::TransientSpec;
+
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<WindowOptions>() <= 64);
+
+    let default_opts = WindowOptions::default();
+    assert!(!default_opts.is_first_present_deferred());
+    assert!(default_opts.extra.is_none());
+
+    // Setting false on a fresh WindowOptions avoids allocating Box<WindowOptionsExtra>.
+    let explicit_false = WindowOptions::default().defer_first_present(false);
+    assert!(!explicit_false.is_first_present_deferred());
+    assert!(explicit_false.extra.is_none());
+
+    let mut deferred = WindowOptions::default()
+        .macos(|m| m.shadow(false))
+        .defer_first_present(true);
+    assert!(deferred.is_first_present_deferred());
+
+    let mut mac = MacWindowOptions::default();
+    let mut win = WindowsWindowOptions::default();
+    let mut linux = LinuxWindowOptions::default();
+    let mut edges = ResizeEdges::default();
+    let mut tr = TransientSpec::default();
+    deferred.apply_pending_extra(&mut mac, &mut win, &mut linux, &mut edges, &mut tr);
+    assert_eq!(mac.shadow, Some(false));
+    assert!(deferred.is_first_present_deferred());
+
+    // Clearing back to false drops the extra box on the next apply_pending_extra.
+    let mut cleared = deferred.defer_first_present(false);
+    assert!(!cleared.is_first_present_deferred());
+    cleared.apply_pending_extra(&mut mac, &mut win, &mut linux, &mut edges, &mut tr);
+    assert!(cleared.extra.is_none());
+}
+
+#[test]
+fn release_first_present_queues_on_window_and_app_handles() {
+    use crate::WindowHandle;
+    use crate::app::SharedCore;
+    use crate::window::WakeEvent;
+    use crate::window::host::gpu_loss::{LatchedWakeAction, classify_latched_wake_event};
+
+    let handle = WindowHandle::new("deferred");
+    handle.release_first_present();
+    let taken = handle.take_headless();
+    assert!(matches!(taken[..], [WakeEvent::ReleaseFirstPresent(0)]));
+    assert_eq!(
+        classify_latched_wake_event(&WakeEvent::ReleaseFirstPresent(0)),
+        LatchedWakeAction::Drop,
+    );
+
+    let shared = SharedCore::default();
+    shared.release_first_present();
+    let reqs = shared.take_window();
+    assert!(reqs.release_first_present);
+    assert!(!reqs.only_updates());
+    assert!(!reqs.poll_only());
 }

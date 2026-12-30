@@ -1,5 +1,7 @@
 //! Arena-backed parse tree tracking explicit TOML v1.0 table and array kinds.
 
+use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -39,8 +41,12 @@ enum Node {
         depth: usize,
         in_aot: bool,
         entries: Vec<(String, usize)>,
+        index: Option<BTreeMap<String, usize>>,
     },
 }
+
+/// Entry count above which a table lazily builds a `BTreeMap` index for `O(log N)` lookups.
+const TABLE_INDEX_THRESHOLD: usize = 32;
 
 /// Flat node arena owned by the parser while enforcing TOML v1.0 redefinition rules.
 pub(crate) struct Arena {
@@ -56,6 +62,7 @@ impl Arena {
             depth: 0,
             in_aot: false,
             entries: Vec::new(),
+            index: None,
         };
         Self {
             nodes: vec![root],
@@ -106,6 +113,7 @@ impl Arena {
             depth,
             in_aot,
             entries: Vec::new(),
+            index: None,
         });
         idx
     }
@@ -126,14 +134,29 @@ impl Arena {
 
     fn table_get(&self, idx: usize, key: &str) -> Option<usize> {
         match &self.nodes[idx] {
-            Node::Table { entries, .. } => entries.iter().find(|(k, _)| k == key).map(|(_, v)| *v),
+            Node::Table { entries, index, .. } => match index {
+                Some(map) => map.get(key).copied(),
+                None => entries.iter().find(|(k, _)| k == key).map(|(_, v)| *v),
+            },
             _ => unreachable!("expected table node"),
         }
     }
 
     pub(crate) fn table_insert(&mut self, idx: usize, key: String, value: usize) {
         match &mut self.nodes[idx] {
-            Node::Table { entries, .. } => entries.push((key, value)),
+            Node::Table { entries, index, .. } => {
+                if let Some(map) = index {
+                    map.insert(key.clone(), value);
+                } else if entries.len() >= TABLE_INDEX_THRESHOLD {
+                    let mut map = BTreeMap::new();
+                    for (k, v) in entries.iter() {
+                        map.insert(k.clone(), *v);
+                    }
+                    map.insert(key.clone(), value);
+                    *index = Some(map);
+                }
+                entries.push((key, value));
+            }
             _ => unreachable!("expected table node"),
         }
     }
@@ -150,21 +173,22 @@ impl Arena {
     /// Returns `(table_node_idx, in_aot)`.
     pub(crate) fn open_header(
         &mut self,
-        keys: &[String],
+        keys: &[Cow<'_, str>],
         is_aot: bool,
     ) -> Result<(usize, bool), TomlErrorKind> {
         let mut cur = 0usize;
         let mut in_aot = false;
-        let last_i = keys.len() - 1;
-        for (i, seg) in keys.iter().enumerate() {
-            if i < last_i {
-                (cur, in_aot) = self.step_header_parent(cur, in_aot, seg)?;
-            } else if is_aot {
-                cur = self.step_header_aot(cur, seg)?;
-                in_aot = true;
-            } else {
-                (cur, in_aot) = self.step_header_table(cur, in_aot, seg)?;
-            }
+        let Some((last, parents)) = keys.split_last() else {
+            return Err(TomlErrorKind::ExpectedKey);
+        };
+        for seg in parents {
+            (cur, in_aot) = self.step_header_parent(cur, in_aot, seg.as_ref())?;
+        }
+        if is_aot {
+            cur = self.step_header_aot(cur, last.as_ref())?;
+            in_aot = true;
+        } else {
+            (cur, in_aot) = self.step_header_table(cur, in_aot, last.as_ref())?;
         }
         Ok((cur, in_aot))
     }
@@ -274,18 +298,21 @@ impl Arena {
     pub(crate) fn resolve_dotted_target(
         &mut self,
         start_table: usize,
-        keys: &[String],
+        keys: &[Cow<'_, str>],
     ) -> Result<(usize, usize), TomlErrorKind> {
         let mut cur = start_table;
-        let last_i = keys.len() - 1;
-        for seg in &keys[..last_i] {
+        let Some((leaf, parents)) = keys.split_last() else {
+            return Err(TomlErrorKind::ExpectedKey);
+        };
+        for seg in parents {
             let parent_in_aot = self.table_in_aot(cur);
-            match self.table_get(cur, seg) {
+            let key: &str = seg.as_ref();
+            match self.table_get(cur, key) {
                 None => {
                     let depth = self.check_child_depth(self.table_depth(cur))?;
                     let child = self.push_table(TableKind::Dotted, depth, parent_in_aot);
                     self.pending_dotted.push(child);
-                    self.table_insert(cur, seg.clone(), child);
+                    self.table_insert(cur, String::from(key), child);
                     cur = child;
                 }
                 Some(node_idx) => match &mut self.nodes[node_idx] {
@@ -307,7 +334,7 @@ impl Arena {
                 },
             }
         }
-        if self.table_get(cur, &keys[last_i]).is_some() {
+        if self.table_get(cur, leaf.as_ref()).is_some() {
             return Err(TomlErrorKind::DuplicateKey);
         }
         Ok((cur, self.table_depth(cur)))
@@ -397,5 +424,54 @@ impl Arena {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+    use core::fmt::Write as _;
+
+    use crate::{Value, parse};
+
+    #[test]
+    fn large_flat_table_preserves_order_and_rejects_duplicates() {
+        let count = 2_000usize;
+        let mut src = String::new();
+        for i in 0..count {
+            writeln!(src, "k{i} = {i}").unwrap();
+        }
+        let parsed = parse(&src).unwrap();
+        let Value::Table(entries) = &parsed else {
+            panic!("expected root table");
+        };
+        assert_eq!(entries.len(), count);
+        assert_eq!(entries[0].0, "k0");
+        assert_eq!(entries[31].0, "k31");
+        assert_eq!(entries[32].0, "k32");
+        assert_eq!(entries[count - 1].0, "k1999");
+
+        // Duplicates both before and after the index threshold must still be rejected.
+        for dup_key in ["k0", "k31", "k32", "k1999"] {
+            let mut dup = src.clone();
+            writeln!(dup, "{dup_key} = 0").unwrap();
+            assert!(parse(&dup).is_err(), "duplicate {dup_key} should fail");
+        }
+    }
+
+    #[test]
+    fn large_table_dotted_and_subtable_lookups_stay_consistent() {
+        let mut src = String::new();
+        for i in 0..100usize {
+            writeln!(src, "t{i}.a = {i}").unwrap();
+        }
+        src.push_str("t5.b = 1\nt90.b = 2\n");
+        let parsed = parse(&src).unwrap();
+        let Value::Table(entries) = &parsed else {
+            panic!("expected root table");
+        };
+        assert_eq!(entries.len(), 100);
+        src.push_str("[t90]\nc = 3\n");
+        assert!(parse(&src).is_err());
     }
 }

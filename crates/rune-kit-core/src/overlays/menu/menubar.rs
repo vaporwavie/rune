@@ -7,6 +7,8 @@
 
 #[cfg(test)]
 mod compact_tests;
+#[cfg(test)]
+mod drag_release_tests;
 mod input;
 mod native;
 #[cfg(test)]
@@ -685,7 +687,7 @@ impl Menubar {
         // return target / keyboard_focus_only drop semantics instead of falling back to a
         // random background control.
         let mut popup_group = el()
-            .key(layer_key.clone())
+            .key(layer_key.as_str())
             .role("none")
             .absolute(0.0, 0.0)
             .w_full()

@@ -1,7 +1,14 @@
 //! Media playback, zero-copy native video surfaces and audio recording for Rune. Apps normally
 //! reach these types through `rune`, which re-exports them.
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 pub mod audio;
+pub mod camera;
 pub mod clock;
 pub mod frame;
 pub mod grade;
@@ -10,6 +17,8 @@ pub(crate) use rune_media_surface::native_surface::lock;
 pub mod recorder;
 pub mod remote;
 pub(crate) use rune_media_surface::register_wgsl_compiler;
+pub mod screen;
+pub mod session;
 pub mod thumbnail;
 pub mod video;
 pub mod voice;
@@ -24,6 +33,8 @@ pub use audio::AudioBackend;
 pub use audio::AudioClip;
 pub use audio::AudioClipError;
 pub use audio::AudioClipPlayer;
+pub use audio::AudioDeviceEvent;
+pub use audio::AudioDeviceWatcher;
 pub use audio::AudioEvent;
 pub use audio::AudioInputCallback;
 pub use audio::AudioInputConfig;
@@ -35,6 +46,7 @@ pub use audio::AudioInputStream;
 pub use audio::AudioLoopBounds;
 pub use audio::AudioMixerOutput;
 pub use audio::AudioOutput;
+pub use audio::AudioOutputDevice;
 pub use audio::AudioOutputError;
 pub use audio::AudioOutputSpec;
 pub use audio::AudioOutputState;
@@ -45,6 +57,8 @@ pub use audio::AudioRenderInfo;
 pub use audio::AudioTrim;
 pub use audio::BeatMarker;
 pub use audio::CallbackPcmSource;
+pub use audio::FakeAudioDevices;
+pub use audio::FakeAudioDevicesGuard;
 pub use audio::MixerConfig;
 pub use audio::MixerError;
 pub use audio::MixerEvent;
@@ -80,7 +94,16 @@ pub use audio::WaveformState;
 pub use audio::WindowStreamConfig;
 pub use audio::list_audio_input_devices;
 pub use audio::list_audio_input_devices_async;
+pub use audio::list_audio_output_devices;
+pub use audio::list_audio_output_devices_async;
 pub use audio::step_shuttle;
+pub use camera::Camera;
+pub use camera::CameraConfig;
+pub use camera::CameraDevice;
+pub use camera::CameraError;
+pub use camera::CameraPosition;
+pub use camera::FakeCamera;
+pub use camera::FakeCameraGuard;
 pub use clock::BarrierFailure;
 pub use clock::BarrierStatus;
 pub use clock::ClockError;
@@ -118,6 +141,7 @@ pub use frame::NeighborWindow;
 pub use frame::Rotation;
 pub use frame::SampleAspect;
 pub use frame::ScrubDirection;
+pub use frame::StridedByteFrameView;
 pub use frame::TimelineClip;
 pub use frame::VideoFrame;
 pub use frame::VideoFrameBuilder;
@@ -125,19 +149,21 @@ pub use frame::WarmupPlan;
 pub use frame::WeakVideoFrame;
 pub use grade::{
     AscCdl, BuiltInPass, CustomPass, FilmGrain, GradeChain, GradeConfig, GradeError, GradeInput,
-    GradeOutput, GradePassReport, GradeRunner, GradeStage, GradingSpace, Lut3d, LutError,
-    LutInterpolation, LutStage, PipelineCacheStats, PipelineKey, PreviewBlur, PrimaryGrade,
-    RgbaImageF32, TargetPool, TargetPoolStats, WipeComposite, WipeMode,
+    GradeOutput, GradePassReport, GradeRunner, GradeStage, GradeTemporalInput, GradingSpace, Lut3d,
+    LutError, LutInterpolation, LutStage, MAX_TEMPORAL_HISTORY, PipelineCacheStats, PipelineKey,
+    PreviewBlur, PrimaryGrade, RgbaImageF32, TargetPool, TargetPoolStats, WipeComposite, WipeMode,
 };
 pub use native_surface::NativeSurface;
 pub use native_surface::SurfaceFit;
 pub use native_surface::SurfacePlace;
 pub use recorder::FakeMicrophone;
 pub use recorder::Level;
+pub use recorder::MediaPermission;
 pub use recorder::MicPermission;
 pub use recorder::RecordFormat;
 pub use recorder::Recorder;
 pub use recorder::RecorderConfig;
+pub use recorder::RecorderError;
 pub use recorder::RecorderState;
 pub use recorder::Recording;
 pub use remote::ByteRange;
@@ -182,6 +208,29 @@ pub use remote::UrlScheme;
 pub use remote::ValidatedUrl;
 pub use remote::coalesce_spans;
 pub use remote::parse_retry_after_secs;
+pub use screen::FakeScreenCapture;
+pub use screen::FakeScreenCaptureGuard;
+pub use screen::ScreenCapture;
+pub use screen::ScreenCaptureConfig;
+pub use screen::ScreenCaptureError;
+pub use screen::ScreenListOptions;
+pub use screen::ScreenPickerKind;
+pub use screen::ScreenSource;
+pub use screen::ScreenSourceInfo;
+pub use screen::ScreenSourceKind;
+pub use screen::ScreenTarget;
+pub use session::DEFAULT_SKIP_INTERVAL_SECS;
+pub use session::MediaAction;
+pub use session::MediaArtwork;
+pub use session::MediaCommand;
+pub use session::MediaCustomAction;
+pub use session::MediaPlayback;
+pub use session::MediaPlaybackState;
+pub use session::MediaRepeatMode;
+pub use session::MediaSession;
+pub use session::MediaSessionConfig;
+pub use session::MediaSessionError;
+pub use session::NowPlaying;
 pub use thumbnail::DEFAULT_FALLBACK_GOP_WINDOW;
 pub use thumbnail::DEFAULT_THUMBNAIL_MAX_SIDE;
 pub use thumbnail::DecodedThumbnail;
@@ -220,18 +269,48 @@ pub use thumbnail::ThumbnailStripRequest;
 pub use thumbnail::TimestampTarget;
 pub use thumbnail::plan_gop_batches;
 pub use thumbnail::resolve_thumbnail_layout;
+pub use video::AudioStreamInfo;
+pub use video::AudioTrackInfo;
 pub use video::ByteStream;
+pub use video::Chapter;
+pub use video::ColorPrimaries;
+pub use video::ColorRange;
+pub use video::ColorTransfer;
+pub use video::ContentLightLevel;
+pub use video::DecodePath;
+pub use video::DolbyVisionInfo;
+pub use video::GradeCadence;
+pub use video::HdrMetadata;
+pub use video::LiveSegmentFormat;
+pub use video::LiveSegmentWriter;
+pub use video::LiveStreamError;
+pub use video::LiveStreamWriter;
+pub use video::MasteringDisplayInfo;
+pub use video::MatrixCoefficients;
 pub use video::MediaInfo;
 pub use video::MediaRequest;
 pub use video::MediaSource;
 pub use video::MediaStream;
 pub use video::Player;
 pub use video::PlayerState;
+pub use video::ReadCancel;
+pub use video::ReadCancelGuard;
+pub use video::SubtitleAlign;
+pub use video::SubtitleBorderStyle;
+pub use video::SubtitleCue;
+pub use video::SubtitleFade;
+pub use video::SubtitleMargins;
+pub use video::SubtitlePosition;
+pub use video::SubtitleRun;
+pub use video::SubtitleStyle;
 pub use video::Thumbnail;
 pub use video::ThumbnailPrecision;
 pub use video::ThumbnailRequest;
 pub use video::Thumbnails;
+pub use video::TrackSource;
 pub use video::Video;
+pub use video::VideoColorInfo;
+pub use video::VideoStreamInfo;
 pub use video::probe_media;
 pub use voice::FakeVoice;
 pub use voice::Voice;

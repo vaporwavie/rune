@@ -16,7 +16,7 @@ use crate::window::WindowHandle;
 use crate::Haptic;
 #[cfg(test)]
 use crate::KeyEvent;
-use crate::{ColorScheme, TouchPhase};
+use crate::ColorScheme;
 
 #[cfg(target_os = "android")]
 use super::document::Document;
@@ -34,8 +34,9 @@ use super::picker::{self, PickAnswer, PickStep};
 use super::presence::{self, PresenceStep};
 #[cfg(target_os = "android")]
 use super::selection::ToolbarMenu;
+use super::share::{self, ShareStep};
 #[cfg(target_os = "android")]
-use super::surface::AndroidSurface;
+use super::surface::{AndroidSurface, ChoreographerTarget};
 
 mod entry;
 
@@ -49,6 +50,7 @@ pub(super) trait AndroidPage {
     fn start_visible(&self) -> bool;
     fn transparent(&self) -> bool;
     #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<rune_gpu::PresentMode>;
+    #[cfg(any(target_os = "android", test))] fn compositor_features(&self) -> rune_gpu::Features;
     fn exclude_from_capture(&self) -> bool;
     fn set_exclude_from_capture(&mut self, exclude: bool); fn set_inhibit_shortcuts(&mut self, inhibit: bool) -> bool;
     fn handle(&self) -> &WindowHandle;
@@ -72,11 +74,16 @@ pub(super) trait AndroidPage {
     fn set_host_visible(&mut self, visible: bool);
     fn set_host_focused(&mut self, focused: bool);
     fn mark_closed(&mut self);
-    fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests;
+    fn drain_shared(&mut self, env: StackEnv, wake: &Waker, visible: bool) -> WindowRequests;
+    fn background_tick(&mut self) -> (bool, Option<f64>);
+    fn poll_wake_after_secs(&self) -> Option<f64>;
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn take_shell_action(&mut self) -> PageShellAction;
     fn has_back_gesture_handler(&self) -> bool;
+    fn device_signal_mask(&self) -> i32;
+    fn dispatch_shake(&mut self) -> bool;
+    fn dispatch_screenshot(&mut self) -> bool;
     fn dispatch_back_gesture(&mut self, event: crate::BackGestureEvent, env: StackEnv, wake: &Waker) -> bool;
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
@@ -95,18 +102,7 @@ pub(super) trait AndroidPage {
     fn notify_network_path_change(&mut self);
     #[cfg(target_os = "android")]
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind);
-    #[allow(clippy::too_many_arguments)]
-    fn touch(
-        &mut self,
-        id: u64,
-        phase: TouchPhase,
-        x: f32,
-        y: f32,
-        time_secs: f64,
-        telemetry: crate::el::PointerTelemetry,
-        env: StackEnv,
-        wake: &Waker,
-    );
+    fn touch(&mut self, touch: super::touch::DecodedAndroidTouch, env: StackEnv, wake: &Waker);
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker);
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -150,6 +146,16 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult);
     fn cancel_user_presence(&mut self);
+    #[cfg(target_os = "android")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)>;
+    #[cfg(target_os = "android")]
+    fn deliver_payment(&mut self, id: u64, result: crate::PaymentResult);
+    fn cancel_payments(&mut self);
+    fn take_share(&mut self, wake: &Waker) -> ShareStep;
+    fn cancel_shares(&mut self);
+    #[cfg(target_os = "android")]
+    fn take_auth_session(&mut self, wake: &Waker) -> Option<crate::auth_session::Shown>;
+    fn cancel_auth_sessions(&mut self);
     #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool;
     #[cfg(target_os = "android")]
@@ -209,7 +215,9 @@ pub(super) trait AndroidPage {
     #[cfg(any(target_os = "android", test))]
     fn wants_gpu_timing(&self) -> bool;
     #[cfg(target_os = "android")]
-    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> Result<EmbedFrame, String>;
+    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: ChoreographerTarget, refresh_hz: Option<f64>) -> Result<EmbedFrame, String>;
+    #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+    fn draw_cpu(&mut self, surface: &mut super::surface::cpu::CpuSurface, env: StackEnv, wake: &Waker, target: ChoreographerTarget, refresh_hz: Option<f64>) -> Result<EmbedFrame, String>;
     #[cfg(target_os = "android")]
     fn receive_frame_captures(&mut self) -> bool;
     fn cancel_frame_captures(&mut self, error: crate::CaptureError);
@@ -243,6 +251,7 @@ impl AndroidPage for TypedPage {
     fn start_visible(&self) -> bool { self.start_visible }
     fn transparent(&self) -> bool { self.transparent }
     #[cfg(any(target_os = "android", test))] fn present_mode(&self) -> Option<rune_gpu::PresentMode> { self.present_mode }
+    #[cfg(any(target_os = "android", test))] fn compositor_features(&self) -> rune_gpu::Features { self.state.compositor_features() }
     fn exclude_from_capture(&self) -> bool { self.exclude_from_capture }
     fn set_exclude_from_capture(&mut self, exclude: bool) { self.exclude_from_capture = exclude; } fn set_inhibit_shortcuts(&mut self, inhibit: bool) -> bool { self.set_inhibit_shortcuts_inner(inhibit) }
     fn handle(&self) -> &WindowHandle { &self.handle }
@@ -262,11 +271,16 @@ impl AndroidPage for TypedPage {
     fn set_host_visible(&mut self, visible: bool) { self.set_host_visible_inner(visible); }
     fn set_host_focused(&mut self, focused: bool) { self.set_host_focused_inner(focused); }
     fn mark_closed(&mut self) { self.mark_closed_inner(); }
-    fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests { self.drain_shared_inner(env, wake) }
+    fn drain_shared(&mut self, env: StackEnv, wake: &Waker, visible: bool) -> WindowRequests { self.drain_shared_inner(env, wake, visible) }
+    fn background_tick(&mut self) -> (bool, Option<f64>) { self.background_tick_inner() }
+    fn poll_wake_after_secs(&self) -> Option<f64> { self.poll_wake_after_secs_inner() }
     fn has_pending_shared_windows(&self) -> bool { self.has_pending_shared_windows_inner() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.take_pending_shared_windows_inner() }
     fn take_shell_action(&mut self) -> PageShellAction { self.take_shell_action_inner() }
     fn has_back_gesture_handler(&self) -> bool { self.has_back_gesture_handler_inner() }
+    fn device_signal_mask(&self) -> i32 { self.device_signal_mask_inner() }
+    fn dispatch_shake(&mut self) -> bool { self.dispatch_shake_inner() }
+    fn dispatch_screenshot(&mut self) -> bool { self.dispatch_screenshot_inner() }
 
     fn dispatch_back_gesture(
         &mut self,
@@ -401,21 +415,13 @@ impl AndroidPage for TypedPage {
         self.notify_clock_change_inner(kind);
     }
 
-    fn touch(
-        &mut self,
-        id: u64,
-        phase: TouchPhase,
-        x: f32,
-        y: f32,
-        time_secs: f64,
-        telemetry: crate::el::PointerTelemetry,
-        env: StackEnv,
-        wake: &Waker,
-    ) {
-        self.note_input_dispatch_now();
+    fn touch(&mut self, touch: super::touch::DecodedAndroidTouch, env: StackEnv, wake: &Waker) {
+        self.note_touch_dispatch(touch.time_ns);
         self.ensure_runtime(env, wake);
         self.state.with_driver(&mut |core, app| {
-            let _ = core.dispatch_window_platform_pointer(app, id, phase, x, y, time_secs, telemetry);
+            let _ = core.dispatch_window_platform_pointer(
+                app, touch.id, touch.phase, touch.x, touch.y, touch.time_secs, touch.telemetry,
+            );
         });
     }
 
@@ -503,8 +509,8 @@ impl AndroidPage for TypedPage {
     ) {
         if let Some(core) = self.state.core_mut() {
             let bridge = Arc::clone(bridge);
-            picker::deliver_pick(core, id, answer, move |uri| {
-                Document::new(Arc::clone(&bridge), uri)
+            picker::deliver_pick(core, id, answer, move |spec| {
+                Document::from_spec(Arc::clone(&bridge), spec)
             });
         }
     }
@@ -536,6 +542,47 @@ impl AndroidPage for TypedPage {
     }
 
     #[cfg(target_os = "android")]
+    fn take_payment(&mut self) -> Option<(u64, crate::PaymentRequest)> {
+        self.state.core_mut()?.take_payment()
+    }
+
+    #[cfg(target_os = "android")]
+    fn deliver_payment(&mut self, id: u64, result: crate::PaymentResult) {
+        if let Some(core) = self.state.core_mut() {
+            core.answer_payment(id, result);
+        }
+    }
+
+    fn cancel_payments(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            core.cancel_payments(app);
+        });
+    }
+
+    fn take_share(&mut self, wake: &Waker) -> ShareStep {
+        self.state.core_mut().map_or(ShareStep::None, |core| share::take_share(core, wake.clone()))
+    }
+
+    fn cancel_shares(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            core.cancel_shares(app);
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    fn take_auth_session(&mut self, wake: &Waker) -> Option<crate::auth_session::Shown> {
+        self.state.core_mut()?.take_auth_session(wake.clone())
+    }
+
+    fn cancel_auth_sessions(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            #[cfg(target_os = "android")]
+            super::auth::jni::forget_auth_sessions(&core.host.auth_sessions);
+            core.cancel_auth_sessions(app);
+        });
+    }
+
+    #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool {
         self.state.core().is_some_and(|core| core.media_keys())
     }
@@ -545,14 +592,18 @@ impl AndroidPage for TypedPage {
         self.note_input_dispatch_now();
         self.ensure_runtime(env, wake);
         let Some(core) = self.state.core() else { return false };
-        if let TextInputAction::KeyDown { repeat, .. } = &action {
-            self.observability.report_key(true, *repeat, core.has_focus(), None);
+        match &action {
+            TextInputAction::KeyDown { repeat, .. } => self.observability.report_key(true, *repeat, core.has_focus(), None),
+            TextInputAction::EditorAction(_) => self.observability.report_key(true, false, core.has_focus(), None),
+            _ => {}
         }
         let mut action = Some(action);
         let mut accepted = false;
+        let window = &mut self.ime_window;
         self.state.with_driver(&mut |core, app| {
             if let Some(action) = action.take() {
-                accepted = input::apply_text_input_with_driver(core, app, action);
+                accepted = ime_window::finish_before_text_input(core, window, &action);
+                accepted |= input::apply_text_input_with_driver(core, app, action);
             }
         });
         accepted
@@ -720,7 +771,9 @@ impl AndroidPage for TypedPage {
     #[cfg(any(target_os = "android", test))]
     fn wants_gpu_timing(&self) -> bool { self.observability.observation_slot().is_some_and(|s| s.gate().enabled()) }
     #[cfg(target_os = "android")]
-    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> Result<EmbedFrame, String> { self.draw_inner(surface, env, wake, target, refresh_hz) }
+    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: ChoreographerTarget, refresh_hz: Option<f64>) -> Result<EmbedFrame, String> { self.draw_inner(surface, env, wake, target, refresh_hz) }
+    #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+    fn draw_cpu(&mut self, surface: &mut super::surface::cpu::CpuSurface, env: StackEnv, wake: &Waker, target: ChoreographerTarget, refresh_hz: Option<f64>) -> Result<EmbedFrame, String> { self.draw_cpu_inner(surface, env, wake, target, refresh_hz) }
     #[cfg(target_os = "android")]
     fn receive_frame_captures(&mut self) -> bool { self.receive_frame_captures_inner() }
     fn cancel_frame_captures(&mut self, error: crate::CaptureError) { self.cancel_frame_captures_inner(error); }

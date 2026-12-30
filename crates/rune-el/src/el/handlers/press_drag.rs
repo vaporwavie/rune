@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::{
     Drag, DragEndHandler, DragHandler, IntoPressHandler, PointerEvent, PointerHandler, PointerPress,
-    SwipeEdge, TxHandler, into_press,
+    SwipeEdge, TxHandler, zst_cache::CachedHandler,
 };
 use crate::el::{DragOutFn, El, PointerFn, PressFn, RoleTag, Tx};
 use crate::states::{StateRef, downcast, downcast_ref};
@@ -62,11 +62,11 @@ impl El {
     /// combined `Rc` that runs the previously installed handler first and `handler` second,
     /// reborrowing state across both layers, meeting [`Tx::live_only`] / [`Tx::local_only`] flags,
     /// and leaving the element's current role intact.
-    pub fn chain_on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
-        let promote = into_press::chain_press_into(&mut self.handlers.on_press, handler);
-        if promote && self.role.is_group() {
-            self.role = RoleTag::BUTTON;
-        }
+    #[inline] pub fn chain_on_press<M>(self, handler: impl IntoPressHandler<M>) -> Self { self.chain_on_press_inner(handler.into_tx_handler().0) }
+
+    #[inline(never)] fn chain_on_press_inner(mut self, handler: PressFn) -> Self {
+        let promote = super::setters::chain_press_fn(&mut self.handlers.on_press, handler);
+        if promote && self.role.is_group() { self.role = RoleTag::BUTTON; }
         self
     }
     /// A press on a surface that isn't a control: a pane that clears a selection or takes
@@ -95,10 +95,10 @@ impl El {
     /// flags. Unlike [`El::chain_on_press`], this never promotes the element's role to `"button"`;
     /// unlike [`El::on_background_press`], it leaves the element's existing focusability intact
     /// (avoiding clearing `.focusable(true)` or allocating cold focus state when unset).
-    pub fn chain_on_background_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
-        let _ = into_press::chain_press_into(&mut self.handlers.on_press, handler);
-        self
+    #[inline] pub fn chain_on_background_press<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.chain_on_background_press_inner(handler.into_tx_handler().0)
     }
+
     /// Runs on the second of two presses on this element, as a double-click does: the second
     /// press lands within the system double-click interval of the first and within 4 pt of it,
     /// and releases inside. `on_press` still runs for each press, the first one right away, so a
@@ -113,6 +113,31 @@ impl El {
     #[inline(never)]
     fn on_double_press_inner(mut self, handler: PressFn) -> Self {
         self.handlers.on_double_press = Some(handler);
+        self
+    }
+
+    /// Runs when a pointer press of any button lands on this element or a descendant, after that
+    /// press has queued its focus or blur change and before release.
+    ///
+    /// Nested containers run innermost first, and the pressed descendant's own `on_press` still
+    /// runs on release. Presses on overlays drawn over this element (not inside it) and presses
+    /// blocked by an open modal do not trigger it. Accepts any [`IntoPressHandler`].
+    #[inline]
+    pub fn on_press_within<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.on_press_within_inner(handler.into_tx_handler().0)
+    }
+
+    #[inline(never)]
+    fn on_press_within_inner(mut self, handler: PressFn) -> Self {
+        self.handlers.on_press_within = Some(handler);
+        self
+    }
+
+    /// Prevents a primary press on this element's own bare surface (not on a control inside it)
+    /// from running [`El::on_press_within`] on its ancestors.
+    #[inline]
+    pub fn keeps_press_from_within(mut self) -> Self {
+        self.handlers.keeps_press_from_within = true;
         self
     }
     /// A middle click (a browser's `auxclick` with the wheel button): the middle button went
@@ -134,10 +159,10 @@ impl El {
 
     /// Chains a middle-click handler after any [`El::on_middle_press`] already installed on this
     /// element without altering its role.
-    pub fn chain_on_middle_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
-        let _ = into_press::chain_press_into(&mut self.handlers.on_middle_press, handler);
-        self
+    #[inline] pub fn chain_on_middle_press<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.chain_on_middle_press_inner(handler.into_tx_handler().0)
     }
+
     /// Installs a pointer-only primary press handler for a non-empty modifier chord (`Alt+click`,
     /// `Cmd+click`, `Ctrl+Shift+click`, etc.) without promoting the element's role to `"button"`,
     /// advertising an AccessKit `Click` action, taking keyboard focus, or showing pressed paint.
@@ -178,12 +203,12 @@ impl El {
     /// the element's own points as well. The Menu key and Shift+F10 call it too, while this
     /// element, one inside it, or a container naming it with [`El::active_descendant`] is
     /// focused and no key handler took the key, at that element's bottom-left.
-    pub fn on_secondary_press<S: 'static>(
+    #[inline] pub fn on_secondary_press<S: 'static>(
         self,
         f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static,
     ) -> Self {
-        self.on_secondary_press_inner(Rc::new(move |s, p, tx| {
-            f(downcast::<S>(s), p.window(), tx);
+        self.on_secondary_press_inner(<PointerFn as CachedHandler>::get_or_init::<OnSecondaryPress, S, _>(f, |f| -> PointerFn {
+            Rc::new(move |s, p, tx| f(downcast::<S>(s), p.window(), tx))
         }))
     }
 
@@ -249,11 +274,11 @@ impl El {
     /// [`crate::PayloadDragOutcome::HandedOff`]). When `on_drag_payload` returns `None`, `drag_out`
     /// starts immediately on crossing the threshold. Without `on_drag_payload`, a `drag_out`
     /// element never runs its `on_drag`; a press released before the threshold still runs `on_press`.
-    pub fn drag_out<S: 'static>(
-        self,
-        f: impl Fn(&S) -> Option<crate::DragItem> + 'static,
-    ) -> Self {
-        self.drag_out_inner(Rc::new(move |s| f(downcast_ref::<S>(s))))
+    #[inline] pub fn drag_out<S: 'static>(self, f: impl Fn(&S) -> Option<crate::DragItem> + 'static) -> Self {
+        self.drag_out_inner(<DragOutFn as CachedHandler>::get_or_init::<DragOut, S, _>(
+            f,
+            |f| -> DragOutFn { Rc::new(move |s| f(downcast_ref::<S>(s))) },
+        ))
     }
 
     /// [`El::drag_out`] delivering read-only state via [`StateRef`] so non-generic component
@@ -261,19 +286,19 @@ impl El {
     ///
     /// Call [`StateRef::cast`] inside `f` to return `None` cleanly if a playground stage was
     /// dropped, or [`StateRef::downcast`] when `S` is required.
-    pub fn drag_out_handler(
-        self,
-        f: impl Fn(StateRef<'_>) -> Option<crate::DragItem> + 'static,
-    ) -> Self {
-        self.drag_out_inner(Rc::new(move |s| f(StateRef::new(s))))
+    #[inline] pub fn drag_out_handler(self, f: impl Fn(StateRef<'_>) -> Option<crate::DragItem> + 'static) -> Self {
+        self.drag_out_inner(<DragOutFn as CachedHandler>::get_or_init::<DragOutHandler, (), _>(
+            f,
+            |f| -> DragOutFn { Rc::new(move |s| f(StateRef::new(s))) },
+        ))
     }
 
     /// [`El::drag_out`] for a component that doesn't read the app's state, so it works in any app.
-    pub fn drag_out_any(
-        self,
-        f: impl Fn() -> Option<crate::DragItem> + 'static,
-    ) -> Self {
-        self.drag_out_inner(Rc::new(move |_| f()))
+    #[inline] pub fn drag_out_any(self, f: impl Fn() -> Option<crate::DragItem> + 'static) -> Self {
+        self.drag_out_inner(<DragOutFn as CachedHandler>::get_or_init::<DragOutAny, (), _>(
+            f,
+            |f| -> DragOutFn { Rc::new(move |_| f()) },
+        ))
     }
 
     #[inline(never)]
@@ -323,6 +348,24 @@ impl El {
         self.handlers.claims_drag_axis = Some(horizontal);
         self
     }
+    /// Minimum `|major| / |minor|` travel ratio required for [`El::claims_drag_axis`] to claim a
+    /// drag (default `1.0`, meaning the claimed axis must strictly lead).
+    ///
+    /// Values above `1.0` (for example `1.5` so a horizontal drawer only claims when
+    /// `|dx| >= 1.5 * |dy|`) apply on both touch and mouse; flatter diagonal swipes decline the
+    /// claim so a perpendicular scroll viewport under the finger can pan instead. Values below
+    /// `1.0` and `NaN` clamp to `1.0`; positive infinity disables claiming.
+    pub fn claims_drag_axis_ratio(mut self, ratio: f32) -> Self {
+        let ratio = if ratio.is_finite() {
+            ratio.max(1.0)
+        } else if ratio == f32::INFINITY {
+            f32::INFINITY
+        } else {
+            1.0
+        };
+        self.handlers.claims_drag_axis_ratio = Some(ratio);
+        self
+    }
     /// A finger that lands within `width` points of the window's `edge` (measured across
     /// `[0, safe_inset + width]` using [`Runtime::set_safe_area`](crate::Runtime::set_safe_area)
     /// or browser safe-area insets) and first moves mostly away from it, past the 8 pt touch slop,
@@ -367,8 +410,8 @@ impl El {
     }
     /// A menu button: a mouse's primary button runs [`El::on_press`] as it goes down, and that
     /// press's release runs nothing (the web's Kobalte `Menu.Trigger` opens on `pointerdown`).
-    /// A press that's then cancelled or released elsewhere has already run it. A key, a screen
-    /// reader's Invoke and a finger's tap run it on the click, as without this.
+    /// With [`HasPopup::Menu`](crate::HasPopup::Menu), releasing after dragging onto a leaf menu
+    /// item activates it. Keys, Invoke, and finger taps run on the click, as without this.
     pub fn press_on_down(mut self) -> Self {
         self.handlers.press_on_down = true;
         self
@@ -455,4 +498,21 @@ impl El {
     ) -> Self {
         self.on_drag_end_handler(DragEndHandler::new(f))
     }
+
+    #[inline(never)]
+    fn chain_on_background_press_inner(mut self, handler: PressFn) -> Self {
+        let _ = super::setters::chain_press_fn(&mut self.handlers.on_press, handler);
+        self
+    }
+
+    #[inline(never)]
+    fn chain_on_middle_press_inner(mut self, handler: PressFn) -> Self {
+        let _ = super::setters::chain_press_fn(&mut self.handlers.on_middle_press, handler);
+        self
+    }
 }
+
+struct OnSecondaryPress;
+struct DragOut;
+struct DragOutHandler;
+struct DragOutAny;

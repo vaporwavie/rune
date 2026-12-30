@@ -23,6 +23,7 @@ pub use rune_paint::backdrop_math::{
 /// pyramid UV sampling, then evaluates the 5×4 straight-sRGB [`ColorMatrix`] in
 /// [`BackdropCompositeUniform`] on the blurred backdrop sample (matching
 /// `rune_core::ColorMatrix::apply_premul`) before multiplying by coverage.
+#[cfg(all(not(target_arch = "wasm32"), not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks")))))]
 pub const FILTER_COMPOSITE_WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -166,10 +167,13 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return col * cov;
 }
 "#;
+/// Filtered backdrop composite shader body (pre-minified on `wasm32`, or `"b3:<64-hex>"` sentinel on lean native).
+#[cfg(any(target_arch = "wasm32", all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks"))))]
+pub const FILTER_COMPOSITE_WGSL: &str = crate::fx_wgsl::BACKDROP_FILTER_COMPOSITE;
 
 /// Full filtered composite shader: `clip.wgsl` followed by [`FILTER_COMPOSITE_WGSL`].
 pub fn filter_composite_wgsl() -> String {
-    [CLIP_WGSL, "\n", FILTER_COMPOSITE_WGSL].concat()
+    crate::fx_wgsl::clip_with(FILTER_COMPOSITE_WGSL)
 }
 
 /// Format-specialized `SourceOver` and `Add` pipelines for filtered backdrop compositing.
@@ -253,15 +257,7 @@ pub(crate) fn compile_wgsl_now(
     uber: &rune_gpu::BindGroupLayout,
     format: rune_gpu::TextureFormat,
 ) {
-    let bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
-        label: Some("backdrop blur filter"),
-        entries: &filter_bind_entries(),
-    });
-    let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
-        label: Some("backdrop blur filter composite"),
-        bind_group_layouts: &[Some(uber), Some(&bind_layout)],
-        immediate_size: 0,
-    });
+    let (_bind_layout, pipeline_layout) = BackdropFilterGpu::make_layouts(device, uber);
     let wgsl = filter_composite_wgsl();
     let shaders = filter_from_wgsl(device, &wgsl);
     let _ = crate::pipelines::fullscreen::fullscreen_pipeline(
@@ -294,9 +290,26 @@ pub struct BackdropFilterGpu {
     pub scratch: Vec<u8>,
     pub(super) pending_records: Vec<(usize, BackdropCompositeUniform)>,
     pub(super) rotate_pending: bool,
+    pub(super) shrink_pending: bool,
 }
 
 impl BackdropFilterGpu {
+    fn make_layouts(
+        device: &rune_gpu::Device,
+        uber: &rune_gpu::BindGroupLayout,
+    ) -> (rune_gpu::BindGroupLayout, rune_gpu::PipelineLayout) {
+        let bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+            label: Some("backdrop blur filter"),
+            entries: &filter_bind_entries(),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+            label: Some("backdrop blur filter composite"),
+            bind_group_layouts: &[Some(uber), Some(&bind_layout)],
+            immediate_size: 0,
+        });
+        (bind_layout, pipeline_layout)
+    }
+
     /// Initializes or loads the cached bind-group/pipeline layout and optional shader pair for
     /// `uber_key` without allocating any GPU buffer.
     fn init_base(
@@ -313,15 +326,7 @@ impl BackdropFilterGpu {
         {
             return (base.bind_layout, base.pipeline_layout, base.shaders, base.shaders_precompiled);
         }
-        let bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
-            label: Some("backdrop blur filter"),
-            entries: &filter_bind_entries(),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
-            label: Some("backdrop blur filter composite"),
-            bind_group_layouts: &[Some(uber), Some(&bind_layout)],
-            immediate_size: 0,
-        });
+        let (bind_layout, pipeline_layout) = Self::make_layouts(device, uber);
         if let Some(c) = &device_cache {
             c.put_backdrop_filter_base(
                 uber_key,
@@ -348,13 +353,14 @@ impl BackdropFilterGpu {
     ) {
         let (bind_layout, pipeline_layout, mut shaders, mut shaders_precompiled) =
             Self::init_base(device, uber, uber_key);
+        let device_cache = crate::pipelines::cache::for_device(device);
         let mut seen: SmallBuf<rune_gpu::TextureFormat, 4> = SmallBuf::new();
         for &format in formats {
             if seen.iter().any(|f| *f == format) {
                 continue;
             }
             seen.push(format);
-            let _ = Self::build_or_fetch_composite(
+            let _ = Self::build_composite_with_cache(
                 device,
                 uber_key,
                 &bind_layout,
@@ -362,6 +368,7 @@ impl BackdropFilterGpu {
                 &mut shaders,
                 &mut shaders_precompiled,
                 format,
+                device_cache.as_ref(),
             );
         }
         drop(shaders);
@@ -398,6 +405,7 @@ impl BackdropFilterGpu {
             scratch: Vec::new(),
             pending_records: Vec::new(),
             rotate_pending: false,
+            shrink_pending: false,
         }
     }
 
@@ -445,7 +453,7 @@ impl BackdropFilterGpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_or_fetch_composite(
+    fn build_composite_with_cache(
         device: &rune_gpu::Device,
         uber_key: crate::pipelines::cache::UberKey,
         bind_layout: &rune_gpu::BindGroupLayout,
@@ -453,10 +461,10 @@ impl BackdropFilterGpu {
         shaders_slot: &mut Option<crate::dxbc::Shaders>,
         shaders_precompiled: &mut bool,
         format: rune_gpu::TextureFormat,
+        device_cache: Option<&crate::pipelines::cache::CacheHandle>,
     ) -> FilterPipelines {
-        let device_cache = crate::pipelines::cache::for_device(device);
         let precompiled_flag = crate::pipelines::cache::pass_precompiled();
-        if let Some(c) = &device_cache
+        if let Some(c) = device_cache
             && let Some(cached) = c.get_backdrop_filter_pipeline(uber_key, format, precompiled_flag)
         {
             return cached;
@@ -468,7 +476,7 @@ impl BackdropFilterGpu {
             pipeline_layout,
             shaders_slot,
             shaders_precompiled,
-            device_cache.as_ref(),
+            device_cache,
             precompiled_flag,
         );
         let make_one = |shaders: &crate::dxbc::Shaders, label: &'static str, blend: rune_gpu::BlendState| {
@@ -497,13 +505,13 @@ impl BackdropFilterGpu {
                 "compiling WGSL",
                 || make(shaders),
             ) {
-                if let Some(c) = &device_cache {
+                if let Some(c) = device_cache {
                     c.put_backdrop_filter_pipeline(uber_key, format, precompiled_flag, pipelines.clone());
                 }
                 return pipelines;
             }
             let wgsl = filter_from_wgsl(device, &filter_composite_wgsl());
-            if let Some(c) = &device_cache {
+            if let Some(c) = device_cache {
                 c.put_backdrop_filter_base(
                     uber_key,
                     precompiled_flag,
@@ -519,7 +527,7 @@ impl BackdropFilterGpu {
             *shaders_precompiled = false;
         }
         let pipelines = make(shaders_slot.as_ref().expect("filter shaders ensured"));
-        if let Some(c) = &device_cache {
+        if let Some(c) = device_cache {
             c.put_backdrop_filter_pipeline(uber_key, format, precompiled_flag, pipelines.clone());
         }
         pipelines
@@ -535,7 +543,8 @@ impl BackdropFilterGpu {
         let mut precompiled_unused = false;
         #[cfg(not(target_os = "windows"))]
         let precompiled = &mut precompiled_unused;
-        let pipelines = Self::build_or_fetch_composite(
+        let device_cache = crate::pipelines::cache::for_device(device);
+        let pipelines = Self::build_composite_with_cache(
             device,
             self.uber_key,
             &self.bind_layout,
@@ -543,6 +552,7 @@ impl BackdropFilterGpu {
             &mut self.shaders,
             precompiled,
             format,
+            device_cache.as_ref(),
         );
         self.composites.push((format, pipelines));
     }
@@ -551,29 +561,19 @@ impl BackdropFilterGpu {
         self.ensure_capacity_or_recreate(device, count, false)
     }
 
-    pub(super) fn ensure_capacity_or_recreate(
-        &mut self,
-        device: &rune_gpu::Device,
-        count: usize,
-        force_recreate: bool,
-    ) -> usize {
-        if !force_recreate && count <= self.capacity {
-            return self.capacity;
+    #[inline]
+    pub(super) fn is_oversized(&self) -> bool {
+        self.capacity > MAX_BACKDROP_BLURS
+    }
+
+    #[inline]
+    pub(super) fn mark_shrink_pending(&mut self) {
+        if self.capacity > MAX_BACKDROP_BLURS {
+            self.shrink_pending = true;
         }
-        let target = if count <= self.capacity {
-            self.capacity
-        } else {
-            let max_cap = (device.limits().max_buffer_size.min(u32::MAX as u64) / SLOT) as usize;
-            count
-                .checked_next_power_of_two()
-                .unwrap_or(usize::MAX)
-                .max(MAX_BACKDROP_BLURS)
-                .min(max_cap)
-                .max(self.capacity)
-        };
-        if (!force_recreate && target <= self.capacity) || target == 0 {
-            return self.capacity;
-        }
+    }
+
+    fn replace_uniforms(&mut self, device: &rune_gpu::Device, target: usize) {
         self.uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("backdrop blur filter uniforms"),
             size: target as u64 * SLOT,
@@ -584,6 +584,47 @@ impl BackdropFilterGpu {
         self.result = None;
         self.result_pyramid_gen = 0;
         self.rotate_pending = false;
+        self.shrink_pending = false;
+    }
+
+    pub(super) fn shrink_to_initial(&mut self, device: &rune_gpu::Device) {
+        if self.capacity <= MAX_BACKDROP_BLURS {
+            self.shrink_pending = false;
+            return;
+        }
+        if self.rotate_pending {
+            self.shrink_pending = true;
+            return;
+        }
+        self.replace_uniforms(device, MAX_BACKDROP_BLURS);
+    }
+
+    pub(super) fn ensure_capacity_or_recreate(
+        &mut self,
+        device: &rune_gpu::Device,
+        count: usize,
+        force_recreate: bool,
+    ) -> usize {
+        let target = if count > self.capacity {
+            let max_cap = (device.limits().max_buffer_size.min(u32::MAX as u64) / SLOT) as usize;
+            count
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .max(MAX_BACKDROP_BLURS)
+                .min(max_cap)
+                .max(self.capacity)
+        } else if self.shrink_pending {
+            super::plan::pending_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS)
+        } else {
+            super::plan::shrink_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS)
+        };
+        if target == 0 || (!force_recreate && target == self.capacity) {
+            if target == self.capacity {
+                self.shrink_pending = false;
+            }
+            return self.capacity;
+        }
+        self.replace_uniforms(device, target);
         self.capacity
     }
 
@@ -629,5 +670,104 @@ impl BackdropFilterGpu {
         self.result_pyramid_gen = 0;
         self.scratch = Vec::new();
         self.pending_records = Vec::new();
+    }
+}
+
+/// Uncached [`BackdropFilterGpu`] composite pipelines built inside an effect-warm error scope and
+/// published into `DevicePipelineCache` only after validation succeeds, with temporary shader
+/// modules dropped and zero GPU buffers or textures allocated.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct WarmedBackdropFilter {
+    uber_key: crate::pipelines::cache::UberKey,
+    precompiled_flag: bool,
+    base: Option<crate::pipelines::cache::BackdropFilterBase>,
+    pipelines: SmallBuf<(rune_gpu::TextureFormat, FilterPipelines), 2>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WarmedBackdropFilter {
+    /// Builds missing filtered backdrop-blur composite pipelines for `format` (and `layer_format`
+    /// when distinct) without mutating `DevicePipelineCache`, stopping between steps if cancelled.
+    pub(crate) fn build_uncached(
+        device: &rune_gpu::Device,
+        uber: &rune_gpu::BindGroupLayout,
+        uber_key: crate::pipelines::cache::UberKey,
+        format: rune_gpu::TextureFormat,
+        layer_format: rune_gpu::TextureFormat,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Self {
+        use crate::pipelines::cache;
+        let precompiled_flag = cache::pass_precompiled();
+        let empty = || Self { uber_key, precompiled_flag, base: None, pipelines: SmallBuf::new() };
+        let Some(device_cache) = cache::for_device(device) else {
+            return empty();
+        };
+        let mut formats: SmallBuf<rune_gpu::TextureFormat, 2> = SmallBuf::new();
+        if !cancelled()
+            && device_cache.get_backdrop_filter_pipeline(uber_key, format, precompiled_flag).is_none()
+        {
+            formats.push(format);
+        }
+        if layer_format != format
+            && !cancelled()
+            && device_cache.get_backdrop_filter_pipeline(uber_key, layer_format, precompiled_flag).is_none()
+        {
+            formats.push(layer_format);
+        }
+        if formats.is_empty() {
+            return empty();
+        }
+        let cached_base = device_cache.get_backdrop_filter_base(uber_key, precompiled_flag);
+        let base_missing = cached_base.is_none();
+        let (bind_layout, pipeline_layout, mut shaders, mut shaders_precompiled) = match cached_base {
+            Some(b) => (b.bind_layout, b.pipeline_layout, b.shaders, b.shaders_precompiled),
+            None => {
+                let (bind_layout, pipeline_layout) = BackdropFilterGpu::make_layouts(device, uber);
+                (bind_layout, pipeline_layout, None, false)
+            }
+        };
+        let mut pipelines = SmallBuf::new();
+        for fmt in formats {
+            if cancelled() {
+                return empty();
+            }
+            let pair = BackdropFilterGpu::build_composite_with_cache(
+                device,
+                uber_key,
+                &bind_layout,
+                &pipeline_layout,
+                &mut shaders,
+                &mut shaders_precompiled,
+                fmt,
+                None,
+            );
+            pipelines.push((fmt, pair));
+        }
+        drop(shaders);
+        let base = base_missing.then_some(cache::BackdropFilterBase {
+            bind_layout,
+            pipeline_layout,
+            shaders: None,
+            shaders_precompiled: false,
+        });
+        Self { uber_key, precompiled_flag, base, pipelines }
+    }
+
+    /// Publishes validated layouts (`shaders: None`) and composite pipelines into
+    /// `DevicePipelineCache` without overwriting entries an earlier frame already stored.
+    pub(crate) fn publish(self, device: &rune_gpu::Device) {
+        let Some(device_cache) = crate::pipelines::cache::for_device(device) else {
+            return;
+        };
+        if let Some(base) = self.base
+            && device_cache.get_backdrop_filter_base(self.uber_key, self.precompiled_flag).is_none()
+        {
+            device_cache.put_backdrop_filter_base(self.uber_key, self.precompiled_flag, base);
+        }
+        for (fmt, pair) in self.pipelines {
+            if device_cache.get_backdrop_filter_pipeline(self.uber_key, fmt, self.precompiled_flag).is_none() {
+                device_cache.put_backdrop_filter_pipeline(self.uber_key, fmt, self.precompiled_flag, pair);
+            }
+        }
     }
 }

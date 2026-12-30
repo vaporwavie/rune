@@ -1,13 +1,15 @@
 //! Reusable per-encoder scratch storage and bounded LIFO pool for direct Vulkan.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_core::FxHashMap;
 
-use crate::vulkan::buffer::{UploadSlab, VulkanBuffer};
+use crate::vulkan::buffer::{RecordedBufferAccess, UploadSlab, VulkanBuffer};
 use crate::vulkan::descriptors::{VulkanBindGroup, VulkanTextureView};
+use crate::vulkan::device::framebuffer_cache::VulkanFramebuffer;
 use crate::vulkan::device::{ImageAccessState, VulkanTexture};
-use crate::vulkan::lock_unpoison;
+use crate::vulkan::{lock_unpoison, try_lock_unpoison};
 use crate::vulkan::pipeline::{ColorAttachmentKey, VulkanComputePipeline, VulkanRenderPipeline};
 use crate::vulkan::query::{QueryStateOp, VulkanQuerySet};
 use crate::vulkan::vk_ffi as vk;
@@ -47,6 +49,8 @@ pub(crate) struct SubresourceTransition {
     pub(crate) assumed_initial: ImageAccessState,
     pub(crate) final_state: ImageAccessState,
     pub(crate) first_use_barrier: bool,
+    pub(crate) first_use_full_overwrite: bool,
+    pub(crate) skip_preamble_fixup: bool,
     pub(crate) required_aspects: vk::ImageAspectFlags,
     pub(crate) final_valid_aspects: Option<vk::ImageAspectFlags>,
 }
@@ -59,9 +63,19 @@ pub(crate) type DeferredMapEntry = (
     Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + Sync + 'static>,
 );
 
-/// Local per-`(tex_ptr, mip, layer)` transition tracker map.
-pub(crate) type LocalImagesMap =
-    FxHashMap<(usize, u32, u32), (VulkanTexture, ImageAccessState, ImageAccessState, bool)>;
+/// Local per-`(tex_ptr, mip, layer)` transition tracker map:
+/// `(texture, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, skip_preamble_fixup)`.
+pub(crate) type LocalImagesMap = FxHashMap<
+    (usize, u32, u32),
+    (
+        VulkanTexture,
+        ImageAccessState,
+        ImageAccessState,
+        bool,
+        bool,
+        bool,
+    ),
+>;
 
 /// Local per-`(tex_ptr, mip, layer)` `(required_on_entry, current_valid)` transient aspects map.
 pub(crate) type LocalTransientMap =
@@ -78,7 +92,11 @@ pub(crate) type PostPassTransition = (VulkanTexture, u32, u32, u32, u32);
 #[derive(Default)]
 pub(crate) struct EncoderUses {
     pub(crate) buffers: Vec<VulkanBuffer>,
+    pub(crate) buffer_access: FxHashMap<usize, RecordedBufferAccess>,
+    pub(crate) has_transfer_writes: bool,
     pub(crate) textures: Vec<VulkanTexture>,
+    // Declared and cleared before `views` so framebuffers drop before their attachment views.
+    pub(crate) framebuffers: Vec<VulkanFramebuffer>,
     pub(crate) views: Vec<VulkanTextureView>,
     pub(crate) bind_groups: Vec<VulkanBindGroup>,
     pub(crate) render_pipelines: Vec<VulkanRenderPipeline>,
@@ -90,15 +108,39 @@ pub(crate) struct EncoderUses {
     pub(crate) touched_images: Vec<vk::Image>,
     pub(crate) deferred_maps: Vec<DeferredMapEntry>,
     pub(crate) work_done: Vec<Box<dyn FnOnce() + Send + Sync + 'static>>,
+    /// Earlier finished primary `VkCommandBuffer`s from the same pool, submitted before `raw`.
+    pub(crate) prefix_cbs: Vec<vk::CommandBuffer>,
+    /// Set on Mesa Lavapipe after binding a graphics pipeline with zero color targets.
+    pub(crate) needs_mrt_cb_split: bool,
+    has_raw_vk_cmd: AtomicBool,
 }
 
 impl EncoderUses {
-    pub(crate) fn mark_all_used(&self, serial: u64) {
+    /// Marks that this encoder exposed its raw `VkCommandBuffer` or emitted a raw barrier.
+    #[inline]
+    pub(crate) fn mark_raw_vk_cmd(&self) {
+        self.has_raw_vk_cmd.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if raw Vulkan commands or barriers were recorded into this encoder.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_raw_vk_cmd(&self) -> bool {
+        self.has_raw_vk_cmd.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_all_used(&mut self, serial: u64) {
         for b in &self.buffers {
             b.inner.mark_used(serial);
         }
+        for entry in self.buffer_access.values_mut() {
+            entry.commit(serial);
+        }
         for t in &self.textures {
             t.inner.mark_used(serial);
+        }
+        for fb in &self.framebuffers {
+            fb.mark_used(serial);
         }
         for v in &self.views {
             v.inner.mark_used(serial);
@@ -122,7 +164,10 @@ impl EncoderUses {
     pub(crate) fn clear(&mut self) {
         let Self {
             buffers,
+            buffer_access,
+            has_transfer_writes,
             textures,
+            framebuffers,
             views,
             bind_groups,
             render_pipelines,
@@ -134,9 +179,15 @@ impl EncoderUses {
             touched_images,
             deferred_maps,
             work_done,
+            prefix_cbs,
+            needs_mrt_cb_split,
+            has_raw_vk_cmd,
         } = self;
         clear_and_cap_vec(buffers);
+        clear_and_cap_map(buffer_access);
+        *has_transfer_writes = false;
         clear_and_cap_vec(textures);
+        clear_and_cap_vec(framebuffers);
         clear_and_cap_vec(views);
         clear_and_cap_vec(bind_groups);
         clear_and_cap_vec(render_pipelines);
@@ -148,12 +199,18 @@ impl EncoderUses {
         clear_and_cap_vec(touched_images);
         clear_and_cap_vec(deferred_maps);
         clear_and_cap_vec(work_done);
+        clear_and_cap_vec(prefix_cbs);
+        *needs_mrt_cb_split = false;
+        *has_raw_vk_cmd.get_mut() = false;
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.buffers.is_empty()
+            && self.buffer_access.is_empty()
+            && !self.has_transfer_writes
             && self.textures.is_empty()
+            && self.framebuffers.is_empty()
             && self.views.is_empty()
             && self.bind_groups.is_empty()
             && self.render_pipelines.is_empty()
@@ -165,6 +222,9 @@ impl EncoderUses {
             && self.touched_images.is_empty()
             && self.deferred_maps.is_empty()
             && self.work_done.is_empty()
+            && self.prefix_cbs.is_empty()
+            && !self.needs_mrt_cb_split
+            && !self.has_raw_vk_cmd()
     }
 }
 
@@ -298,6 +358,18 @@ impl EncoderScratchPool {
         drop(drained);
     }
 
+    /// Drains and drops all idle pooled scratch boxes strictly outside `self.items` without
+    /// blocking. Returns `false` when `self.items` is currently held by another thread.
+    pub(crate) fn try_clear(&self) -> bool {
+        let Some(mut items) = try_lock_unpoison(&self.items) else {
+            return false;
+        };
+        let drained = core::mem::take(&mut *items);
+        drop(items);
+        drop(drained);
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         lock_unpoison(&self.items).len()
@@ -311,9 +383,17 @@ mod tests {
 
     use super::{
         ENCODER_SCRATCH_POOL_CAP, EncoderScratchPool, SCRATCH_MAP_RETAIN_CAP,
-        SCRATCH_VEC_RETAIN_CAP, VulkanEncoderScratch,
+        SCRATCH_VEC_RETAIN_CAP, VulkanEncoderScratch, lock_unpoison,
     };
+
     use crate::vulkan::vk_ffi as vk;
+
+    impl EncoderScratchPool {
+        pub(crate) fn with_locked_items_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+            let _guard = lock_unpoison(&self.items);
+            f()
+        }
+    }
 
     #[test]
     fn encoder_scratch_clear_retains_bounded_capacity_and_drops_refs() {
@@ -334,6 +414,7 @@ mod tests {
         scratch.uses.buffers.reserve(16);
         scratch.uses.textures.reserve(SCRATCH_VEC_RETAIN_CAP * 4);
         scratch.uses.touched_images.push(vk::Image::from_raw(1));
+        scratch.uses.mark_raw_vk_cmd();
         scratch.pending_post_pass_transitions.reserve(8);
         scratch.flush_scratch.reserve(SCRATCH_VEC_RETAIN_CAP * 4);
         scratch.local_images.reserve(8);

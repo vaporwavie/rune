@@ -173,8 +173,9 @@ fn drop_ignores_worker_panic_without_propagating() {
 #[test]
 fn scatter_dxbc_slots_places_triangle_by_slot_not_raw_kind() {
     use super::super::{
-        PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_IMAGE_FAST,
-        PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE,
+        PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_GRADIENT, PINNED_SLOT_IMAGE, PINNED_SLOT_IMAGE_FAST,
+        PINNED_SLOT_LAYER, PINNED_SLOT_LAYER_OPAQUE, PINNED_SLOT_RECT, PINNED_SLOT_RECT_FAST,
+        PINNED_SLOT_RECT_OPAQUE,
         PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, PINNED_SLOTS,
     };
 
@@ -199,6 +200,8 @@ fn scatter_dxbc_slots_places_triangle_by_slot_not_raw_kind() {
     assert_eq!(full[PINNED_SLOT_IMAGE_FAST], None);
     assert_eq!(full[PINNED_SLOT_RECT_OPAQUE], None);
     assert_eq!(full[PINNED_SLOT_RECT_FAST], None);
+    assert_eq!(full[PINNED_SLOT_LAYER_OPAQUE], None);
+    assert_eq!(full[PINNED_SLOT_GRADIENT], None);
 
     // Cold/stale triangle, glyph-atlas, image, and layer slots leave their slots `None` while
     // preserving core slots.
@@ -282,7 +285,7 @@ fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
     }
 
     let coord = Arc::new(PinnedCoordinator::<Vec<Option<rune_gpu::RenderPipeline>>>::new());
-    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false };
+    let key = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: false, windfoil: true };
     let (started_tx, started_rx) = mpsc::channel();
     let exited = Arc::new(AtomicBool::new(false));
     let exited_w = Arc::clone(&exited);
@@ -330,4 +333,12 @@ fn pinned_state_shared_drop_joins_when_last_and_skips_when_sibling_active() {
     drop(s2);
     assert!(exited.load(Ordering::Acquire), "last PinnedState::drop must join shared worker");
     assert!(coord.is_idle());
+}
+
+#[test]
+fn pinned_key_separates_classic_and_windfoil_layouts() {
+    use super::super::coord::PinnedKey;
+    let classic = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: true, windfoil: false };
+    let windfoil = PinnedKey { format: rune_gpu::TextureFormat::Bgra8UnormSrgb, precompiled: true, windfoil: true };
+    assert_ne!(classic, windfoil);
 }

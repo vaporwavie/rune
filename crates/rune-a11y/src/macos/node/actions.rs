@@ -18,12 +18,12 @@ use rune_objc::{
 };
 
 use crate::long_text::long_text;
-use crate::{Action, ActionData, ActionRequest, NodeId, NodeRef, Role, ScrollUnit, common_filter as filter};
+use crate::{Action, ActionData, ActionRequest, NodeId, NodeRef, Orientation, Role, ScrollUnit, common_filter as filter};
 
 use super::super::context::Context;
 use super::super::roles::{
     NodeWrapper, SCROLL_TO_VISIBLE_ACTION, aria_current_str, can_be_selected_via_click,
-    scroll_page_actions, supports_scroll_page_action,
+    custom_attribute_names, scroll_page_actions, supports_scroll_page_action,
 };
 use super::super::table::{
     cell_range, disclosed_by_row, disclosure_level, is_disclosing_row, is_expandable_control,
@@ -239,9 +239,20 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
     if selector == sel!(accessibilityPerformDecrement) {
         return node.supports_decrement(&filter);
     }
-    if selector == sel!(accessibilityNumberOfCharacters)
-        || selector == sel!(accessibilitySelectedText)
+    if selector == sel!(accessibilitySelectedText)
         || selector == sel!(accessibilitySelectedTextRange)
+    {
+        return node.supports_text_ranges()
+            || long_text(node).is_some()
+            || node.text_selection().is_some();
+    }
+    if selector == sel!(setAccessibilitySelectedText:) {
+        return !node.is_disabled()
+            && !node.is_read_only()
+            && node.supports_action(Action::ReplaceSelectedText, &filter);
+    }
+    if selector == sel!(accessibilityNumberOfCharacters)
+        || selector == sel!(accessibilityVisibleCharacterRange)
         || selector == sel!(accessibilityInsertionPointLineNumber)
         || selector == sel!(accessibilityRangeForLine:)
         || selector == sel!(accessibilityRangeForPosition:)
@@ -298,11 +309,19 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
     if selector == sel!(accessibilityTabs) {
         return node.role() == Role::TabList;
     }
+    if selector == sel!(accessibilityPreviousContents)
+        || selector == sel!(accessibilityNextContents)
+    {
+        return node.role() == Role::Splitter;
+    }
     if selector == sel!(isAccessibilityModal) {
         return node.is_dialog();
     }
-    if selector == sel!(accessibilityAttributeValue:) {
-        return aria_current_str(node).is_some() || node.language().is_some();
+    if selector == sel!(accessibilityAttributeValue:)
+        || selector == sel!(accessibilityAttributeNames)
+    {
+        return aria_current_str(node).is_some() || node.language().is_some()
+            || node.keyboard_shortcut().is_some();
     }
     if selector == sel!(accessibilityURL) {
         return node.supports_url();
@@ -355,6 +374,40 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
 }
 
 impl super::PlatformNode {
+    pub(super) fn accessibility_attribute_names(&self) -> Option<Retained<NSArray>> {
+        let extras = self.resolve(custom_attribute_names)?;
+        // SAFETY: Forwards to `NSAccessibilityElement`'s default attribute-name list (`+0`)
+        // outside `self.resolve` so re-entrant `isAccessibilitySelectorAllowed:` queries never
+        // overlap with holding the tree borrow.
+        let raw_super: *mut NSArray = unsafe {
+            msg_send_super![
+                self.as_objc_ptr(),
+                class!(NSAccessibilityElement),
+                accessibilityAttributeNames
+            ]
+        };
+        // SAFETY: `raw_super` is null or a valid `+0` `NSArray *`.
+        let base = unsafe { Retained::retain_raw(raw_super) };
+        if extras.is_empty() {
+            return base;
+        }
+        let base_items = base.as_ref().map_or_else(Vec::new, |arr| arr.to_vec());
+        let mut ptrs: Vec<*const AnyObject> = Vec::with_capacity(base_items.len() + extras.len());
+        for item in &base_items {
+            ptrs.push(item.as_ptr().cast_const());
+        }
+        for name in extras {
+            // SAFETY: Every pointer in `ptrs` references a retained object in `base_items` or a
+            // process-lifetime cached `NSString *`; `name` is a process-lifetime `NSString *`.
+            if !ptrs.iter().any(|&p| unsafe { ns_str_eq(p, name) }) {
+                ptrs.push(name);
+            }
+        }
+        // SAFETY: Every pointer in `ptrs` is non-null and kept alive by `base_items` or
+        // `ns_string!` for the duration of `NSArray::from_ptrs`.
+        Some(unsafe { NSArray::from_ptrs(&ptrs) })
+    }
+
     pub(super) fn actions_custom_actions(&self) -> Option<Retained<NSArray>> {
         self.resolve(|node| {
             let custom_actions = node.data().custom_actions();
@@ -441,5 +494,180 @@ impl super::PlatformNode {
                 None
             }
         });
+    }
+
+    pub(super) fn previous_contents(&self) -> Option<Retained<NSArray>> {
+        self.splitter_contents(true)
+    }
+
+    pub(super) fn next_contents(&self) -> Option<Retained<NSArray>> {
+        self.splitter_contents(false)
+    }
+
+    fn splitter_contents(&self, previous: bool) -> Option<Retained<NSArray>> {
+        self.resolve_with_context(|node, _, context| {
+            let (prev, next) = splitter_neighbors(node);
+            let target = if previous { prev } else { next }?;
+            let platform_nodes = [context.get_or_create_platform_node(target)];
+            Some(retained_array(&platform_nodes))
+        })
+        .flatten()
+    }
+}
+
+fn axis_span(node: &NodeRef<'_>, vertical_splitter: bool) -> Option<(f64, f64)> {
+    let b = node.bounding_box()?;
+    let (lo, hi) = if vertical_splitter { (b.x0, b.x1) } else { (b.y0, b.y1) };
+    (lo.is_finite() && hi.is_finite()).then_some((lo.min(hi), lo.max(hi)))
+}
+
+/// Resolves the panes immediately before and after a `Role::Splitter` for AppKit's
+/// `accessibilityPreviousContents` / `accessibilityNextContents`.
+///
+/// Handles both sibling splitters (such as `SplitPane`, where the divider sits between two
+/// sibling panes) and edge-pinned splitters nested inside one pane's container (such as
+/// `SplitView`'s sidebar and inspector grips, including RTL layouts).
+fn splitter_neighbors(node: &NodeRef<'_>) -> (Option<NodeId>, Option<NodeId>) {
+    if node.role() != Role::Splitter {
+        return (None, None);
+    }
+    let Some(parent) = node.filtered_parent(&filter) else {
+        return (None, None);
+    };
+    let siblings: Vec<NodeRef<'_>> = parent.filtered_children(filter).collect();
+    let Some(pos) = siblings.iter().position(|c| c.id() == node.id()) else {
+        return (None, None);
+    };
+    let vertical = node.orientation() == Some(Orientation::Vertical);
+    let prev_sib = siblings[..pos].iter().rev().find(|c| c.role() != Role::Splitter).copied();
+    let next_sib = siblings[pos + 1..].iter().find(|c| c.role() != Role::Splitter).copied();
+    if let (Some(prev), Some(next)) = (prev_sib, next_sib) {
+        if let (Some((p0, p1)), Some((n0, n1))) =
+            (axis_span(&prev, vertical), axis_span(&next, vertical))
+            && (p0 + p1) > (n0 + n1)
+        {
+            return (Some(next.id()), Some(prev.id()));
+        }
+        return (Some(prev.id()), Some(next.id()));
+    }
+    // Edge-pinned grip inside a pane slot (e.g. `SplitView` sidebar/inspector): pair the pane's
+    // inner content with the adjacent sibling of `parent` on the grip's pinned side.
+    let inner = prev_sib.or(next_sib).map(|c| c.id());
+    let Some(grandparent) = parent.filtered_parent(&filter) else {
+        return (prev_sib.map(|c| c.id()), next_sib.map(|c| c.id()));
+    };
+    let gp_children: Vec<NodeRef<'_>> = grandparent.filtered_children(filter).collect();
+    let Some(p_pos) = gp_children.iter().position(|c| c.id() == parent.id()) else {
+        return (prev_sib.map(|c| c.id()), next_sib.map(|c| c.id()));
+    };
+    let parent_span = axis_span(&parent, vertical);
+    let on_max_edge = match (axis_span(node, vertical), parent_span) {
+        (Some((g0, g1)), Some((p0, p1))) => (g0 + g1) >= (p0 + p1),
+        _ => prev_sib.is_some(),
+    };
+    let outer = if let Some((p0, p1)) = parent_span {
+        let p_mid = 0.5 * (p0 + p1);
+        let candidates = gp_children
+            .iter()
+            .filter(|c| c.id() != parent.id() && c.role() != Role::Splitter)
+            .filter_map(|c| axis_span(c, vertical).map(|(lo, hi)| (c.id(), lo, hi)));
+        if on_max_edge {
+            candidates
+                .filter(|&(_, lo, hi)| 0.5 * (lo + hi) > p_mid)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _, _)| id)
+        } else {
+            candidates
+                .filter(|&(_, lo, hi)| 0.5 * (lo + hi) < p_mid)
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .map(|(id, _, _)| id)
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        if on_max_edge {
+            gp_children[p_pos + 1..].iter().find(|c| c.role() != Role::Splitter).map(|c| c.id())
+        } else {
+            gp_children[..p_pos].iter().rev().find(|c| c.role() != Role::Splitter).map(|c| c.id())
+        }
+    });
+    if on_max_edge { (inner, outer) } else { (outer, inner) }
+}
+
+#[cfg(test)]
+mod splitter_tests {
+    use super::splitter_neighbors;
+    use crate::{
+        A11yTree, Node, NodeId, Orientation, Rect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind,
+    };
+
+    fn pane(role: Role, label: &str, bounds: Rect) -> Node {
+        let mut n = Node::new(role);
+        n.set_label(label);
+        n.set_bounds(bounds);
+        n
+    }
+
+    fn splitter(orientation: Orientation, bounds: Rect) -> Node {
+        let mut n = Node::new(Role::Splitter);
+        n.set_orientation(orientation);
+        n.set_bounds(bounds);
+        n
+    }
+
+    fn make_tree(nodes: Vec<(NodeId, Node)>) -> A11yTree {
+        A11yTree::new(
+            TreeUpdate {
+                nodes,
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+                kind: UpdateKind::Full,
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn sibling_splitter_returns_adjacent_panes_in_visual_order() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+        let tree = make_tree(vec![
+            (NodeId(0), root),
+            (NodeId(1), pane(Role::Region, "First", Rect::new(300.0, 0.0, 600.0, 400.0))),
+            (NodeId(2), splitter(Orientation::Vertical, Rect::new(294.0, 0.0, 300.0, 400.0))),
+            (NodeId(3), pane(Role::Main, "Second", Rect::new(0.0, 0.0, 294.0, 400.0))),
+        ]);
+        let grip = tree.node_by_id(NodeId(2)).expect("splitter");
+        assert_eq!(splitter_neighbors(&grip), (Some(NodeId(3)), Some(NodeId(1))));
+    }
+
+    #[test]
+    fn edge_pinned_split_view_grips_resolve_sidebar_and_inspector_neighbors() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(4), NodeId(5)]);
+
+        let mut sidebar = pane(Role::Region, "Sidebar", Rect::new(0.0, 0.0, 240.0, 600.0));
+        sidebar.set_children(vec![NodeId(2), NodeId(3)]);
+
+        let mut inspector = pane(Role::Region, "Inspector", Rect::new(800.0, 0.0, 1040.0, 600.0));
+        inspector.set_children(vec![NodeId(6), NodeId(7)]);
+
+        let tree = make_tree(vec![
+            (NodeId(0), root),
+            (NodeId(1), sidebar),
+            (NodeId(2), pane(Role::Group, "Sidebar content", Rect::new(0.0, 0.0, 240.0, 600.0))),
+            (NodeId(3), splitter(Orientation::Vertical, Rect::new(234.0, 0.0, 240.0, 600.0))),
+            (NodeId(4), pane(Role::Main, "Main", Rect::new(240.0, 0.0, 800.0, 600.0))),
+            (NodeId(5), inspector),
+            (NodeId(6), pane(Role::Group, "Inspector content", Rect::new(800.0, 0.0, 1040.0, 600.0))),
+            (NodeId(7), splitter(Orientation::Vertical, Rect::new(800.0, 0.0, 806.0, 600.0))),
+        ]);
+        let sidebar_grip = tree.node_by_id(NodeId(3)).expect("sidebar grip");
+        assert_eq!(splitter_neighbors(&sidebar_grip), (Some(NodeId(2)), Some(NodeId(4))));
+
+        let inspector_grip = tree.node_by_id(NodeId(7)).expect("inspector grip");
+        assert_eq!(splitter_neighbors(&inspector_grip), (Some(NodeId(4)), Some(NodeId(6))));
     }
 }

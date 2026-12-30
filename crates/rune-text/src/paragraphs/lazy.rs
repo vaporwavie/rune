@@ -7,6 +7,8 @@ use super::*;
 
 mod ascii;
 #[cfg(test)]
+mod ascii_ligature_tests;
+#[cfg(test)]
 mod ascii_tests;
 mod content;
 mod evict;
@@ -14,7 +16,7 @@ mod fallback;
 mod fixed_wrap;
 mod fixed_wrap_bounds;
 mod latin1;
-mod row_bound;
+mod row_bound; mod span_cells;
 mod split;
 pub(super) use split::split_waiting_run_in_layout;
 mod wrap_cache;
@@ -296,10 +298,10 @@ impl TextSystem {
             h.finish()
         };
         if let Some(m) = self.ascii.get(&key) { return m.clone(); }
-        let sample: String = (0x21u8..0x7f).flat_map(|b| [b as char, ' ']).collect();
+        const SAMPLE_ASCII: &str = "! \" # $ % & ' ( ) * + , - . / 0 1 2 3 4 5 6 7 8 9 : ; < = > ? @ A B C D E F G H I J K L M N O P Q R S T U V W X Y Z [ \\ ] ^ _ ` a b c d e f g h i j k l m n o p q r s t u v w x y z { | } ~ ";
         let base_in = TextInput { wrap_anywhere, element_features, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain("", &[], style) };
         self.engine_scratch.shaper.clear_last_ascii_table();
-        let l = self.layout_input(&TextInput { content: &sample, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
+        let l = self.layout_input(&TextInput { content: SAMPLE_ASCII, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
         let raw_table = self.engine_scratch.shaper.take_last_ascii_table()
             .filter(|(_, px_scale)| px_scale.is_finite() && *px_scale > 0.0);
         let sample_features: Option<Box<[rune_font::Feature]>> = raw_table
@@ -314,12 +316,12 @@ impl TextSystem {
             let empty_line_height = empty
                 .get(0)
                 .map_or_else(|| style.line_px() * scale, |ln| ln.metrics().line_height);
-            let box_bounds = [m.block_min_coord, m.block_max_coord];
+            let (box_bounds, extents) = ([m.block_min_coord, m.block_max_coord], [m.ascent, m.descent]);
             let caret_bounds = [m.block_min_coord.min(m.content_block_min_coord), m.block_max_coord.max(m.content_block_max_coord)];
             let mut runs = line.runs();
             let run = runs.next().filter(|_| runs.next().is_none())?;
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-            let is_platform_face = crate::fonts::platform_face::is_blob(run.font().blob.id());
+            let is_platform_face = crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is_blob(run.font().blob.id());
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
             let is_platform_face = false;
             let fast_table = raw_table.as_ref().map(|(table, _)| std::sync::Arc::clone(table));
@@ -336,7 +338,7 @@ impl TextSystem {
                     let sm = l.shaped.span_metrics.first()?;
                     AsciiShapePlan::new(table, px_scale, sm.letter_spacing, sm.word_spacing, face)
                 });
-            let (mut advance, mut plan_ok, mut seen, sb) = ([f32::NAN; 95], plan.is_some(), 0usize, sample.as_bytes());
+            let (mut advance, mut plan_ok, mut seen, sb) = ([f32::NAN; 95], plan.is_some(), 0usize, SAMPLE_ASCII.as_bytes());
             for cluster in run.clusters() {
                 let r = cluster.text_range();
                 let b = *sb.get(r.start)?;
@@ -395,22 +397,16 @@ impl TextSystem {
                 } else {
                     AsciiFastBreak::Ineligible
                 };
+                let ltr_substitutions_keep_advances = fixed_pitch
+                    && matches!(fast_break, AsciiFastBreak::Guarded(_))
+                    && plan.as_ref().is_some_and(AsciiShapePlan::substitutions_keep_advances);
                 let shape_plan = plan.filter(|p| (!fixed_pitch || kern.is_some()) && p.all_advances_positive());
                 Rc::new(AsciiLine {
-                    advance,
-                    widest,
-                    height: l.height(),
-                    line_height,
-                    over,
-                    empty_line_height,
-                    box_bounds,
-                    caret_bounds,
-                    kern,
-                    shape_plan,
-                    fast_break,
-                    fixed_pitch,
+                    advance, widest, height: l.height(), line_height, over, empty_line_height,
+                    box_bounds, caret_bounds, kern, shape_plan, fast_break, fixed_pitch,
                     all_positive: narrowest > 0.0,
                     has_letter_spacing: l.shaped.span_metrics.first().is_some_and(|sm| sm.letter_spacing != 0.0),
+                    ltr_substitutions_keep_advances, extents, span_cells: Default::default(),
                     empty,
                 })
             })
@@ -615,7 +611,8 @@ impl TextSystem {
         let (mut moved, mut shaped_any, mut split_any, mut all_single_line) = (false, false, false, true);
         let mut unclean_added = 0u32;
         let can_mark_clean = !meta.has_widgets && meta.text_indent == 0.0 && meta.line_layouts.is_empty() && self.font_state.script_fallbacks.is_empty() && !self.has_measurer();
-        let can_share_fill = !meta.has_widgets && meta.hanging_indent.is_none() && !lazy.byte_order;
+        // A row's own leading whitespace sets its hanging indent, so equal rows still lay out alike.
+        let can_share_fill = !meta.has_widgets && matches!(meta.hanging_indent, HangingIndent::None | HangingIndent::LeadingWhitespace { .. }) && !lazy.byte_order;
         let can_share_wrapped = can_share_fill && prev_exact_int_y && lazy.ascii.height.is_finite() && lazy.ascii.height.fract() == 0.0 && meta.max_width.is_some_and(|w| w.is_finite() && w > 0.0);
         let mut reuse_slots: [Option<FillReuseSlot>; 4] = [const { None }; 4];
         let mut spans_scratch: Vec<Span> = Vec::new();
@@ -626,7 +623,7 @@ impl TextSystem {
                 split_any = true;
                 let old_para_len = paragraphs.len();
                 let old_widths = paragraphs[k].widths;
-                let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.font_state.family_features_hash, meta.lazy_unique);
+                let lines = split::split_run(lazy, meta.max_width, meta.align, meta.hanging_indent, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.font_state.family_features_hash, meta.lazy_unique);
                 let added = lines.len();
                 debug_assert!(added >= 1);
                 update_top2_for_replace(&mut w_top2, old_widths[0], lines.iter().map(|q| q.widths[0]));
@@ -784,7 +781,7 @@ impl TextSystem {
                     let para_indent = if k == 0 { meta.text_indent } else { 0.0 };
                     let words = lazy.content.slice(ps..pe);
                     let para_ll = meta.line_layouts.get(k).map_or(&[][..], std::slice::from_ref);
-                    line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &words, &[], crate::CodeBlockLayout::DEFAULT, para_indent, meta.hanging_indent, para_ll, lazy.style.size, lazy.scale, meta.max_width, lazy.wrap_anywhere, meta.align, f64::from(want_frac), &[]);
+                    line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &words, &[], crate::CodeBlockLayout::DEFAULT, para_indent, meta.hanging_indent, para_ll, lazy.style.size, lazy.scale, meta.max_width, lazy.wrap_anywhere, false, meta.align, f64::from(want_frac), &[]);
                     let new_id = crate::layout::id::stamp(&p.layout);
                     if let Some(old_id) = old_id { self.rebind_incremental_layout_id(old_id, new_id); }
                     (p.height, p.widths) = (p.layout.height(), [p.layout.width(), p.layout.full_width()]);

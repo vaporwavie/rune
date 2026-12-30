@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use super::*;
 use crate::el::{El, col, el, icon, row, text};
-use crate::render::KIND_LAYER;
 use crate::{Align, Color, Cx, Env, Live, LiveText, Runtime, ScrollFade, ScrollSpec, Side, Spring, TextStyle, Tween};
 
 static FAST_ARC: crate::Icon = crate::Icon {
@@ -52,7 +51,7 @@ fn loop_step_patches_opacity_track_isolated_layer_bit_exact() {
     let tween = rune_motion::Curve::tween(0.4, rune_motion::Easing::LINEAR);
     checked.update(|op, tx| { *op = 1.0; tx.motion_curve(tween); });
     checked.frame(DT);
-    assert!(checked.instances.iter().any(|q| q.params[1] == KIND_LAYER), "mid-fade multi-child panel must isolate");
+    assert!(checked.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)), "mid-fade multi-child panel must isolate");
 
     let mut checked_hits = 0usize;
     let mut refused_at_settle = false;
@@ -94,7 +93,7 @@ fn loop_step_patches_opacity_track_isolated_layer_bit_exact() {
         assert_instances_byte_eq(&fast, &ref_rt, &format!("layer track step={step}"));
     }
     assert!(fast_steps >= 15, "expected real loop_step hits, got {fast_steps}");
-    assert!(!fast.instances.iter().any(|q| q.params[1] == KIND_LAYER), "settled frame must drop KIND_LAYER");
+    assert!(!fast.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)), "settled frame must drop KIND_LAYER");
 }
 
 #[test]
@@ -462,7 +461,7 @@ fn loop_step_refuses_unsupported_tracks_raised_children_live_and_scroll_guards()
 }
 
 #[test]
-fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_overlays() {
+fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_overlays() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 120.0;
     fn build_view(lifted: bool) -> El {
         let sidebar = col().key("sidebar").size(220.0, 340.0).scroll(ScrollSpec { stick_bottom: false }).child(
@@ -581,7 +580,7 @@ fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_ove
             ref_sticky.frame(DT);
             assert_instances_byte_eq(&sticky_rt, &ref_sticky, &format!("sticky sidebar lifted={lifted} step={step}"));
         }
-        let hdr_idx = sticky_rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+        let hdr_idx = sticky_rt.core().tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
         assert!(sticky_rt.paint.drawn[hdr_idx][1].abs() < 0.5, "lifted={lifted}: sticky header must stay pinned at top, got y={}", sticky_rt.paint.drawn[hdr_idx][1]);
     }
 }
@@ -613,7 +612,7 @@ fn loop_step_scroll_disqualifies_viewport_owning_external_above_anchor_or_bounda
         ref_rt.set_system_reduced_motion(false);
         rt.frame(0.0);
         ref_rt.frame(0.0);
-        let pop_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("pop")).unwrap();
+        let pop_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("pop")).unwrap();
         let pop_y_before = rt.paint.drawn[pop_idx][1];
         rt.update(|_, tx| tx.scroll_to("vp", 0.0, 40.0));
         ref_rt.update(|_, tx| tx.scroll_to("vp", 0.0, 40.0));
@@ -709,6 +708,7 @@ fn loop_step_scroll_disqualifies_viewport_owning_external_above_anchor_or_bounda
 
 #[test]
 fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 60.0;
 
     fn view(tick: &u32, _: &mut Cx<u32>) -> El {
@@ -919,7 +919,7 @@ fn loop_step_patches_cached_live_offset_strips_and_preserves_wakes() {
     arm_manual(&mut fast); ref_rt.set_system_reduced_motion(false);
     fast.frame(0.0); mark_caches_resident(&mut fast); fast.core_mut().frame.test_clock_mut().unwrap().step(); fast.frame(DT);
     ref_rt.frame(0.0); mark_caches_resident(&mut ref_rt); ref_rt.core_mut().set_loop_check_clock(fast.clock); ref_rt.frame(DT);
-    let n = fast.tree.nodes.len();
+    let n = fast.tree.live_len();
     let seen0: Vec<bool> = (0..n).map(|i| fast.paint.seen[i]).collect();
     let (mut fast_hits, mut max_patched, mut saw_seen_flip, mut fell_back) = (0, 0, false, false);
     for step in 0..30 {

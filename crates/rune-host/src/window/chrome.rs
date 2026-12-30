@@ -104,7 +104,7 @@ fn place_chrome_for(window: &Window, chrome: Chrome, state: full_screen::State) 
     let borderless = false;
     let caption = caption(w, resolved, borderless, wm);
     let scale = w.window.scale_factor() as f32;
-    let height = resolved.filter(|_| custom_frame(w)).map_or(0.0, |t| t.height());
+    let height = resolved.filter(|_| custom_frame(w, borderless, wm.decoration_mode)).map_or(0.0, |t| t.height());
     // A system headerbar sits above the app's view, so the app's content needs zero chrome insets.
     let buttons = caption.filter(|c| !c.system_bar).map_or(0.0, |c| c.width(scale));
     // The traffic lights' room is on the right in a right-to-left app on macOS, as the caption
@@ -121,7 +121,14 @@ fn place_chrome_for(window: &Window, chrome: Chrome, state: full_screen::State) 
     rt.set_full_screen(full_screen);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        let edges = server_resize_edges(w, wm.decoration_mode, policy, borderless, w.native.own_frame || caption.is_some());
+        let own_frame = linux_uses_own_frame(
+            w.native.own_frame,
+            w.native.forced_native_frame,
+            is_wayland_window(&w.window),
+            borderless,
+            wm.decoration_mode,
+        );
+        let edges = server_resize_edges(w, wm.decoration_mode, policy, borderless, own_frame || caption.is_some());
         rt.set_server_resize_edges(edges);
     }
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -160,18 +167,49 @@ fn lights_right(w: &Win) -> bool {
     { let _ = w; false }
 }
 
+/// Whether a Linux/BSD window mounts Rune's own frame (`ChromeInsets` height and caption):
+/// always `false` for borderless windows, otherwise follows creation-time `own_frame` plus the
+/// Wayland fallback when the compositor confirms `DecorationMode::Client`.
+#[cfg_attr(
+    not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[doc(hidden)] pub const fn linux_uses_own_frame(
+    own_frame: bool,
+    forced_native: bool,
+    is_wayland: bool,
+    borderless: bool,
+    decoration_mode: crate::DecorationMode,
+) -> bool {
+    !borderless
+        && crate::titlebar::linux::effective_own_frame(
+            own_frame,
+            forced_native,
+            is_wayland,
+            decoration_mode,
+        )
+}
+
 /// Whether Rune replaced the native title bar: macOS draws the app's titlebar under its
-/// transparent one; Windows has the custom frame, and Linux draws Rune's own frame per window
-/// when `titlebar::linux::choose` opted into it at creation.
-fn custom_frame(w: &Win) -> bool {
+/// transparent one; Windows has the custom frame, and Linux draws Rune's own frame when
+/// `titlebar::linux::choose_frame` opted into it or Wayland negotiated `DecorationMode::Client`.
+fn custom_frame(w: &Win, borderless: bool, decoration_mode: crate::DecorationMode) -> bool {
     #[cfg(target_os = "windows")]
-    { w.native.frame.is_some() }
+    { let _ = (borderless, decoration_mode); w.native.frame.is_some() }
     #[cfg(target_os = "macos")]
-    { let _ = w; true }
+    { let _ = (w, borderless, decoration_mode); true }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    { w.native.own_frame }
+    {
+        linux_uses_own_frame(
+            w.native.own_frame,
+            w.native.forced_native_frame,
+            is_wayland_window(&w.window),
+            borderless,
+            decoration_mode,
+        )
+    }
     #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
-    { let _ = w; false }
+    { let _ = (w, borderless, decoration_mode); false }
 }
 
 /// Builds a Linux own-frame caption from the window's titlebar, desktop button layout, live
@@ -254,7 +292,14 @@ fn custom_frame(w: &Win) -> bool {
     // for default SSD-less Wayland windows (never on borderless windows).
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        if !w.native.own_frame || borderless {
+        let wayland = is_wayland_window(&w.window);
+        if !linux_uses_own_frame(
+            w.native.own_frame,
+            w.native.forced_native_frame,
+            wayland,
+            borderless,
+            wm.decoration_mode,
+        ) {
             return None;
         }
         #[cfg(all(target_os = "linux", not(feature = "dbus")))]
@@ -270,9 +315,12 @@ fn custom_frame(w: &Win) -> bool {
             Some(t) => linux_caption(t, layout, maximized, full_screen, resizable, wm),
             None => linux_system_caption(layout, maximized, full_screen, resizable, wm),
         };
+        if caption.system_bar {
+            caption.focused = w.window.has_focus();
+        }
         let tiled = wm.tiled_edges.unwrap_or_default();
-        let csd_alpha = is_wayland_window(&w.window)
-            && w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque;
+        let csd_alpha = wayland
+            && crate::window::surface::corners::surface_has_csd_alpha(w.config.alpha_mode);
         caption.csd_radius = crate::titlebar::linux::system_csd_corner_radius(
             csd_alpha,
             maximized,
@@ -380,8 +428,18 @@ fn custom_frame(w: &Win) -> bool {
 /// `App::full_screen`): maximized first, so leaving full screen returns to it.
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub fn open_as(window: &Window, open_as: crate::windows::OpenAs) {
+    open_as_on(window, open_as, None);
+}
+
+/// Like [`open_as`], targeting `monitor` when entering borderless full screen.
+#[cfg(target_os = "windows")]
+#[doc(hidden)] pub fn open_as_on(
+    window: &Window,
+    open_as: crate::windows::OpenAs,
+    monitor: Option<winit::monitor::MonitorHandle>,
+) {
     if open_as.maximizes() { window.set_maximized(true); }
-    if open_as.full_screens() { window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None))); }
+    if open_as.full_screens() { window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor))); }
 }
 
 /// Sets the window's full-screen state (`true` for borderless full screen over its display,
@@ -390,6 +448,14 @@ fn custom_frame(w: &Win) -> bool {
     #[cfg(target_os = "macos")]
     if crate::platform::macos::is_panel(window) { return; }
     window.set_fullscreen(full_screen.then_some(winit::window::Fullscreen::Borderless(None)));
+}
+
+/// Enters borderless full screen on `monitor` (or the current/compositor-chosen display when
+/// `None`). Adopted macOS panels ignore it.
+#[doc(hidden)] pub fn set_full_screen_on(window: &Window, monitor: Option<winit::monitor::MonitorHandle>) {
+    #[cfg(target_os = "macos")]
+    if crate::platform::macos::is_panel(window) { return; }
+    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
 }
 
 /// The window menu, where a custom titlebar (at `at`, the click's point in window points, else

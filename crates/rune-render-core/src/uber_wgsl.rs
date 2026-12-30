@@ -1,7 +1,8 @@
 //! Embedded WGSL shader sources and precomputed BLAKE3 hashes (`uber_wgsl_gen.rs.inc`).
 //!
 //! Each shader file is embedded once (LF-normalized `src/shaders/*.wgsl` via `include_str!` on
-//! native; comment- and whitespace-stripped literals on `wasm32`; pre-hashed `"b3:<64-hex>"`
+//! native; token-exact minified literals on `wasm32` (with the shared `SPATIAL_PREAMBLE`
+//! deduplicated across `SHADER` and the clip-assembled glyph shaders); pre-hashed `"b3:<64-hex>"`
 //! sentinels on WGSL-compiler-free direct native builds). Classic and Windfoil uber sources are
 //! assembled on demand and cached in a `OnceLock` so `clip.wgsl` and `shader.wgsl` are never
 //! duplicated in `.rodata`.
@@ -15,7 +16,7 @@
 //! `fx_wgsl_gen_tests::checked_in_fx_tree_has_zero_stale_shaders_and_archives_are_fresh`.
 //!
 //! FX WGSL shader constants, helpers, and FX DXBC metadata (`5` FX `.wgsl` files and `33` FX
-//! `.dxbc` stage files) live in `fx_wgsl_gen.rs.inc` via the sibling `fx_wgsl.rs` module
+//! stage keys into `effects_dx12.dxbc`) live in `fx_wgsl_gen.rs.inc` via the sibling `fx_wgsl.rs` module
 //! (mounted below and re-exported transparently until `rune-render-fx` splits into its own crate).
 
 #![cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
@@ -82,12 +83,32 @@ macro_rules! lean_native_select {
 #[doc(hidden)]
 pub use crate::lean_native_select;
 
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const PINNED_OFF_WASM: &str = "const PINNED_KIND:f32=-1.0;";
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const FS_ENTRY_WASM: &str = "@fragment fn fs(i:Out)->@location(0)vec4<f32>{";
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const SUBPIXEL_OFF_WASM: &str = "const OUTLINE_SUBPIXEL:bool=false;";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PINNED_OFF: &str = crate::shader_consts::PINNED_KIND_OFF_DECL;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const PINNED_OFF: &str = PINNED_OFF_WASM;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FS_ENTRY: &str = crate::shader_consts::FS_ENTRY_DECL;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const FS_ENTRY: &str = FS_ENTRY_WASM;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SUBPIXEL_OFF: &str = crate::shader_consts::OUTLINE_SUBPIXEL_OFF_DECL;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const SUBPIXEL_OFF: &str = SUBPIXEL_OFF_WASM;
+
 #[cfg(any(feature = "uber-shaders", test))]
 include!("uber_wgsl_gen.rs.inc");
 
 #[cfg(not(any(feature = "uber-shaders", test)))]
 mod flat_core_stub {
-    #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "metal-backend")))]
+    #[cfg(all(target_os = "macos", feature = "metal-backend"))]
     const EMPTY_BYTES: &[u8] = &[];
 
     macro_rules! empty_strs {
@@ -99,7 +120,7 @@ mod flat_core_stub {
     #[cfg(target_os = "windows")]
     macro_rules! empty_dxbc_pairs {
         ($($name:ident),* $(,)?) => {
-            $(pub(crate) const $name: [&[u8]; 2] = [EMPTY_BYTES; 2];)*
+            $(pub(crate) const $name: [&str; 2] = [""; 2];)*
         };
     }
 
@@ -115,70 +136,50 @@ mod flat_core_stub {
     );
 
     pub(crate) const RECT_FAST: &str = lean_native_select!(
-        lean => "b3:591be0db217dfe18a0ef550ffd96ac60d251fa4202b8ab960d8d5046d11a3875",
+        lean => "b3:79147f988c72afb4dcbc0e49de2872baa44b913e9c928165398ec5509cc24465",
         full => include_str!("shaders/rect_fast.wgsl"),
     );
 
     pub(crate) const GLYPH_COMPACT_UNFADED: &str = lean_native_select!(
-        lean => "b3:974b1b252772c7c72398eb3559b45e686163064b178cfa2768a913a261224f00",
+        lean => "b3:a489e435363cf745a1a58b57501fb7971367023261e4af170df150154ae7f676",
         full => include_str!("shaders/glyph_compact_unfaded.wgsl"),
     );
 
     #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-    pub(crate) const UBER_NATIVE_METALLIB_BYTES: &[u8] = EMPTY_BYTES;
-    #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-    pub(crate) const UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = EMPTY_BYTES;
+    pub(crate) static UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = EMPTY_BYTES;
 
     #[cfg(target_os = "windows")]
     pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [""; 7];
     #[cfg(target_os = "windows")]
     pub(crate) const PINNED_WGSL_BLAKE3: [&str; 7] = [""; 7];
     #[cfg(target_os = "windows")]
-    pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = EMPTY_BYTES;
-
-    #[cfg(target_os = "windows")]
     empty_dxbc_pairs!(
-        ALPHA_DXBC_BYTES,
-        GLYPH_COMPACT_DXBC_BYTES,
-        GLYPH_COMPACT_LCD_DXBC_BYTES,
-        GLYPH_COMPACT_LCD_UNFADED_DXBC_BYTES,
-        GLYPH_COMPACT_UNFADED_DXBC_BYTES,
-        GLYPH_LCD_ATLAS_DXBC_BYTES,
-        IMAGE_FAST_DXBC_BYTES,
-        RECT_FAST_DXBC_BYTES,
-        RECT_OPAQUE_DXBC_BYTES,
+        ALPHA_DXBC_KEYS,
+        GLYPH_COMPACT_DXBC_KEYS,
+        GLYPH_COMPACT_LCD_DXBC_KEYS,
+        GLYPH_COMPACT_LCD_GRAY_DXBC_KEYS,
+        GLYPH_COMPACT_LCD_UNFADED_DXBC_KEYS,
+        GLYPH_COMPACT_UNFADED_DXBC_KEYS,
+        GLYPH_LCD_ATLAS_DXBC_KEYS,
+        IMAGE_FAST_DXBC_KEYS,
+        RECT_FAST_DXBC_KEYS,
+        RECT_OPAQUE_DXBC_KEYS,
     );
 
     #[cfg(target_os = "windows")]
     empty_strs!(
-        GLYPH_COMPACT_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_UNFADED_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_UNFADED_VS_BLAKE3,
         GLYPH_COMPACT_LCD_UNFADED_WGSL_BLAKE3,
-        GLYPH_COMPACT_LCD_VS_BLAKE3,
         GLYPH_COMPACT_LCD_WGSL_BLAKE3,
-        GLYPH_COMPACT_UNFADED_FS_BLAKE3,
-        GLYPH_COMPACT_UNFADED_VS_BLAKE3,
         GLYPH_COMPACT_UNFADED_WGSL_BLAKE3,
-        GLYPH_COMPACT_VS_BLAKE3,
         GLYPH_COMPACT_WGSL_BLAKE3,
-        GLYPH_LCD_ATLAS_FS_BLAKE3,
-        GLYPH_LCD_ATLAS_VS_BLAKE3,
         GLYPH_LCD_ATLAS_WGSL_BLAKE3,
-        IMAGE_FAST_FS_BLAKE3,
-        IMAGE_FAST_VS_BLAKE3,
         IMAGE_FAST_WGSL_BLAKE3,
-        RECT_FAST_FS_BLAKE3,
-        RECT_FAST_VS_BLAKE3,
         RECT_FAST_WGSL_BLAKE3,
-        RECT_OPAQUE_FS_BLAKE3,
-        RECT_OPAQUE_VS_BLAKE3,
         RECT_OPAQUE_WGSL_BLAKE3,
         UBER_DUAL_DXBC_FS_KEY,
         UBER_DUAL_DXBC_VS_KEY,
         UBER_DXBC_FS_KEY,
+        PINNED_RECT_DXBC_VS_KEY,
         UBER_DXBC_VS_KEY,
     );
 }
@@ -191,6 +192,9 @@ pub const CLASSIC_BLAKE3: &str = "";
 #[cfg(not(any(feature = "uber-shaders", test)))]
 #[doc(hidden)]
 pub const WINDFOIL_BLAKE3: &str = "";
+#[cfg(all(not(any(feature = "uber-shaders", test)), target_os = "macos", feature = "metal-backend"))]
+#[doc(hidden)]
+pub static UBER_NATIVE_METALLIB_BYTES: &[u8] = &[];
 
 /// Fast solid and circular-rounded `Kind::Rect` shader source (or `"b3:<hex>"` sentinel on
 /// WGSL-compiler-free native builds) used when `Uber::FlatCore` boots without `uber-shaders`.
@@ -307,7 +311,14 @@ pub fn classic() -> &'static str {
         lean => CLASSIC_B3,
         full => {
             static CLASSIC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            CLASSIC.get_or_init(|| [CLIP, "\n", SHADER].concat()).as_str()
+            CLASSIC
+                .get_or_init(|| {
+                    #[cfg(target_arch = "wasm32")]
+                    { [CLIP, "\n", SPATIAL_PREAMBLE, "\n", SHADER].concat() }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { [CLIP, "\n", SHADER].concat() }
+                })
+                .as_str()
         },
     )
 }
@@ -326,14 +337,11 @@ pub fn windfoil() -> &'static str {
             static WINDFOIL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             WINDFOIL
                 .get_or_init(|| {
-                    [
-                        CLIP,
-                        "\n",
-                        SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1).as_str(),
-                        "\n",
-                        OUTLINE,
-                    ]
-                    .concat()
+                    let body = SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1);
+                    #[cfg(target_arch = "wasm32")]
+                    { [CLIP, "\n", SPATIAL_PREAMBLE, "\n", body.as_str(), "\n", OUTLINE].concat() }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { [CLIP, "\n", body.as_str(), "\n", OUTLINE].concat() }
                 })
                 .as_str()
         },
@@ -390,7 +398,14 @@ pub fn glyph_compact() -> &'static str {
             lean => GLYPH_COMPACT,
             full => {
                 static COMPACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-                COMPACT.get_or_init(|| [CLIP, "\n", GLYPH_COMPACT].concat()).as_str()
+                COMPACT
+                    .get_or_init(|| {
+                        #[cfg(target_arch = "wasm32")]
+                        { [CLIP, "\n", SPATIAL_PREAMBLE, "\n", GLYPH_COMPACT].concat() }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        { [CLIP, "\n", GLYPH_COMPACT].concat() }
+                    })
+                    .as_str()
             },
         )
     }
@@ -414,7 +429,12 @@ pub fn glyph_compact_lcd() -> &'static str {
             full => {
                 static COMPACT_LCD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
                 COMPACT_LCD
-                    .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_COMPACT_LCD].concat())
+                    .get_or_init(|| {
+                        #[cfg(target_arch = "wasm32")]
+                        { ["enable dual_source_blending;\n", CLIP, "\n", SPATIAL_PREAMBLE, "\n", GLYPH_COMPACT_LCD].concat() }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        { ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_COMPACT_LCD].concat() }
+                    })
                     .as_str()
             },
         )
@@ -454,7 +474,12 @@ pub fn glyph_lcd_atlas() -> &'static str {
             full => {
                 static LCD_ATLAS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
                 LCD_ATLAS
-                    .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_LCD_ATLAS].concat())
+                    .get_or_init(|| {
+                        #[cfg(target_arch = "wasm32")]
+                        { ["enable dual_source_blending;\n", CLIP, "\n", SPATIAL_PREAMBLE, "\n", GLYPH_LCD_ATLAS].concat() }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        { ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_LCD_ATLAS].concat() }
+                    })
                     .as_str()
             },
         )
@@ -463,7 +488,7 @@ pub fn glyph_lcd_atlas() -> &'static str {
 
 /// Build-time digest covering only the Classic and Windfoil uber shaders so the startup-critical
 /// Vulkan uber pipeline cache (`vku-*.bin`) stays small and survives unrelated auxiliary shader edits.
-#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub fn vulkan_uber_shader_fingerprint() -> String {
     let mut h = rune_core::blake3::Hasher::new();
     #[cfg(not(any(feature = "uber-shaders", test)))]
@@ -479,7 +504,7 @@ pub fn vulkan_uber_shader_fingerprint() -> String {
 
 /// Build-time digest covering Rune's 14 non-uber built-in WGSL shaders so the auxiliary Vulkan
 /// pipeline cache (`vk-*.bin`) rotates automatically when any secondary or effect shader changes.
-#[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub fn vulkan_shader_fingerprint() -> String {
     let mut h = rune_core::blake3::Hasher::new();
     let mut feed = |part: &str| {
@@ -576,8 +601,8 @@ pub(crate) const fn env_flag_enabled(val: Option<&str>) -> bool {
 /// When `false` (normal builds), none of the compile-time FNV-1a-64 digest or ABI assertions in
 /// `uber_wgsl_gen.rs.inc`, `dxbc`, `metallib`, or `windfoil_metallib` execute.
 /// When `true`, compilation fails on every target if any of the 17 `src/shaders/*.wgsl` sources
-/// drifts from `uber_wgsl_gen.rs.inc`, on Windows if any of the 52 crate-local `.dxbc` blobs or
-/// ABI/freshness checks drifts, and on macOS (`metal-backend` / `wgpu-metal-fallback`) if the
+/// drifts from `uber_wgsl_gen.rs.inc`, on Windows if any DXBC ABI/freshness check drifts, and on
+/// macOS (`metal-backend` / `wgpu-metal-fallback`) if the
 /// `.metallib` archives or ABI/WGSL hashes drift.
 ///
 /// Sibling-crate archives (`rune-gpu`, `rune-fx`, `rune-light`, `rune-media`) are intentionally

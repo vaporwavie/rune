@@ -23,7 +23,7 @@ pub use link::AccessibilityLink;
 pub use hooks::A11yWalkStats;
 #[doc(hidden)]
 pub use hooks::{
-    A11yAct, A11yAuditOptions, A11yAuditRule, A11yIssue, A11yModalMask, A11yTreeSlot,
+    A11yAct, A11yAuditOptions, A11yAuditRule, A11yIssue, A11yModalMask, A11ySourceLocation, A11yTreeSlot,
     ANNOUNCER, Changes, DelegateAct, Line, QueuedActionFence, ROOT,
     SelectTextAct, SemanticActionFence, SemanticActionRejection, SemanticRevision, TOOLTIP,
     covered, element_id, link_id, split_id,
@@ -57,6 +57,14 @@ pub use host_bridge::*;
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct SemanticView<'a> {
     core: &'a RuntimeCore,
+}
+
+impl<'a> SemanticView<'a> {
+    /// Whether non-editable static selectable text emits child `Role::TextRun` nodes.
+    #[inline(always)]
+    #[doc(hidden)] pub fn a11y_expand_static_text_runs(self) -> bool {
+        self.core.host.a11y_expand_static_text_runs
+    }
 }
 
 /// Narrow mutable boundary over [`RuntimeCore`] for accessibility lifecycle, tree-cache updates,

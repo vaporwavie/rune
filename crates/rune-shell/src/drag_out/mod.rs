@@ -15,8 +15,8 @@ use std::sync::Arc;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use rune_transfer::drag_out::windows_promise;
 pub use rune_transfer::drag_out::{
-    DRAG_THRESHOLD, DragImage, DragItem, DragOperation, DragOperations, DragOutcome,
-    MAX_CUSTOM_DATA_BYTES, MAX_CUSTOM_DATA_ENTRIES, PromisedFile,
+    DRAG_THRESHOLD, DragDataError, DragImage, DragItem, DragOperation, DragOperations, DragOutcome,
+    LazyDragData, MAX_CUSTOM_DATA_BYTES, MAX_CUSTOM_DATA_ENTRIES, PromisedFile,
 };
 #[doc(hidden)] pub use rune_transfer::drag_out::DragOutStart;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -110,7 +110,7 @@ pub use rune_transfer::drag_out::{
             return;
         }
         let scale = window.scale_factor() as f32;
-        let offers = crate::platform::wayland::drag_source::mime::offers_from_item(&start.item);
+        let offers = crate::platform::wayland::drag_source::mime::session_offers_from_item(&start.item);
         let actions_mask =
             crate::platform::wayland::drag_source::mime::dnd_action_mask(start.item.operations());
         let has_viewporter = crate::platform::wayland::drop::has_viewporter(window);

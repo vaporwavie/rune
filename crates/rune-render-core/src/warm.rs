@@ -29,7 +29,7 @@ pub struct WarmRenderer {
     #[doc(hidden)]
     pub compact_glyph_draining: crate::draw::compact_glyph::WorkerDrain,
     #[doc(hidden)]
-    pub first_frame_submitted: std::sync::atomic::AtomicBool,
+    pub first_frame_submitted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "media")]
     #[doc(hidden)]
     pub surfaces_building: Option<Box<dyn crate::surface_hooks::SurfaceBuildingBackend>>,
@@ -56,6 +56,8 @@ pub struct WarmRenderer {
     pub bind_layout: rune_gpu::BindGroupLayout,
     #[doc(hidden)]
     pub globals: rune_staging::OwnedBuffer,
+    #[doc(hidden)]
+    pub spatial_buf: rune_staging::OwnedBuffer,
     #[doc(hidden)]
     pub atlas: rune_staging::OwnedTexture,
     #[doc(hidden)]
@@ -157,6 +159,7 @@ impl Renderer {
             bind_group,
             bind_layout,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd,
@@ -227,6 +230,7 @@ impl Renderer {
             bind_group,
             bind_layout,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd,
@@ -276,7 +280,6 @@ impl Renderer {
             max_texture_dim,
             clear_quad,
             damage,
-            pose: None,
             layer_encode_passes: std::sync::atomic::AtomicU64::new(0),
             gpu_timer: None,
             frame_draw_counters: crate::gpu_timer::FrameDrawCounters::new(),
@@ -302,11 +305,11 @@ impl Renderer {
         self.uploads.give_back_instances();
         self.uploads.give_back_rect();
         self.uploads.trim();
+        self.set_edr_headroom(1.0);
         self.image_batches.clear();
         self.count = 0;
         self.ground = None;
         self.effects.clear();
-        self.disarm_pose();
         self.release_gpu_timer();
         self.frame_draw_counters.reset();
         self.release_damage_retained();
@@ -348,6 +351,7 @@ impl Renderer {
             bind_group,
             bind_layout,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd,
@@ -397,7 +401,6 @@ impl Renderer {
             max_texture_dim,
             clear_quad,
             damage,
-            pose: _,
             layer_encode_passes: _,
             gpu_timer: _,
             frame_draw_counters: _,
@@ -419,6 +422,7 @@ impl Renderer {
             bind_group,
             bind_layout,
             globals,
+            spatial_buf,
             atlas,
             uber,
             lcd,

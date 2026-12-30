@@ -35,6 +35,7 @@ use crate::platform::wayland::drag_source::machine::{
     self as src_machine, DragId, Event as SrcEvent, FdId,
 };
 use crate::platform::wayland::drag_source::report_done;
+use crate::platform::wayland::drop::types::DropInterest;
 use crate::platform::wayland::drop::wire::overlay::{self as overlay_drop, OverlayRegistration};
 use crate::platform::wayland::pipe_write::unix::ActiveWriter;
 use crate::runtime::Waker;
@@ -60,6 +61,7 @@ pub struct LiveSource {
 #[doc(hidden)]
 pub struct DndState {
     reg: Option<OverlayRegistration>,
+    interest: DropInterest,
     drag_serial: DragSerial,
     source_state: src_machine::State,
     next_drag_id: DragId,
@@ -67,8 +69,8 @@ pub struct DndState {
     pending_fds: FxHashMap<FdId, OwnedFd>,
     pending_done: FxHashMap<DragId, Done>,
     sources: FxHashMap<DragId, LiveSource>,
-    writer_done_tx: mpsc::Sender<DragId>,
-    writer_done_rx: mpsc::Receiver<DragId>,
+    writer_done_tx: mpsc::Sender<(DragId, bool)>,
+    writer_done_rx: mpsc::Receiver<(DragId, bool)>,
     reply_pending: Arc<AtomicBool>,
     wake: Option<Waker>,
     needs_flush: bool,
@@ -80,6 +82,7 @@ impl Default for DndState {
         let (writer_done_tx, writer_done_rx) = mpsc::channel();
         Self {
             reg: None,
+            interest: DropInterest::NONE,
             drag_serial: DragSerial::default(),
             source_state: src_machine::State::Idle,
             next_drag_id: 1,
@@ -220,22 +223,41 @@ impl LayerSurface {
         self.state.dnd.set_wake(wake);
     }
 
+    /// Updates which incoming drop payload classes this layer surface inspects on the shared
+    /// Wayland `wl_data_device` controller, preserving the value across `set_input` cycles.
+    #[doc(hidden)]
+    pub fn set_drop_interest(&mut self, interest: DropInterest) {
+        if self.state.dnd.interest == interest {
+            return;
+        }
+        self.state.dnd.interest = interest;
+        if let Some(reg) = &self.state.dnd.reg {
+            overlay_drop::set_interest(reg, interest);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn drop_interest(&self) -> DropInterest {
+        self.state.dnd.interest
+    }
+
     /// Registers or unregisters this layer surface with the display's shared `wl_data_device`
     /// controller to match its input policy and live seat.
     #[doc(hidden)]
     pub fn sync_data_device(&mut self) {
         let surface_live = !self.state.readiness.closed() && !self.state.readiness.closing();
         let has_device = self.state.dnd.reg.is_some();
+        let has_seat = self.state.want_overlay_pointer && self.globals.bound_primary_seat().is_some();
         let has_manager = has_device
             || (surface_live
                 && !self.globals.is_dead()
-                && self.state.want_overlay_pointer
-                && self.seat.is_some()
+                && has_seat
                 && self.globals.has_data_device_manager());
         match dnd_machine::sync_data_device(
             has_device,
             self.state.want_overlay_pointer,
-            self.seat.is_some(),
+            has_seat,
             has_manager,
             surface_live,
         ) {
@@ -245,8 +267,9 @@ impl LayerSurface {
                 let surface = self.surface.id().protocol_id();
                 let wake = self.state.dnd.wake.clone();
                 let muted = self.state.dnd.mutes_drop_in();
+                let interest = self.state.dnd.interest;
                 if let Some(reg) =
-                    overlay_drop::register(self.globals.display, surface, wake, muted)
+                    overlay_drop::register(self.globals.display, surface, wake, muted, interest)
                 {
                     self.state.dnd.reg = Some(reg);
                 }
@@ -267,24 +290,7 @@ impl LayerSurface {
 
     pub(super) fn pump_dnd_inner(&mut self, deliver: bool) {
         self.state.dnd.reply_pending.store(false, Ordering::Release);
-        let mut reaped_writers = 0usize;
-        for _ in 0..64 {
-            let Ok(drag_id) = self.state.dnd.writer_done_rx.try_recv() else {
-                break;
-            };
-            reaped_writers += 1;
-            if let Some(live) = self.state.dnd.sources.get_mut(&drag_id) {
-                ActiveWriter::reap_done(&mut live.writers);
-            }
-            let effects = src_machine::step(
-                &mut self.state.dnd.source_state,
-                SrcEvent::WriterFinished { drag_id },
-            );
-            for effect in effects {
-                self.state.dnd.apply_source_effect(effect);
-            }
-            self.state.dnd.sync_muted();
-        }
+        let reaped_writers = self.state.dnd.pump_source_writers();
         if reaped_writers == 64 {
             self.state.dnd.reply_pending.store(true, Ordering::Release);
         }

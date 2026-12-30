@@ -3,8 +3,8 @@
 //! Two classes of Windows DX12 adapters exhibit blank frames, stale surfaces, or clipped/garbled
 //! top-left glyphs under partial-damage redraws, `IDXGISwapChain1::Present1` dirty rectangles
 //! (`pDirtyRects`), or mid-session DirectComposition handover:
-//! - Legacy Intel Haswell (Gen7.5) and pre-DCH WDDM 1.3–2.5 Intel DX12 drivers (`major < 26`,
-//!   including EOL `20.19.15.x` and `21.20.16.4550` on Windows 10), which drop or corrupt partial
+//! - Legacy Intel Haswell (Gen7.5) and pre-31 Intel DX12 drivers (`major < 31`, including EOL
+//!   `20.19.15.x`, `21.20.16.4550`, and WDDM 3.0 `30.0.101.x`), which drop, tear, or corrupt partial
 //!   updates on `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` swap chains.
 //! - Microsoft WARP software fallback (`DeviceType::Cpu` / `0x1414:0x008C`), commonly reached on
 //!   legacy non-D3D12 hardware (WDDM 1.x / Direct3D 10.1 GPUs), where both `Present1` partial
@@ -14,7 +14,7 @@
 //! `18362`/`18363`) under DX12 are forced to whole frames when the caller supplies the OS build via
 //! `whole_frames_reason_for_build`.
 //!
-//! Modern Windows 10 (build `>= 19_041`) / Windows 11 hardware adapters (Intel DCH driver `>= 26.*`
+//! Modern Windows 10 (build `>= 19_041`) / Windows 11 hardware adapters (Intel driver `>= 31.*`
 //! Skylake+/Iris Xe/Arc, AMD, and NVIDIA) and all non-DX12 backends return `None` /
 //! `DxgiFromVisual` with zero behavior change.
 
@@ -63,8 +63,9 @@ const WARP_VENDOR_ID: u32 = 0x1414;
 const WARP_DEVICE_ID: u32 = 0x008C;
 
 /// Lowest Intel Windows WDDM/DX12 driver major version allowed to use partial frames and DX12
-/// `Present1` `pDirtyRects` (`20.19`–`25.20` are pre-DCH WDDM 2.0–2.5; `26.20.100.x` is DCH).
-pub const MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR: u16 = 26;
+/// `Present1` `pDirtyRects` (matching the `31.x` baseline for sub-4-byte texture copies and D3D12
+/// placed suballocation; `1..31` drivers are forced to whole frames).
+pub const MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR: u16 = 31;
 
 /// Lowest Windows build number allowed to use partial frames and DX12 `Present1` `pDirtyRects`
 /// (Windows 10 2004 / 20H1 is `19_041`; 1903/1909 builds `18362`/`18363` are gated to whole frames).
@@ -118,8 +119,8 @@ pub fn dx12_driver_version(info: &crate::AdapterInfo) -> Option<[u16; 4]> {
     from_driver.or(from_info)
 }
 
-/// Whether `driver` names a legacy Intel Windows DX12 driver (`1 <= major < 26`, such as
-/// `20.19.15.5126`, `21.20.16.4550`, or `10.18.15.4248`).
+/// Whether `driver` names a legacy Intel Windows DX12 driver (`1 <= major < 31`, such as
+/// `20.19.15.5126`, `21.20.16.4550`, `30.0.101.1934`, or `10.18.15.4248`).
 ///
 /// Treats `"0.0.0.0"` (used by `wgpu-hal` when `CheckInterfaceSupport` fails) and unparseable
 /// strings as unknown (`false`) so modern Intel adapters never trip a false positive.
@@ -160,7 +161,7 @@ pub fn is_dx12_warp(info: &crate::AdapterInfo) -> bool {
 }
 
 /// Whether `info` describes a legacy Intel Windows DX12 adapter (Haswell Gen7.5 PCI device ID or
-/// Intel DX12 driver version `< 26.*`).
+/// Intel DX12 driver version `< 31.*`).
 pub fn is_legacy_intel_dx12(info: &crate::AdapterInfo) -> bool {
     info.backend == crate::Backend::Dx12
         && info.vendor == INTEL_VENDOR_ID
@@ -224,6 +225,39 @@ pub fn dx12_uses_cpu_glyph_atlas_fills(info: &crate::AdapterInfo) -> bool {
 /// drivers (pre-27 or Haswell) stay on the 1-group wide `128 B` `uber` pipeline.
 pub fn dx12_disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
     is_pre_27_or_haswell_intel_dx12(info)
+}
+
+/// Whether `info` disables the 2-group compact glyph pipeline on Linux Vulkan Qualcomm Adreno
+/// (Mesa Turnip) adapters for the given target OS (`is_linux`).
+///
+/// Mesa Turnip promotes the `4 KiB` (256 `vec4`) compact glyph style uniform buffer into the
+/// vertex shader constant file via early-preamble `ldc.k` writes reaching `c256` or beyond. Prior
+/// to Mesa MR !47044 (`QCTDD11168486_ep_ldc_k_sync`, targeting Mesa 27.0), switching the next draw
+/// to a vertex shader with a smaller constant length corrupts those constants and drops glyphs.
+///
+/// Scoped to `is_linux` so Android proprietary Adreno drivers (which share [`QUALCOMM_VENDOR_ID`])
+/// and non-Vulkan backends (such as Windows DX12 on Adreno X1) stay unaffected. Rune's native
+/// Vulkan backend does not yet populate Mesa's driver version in `AdapterInfo::driver_info`, so all
+/// Linux Vulkan Qualcomm adapters conservatively stay on the wide `128 B` glyph pipeline.
+pub fn vulkan_disables_compact_glyphs_for_target(
+    info: &crate::AdapterInfo,
+    is_linux: bool,
+) -> bool {
+    is_linux && info.backend == crate::Backend::Vulkan && info.vendor == QUALCOMM_VENDOR_ID
+}
+
+/// Whether `info` disables the 2-group compact glyph pipeline on Linux Vulkan Qualcomm Adreno
+/// (Mesa Turnip) adapters, delegating to [`vulkan_disables_compact_glyphs_for_target`] with
+/// `cfg!(target_os = "linux")`.
+pub fn vulkan_disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
+    vulkan_disables_compact_glyphs_for_target(info, cfg!(target_os = "linux"))
+}
+
+/// Whether `info` disables the 2-group `24 B` compact glyph pipeline due to a known driver quirk
+/// ([`dx12_disables_compact_glyphs`] or [`vulkan_disables_compact_glyphs`]), keeping glyphs on the
+/// wide `128 B` pipeline.
+pub fn disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
+    dx12_disables_compact_glyphs(info) || vulkan_disables_compact_glyphs(info)
 }
 
 /// Returns the static diagnostic reason when `(info, build)` requires whole-frame redraws and
@@ -471,6 +505,99 @@ pub fn outline_gliding_for_adapter_with(
 pub fn outline_gliding_for_adapter(info: &crate::AdapterInfo) -> bool {
     let env_val = rune_core::env::var(OUTLINE_GLIDE_ENV);
     outline_gliding_for_adapter_with(info, parse_outline_glide_override(env_val.as_deref()))
+}
+
+/// First macOS major version (macOS 13 Ventura, matching `LSMinimumSystemVersion = 13.0`) where
+/// Intel Metal GPUs are defensively routed to `CpuPainter` under `CpuFirst::Auto` when no healthy
+/// non-Intel Metal GPU is present.
+pub const MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR: u32 = 13;
+
+/// Whether a macOS Metal adapter should be deferred to `CpuPainter` under `CpuFirst::Auto`.
+///
+/// On `macOS >= 13` (covering macOS 13, 14, 15, and 26+), Intel Metal drivers (including
+/// `AppleIntelICLGraphicsMTLDriver 24.5.9` on `MacBookPro16,2`, macOS 15.8.4, macOS 26, and
+/// OCLP-patched Intel Macs) can fault inside `IGRenderClearEncoder::writePSState` during render
+/// command encoder setup (Refs `anomalyco/opencode#72889`). Intel Ice Lake (Iris Plus) and UHD 630
+/// report `MTLGPUFamily::Metal3`, so `has_metal3` does not exempt Intel GPUs here. Apple Silicon
+/// (`MTLGPUFamily::Apple1`), AMD Radeon GPUs, `macOS < 13`, and explicit `CpuFirst::Off` /
+/// `CpuFirst::Gpu` (`prefer-gpu`) / `WGPU_ADAPTER_NAME` overrides stay on Metal.
+pub fn should_prefer_cpu_for_macos_gpu(
+    macos_major: u32,
+    adapter_name: &str,
+    is_apple_silicon: bool,
+    has_metal3: bool,
+) -> bool {
+    let _ = has_metal3;
+    macos_major >= MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR
+        && !is_apple_silicon
+        && !has_ascii_word_ignore_case(adapter_name, "amd")
+        && !has_ascii_word_ignore_case(adapter_name, "radeon")
+        && has_ascii_word_ignore_case(adapter_name, "intel")
+}
+
+/// Environment variable selecting Rune's startup CPU-first mode (`0`/`off`, `only`, `auto`,
+/// `gpu`/`prefer-gpu`), mirrored here so `rune-gpu` follows `rune_host::CpuFirst::parse_env`
+/// without depending on `rune-host`.
+pub const CPU_FIRST_ENV: &str = "RUNE_CPU_FIRST";
+
+/// Parses whether an explicit [`CPU_FIRST_ENV`] (`RUNE_CPU_FIRST`) override defers Intel Metal
+/// GPUs on `macOS >= 13`.
+///
+/// Matches `rune_host::CpuFirst::parse_env` paired with `defers_intel_macos`:
+/// - `"auto"` returns `Some(true)`.
+/// - `"gpu"`, `"prefer-gpu"`, `"off"`, `"0"`, and `"only"` return `Some(false)`.
+/// - Unset, empty, or unrecognized values return `None`, leaving the caller's default (`true` for
+///   `CpuFirst::Auto`, `false` otherwise) in effect.
+pub fn parse_macos_intel_defer_override(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("gpu")
+        || trimmed.eq_ignore_ascii_case("prefer-gpu")
+        || trimmed.eq_ignore_ascii_case("only")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolves whether Intel Metal GPUs on `macOS >= 13` are deprioritized for `default_defer`
+/// (`true` only under `CpuFirst::Auto`) and an optional [`CPU_FIRST_ENV`] override (which wins
+/// when recognized). `macOS < 13` stays unchanged.
+pub fn defer_macos_intel_for(default_defer: bool, env_val: Option<&str>) -> bool {
+    parse_macos_intel_defer_override(env_val).unwrap_or(default_defer)
+}
+
+/// Picks the preferred Metal device index among `candidates` (`(unified_memory, deferred)`).
+///
+/// When `defer_intel` is `true` (resolved `CpuFirst::Auto`), keeps non-deferred GPUs ahead of
+/// Intel GPUs deferred on `macOS >= 13` (so dual-GPU Macs such as `MacBookPro16,1` choose AMD
+/// Radeon Pro instead of Intel UHD 630) while honoring `prefer_integrated` within each tier and
+/// falling back to deferred devices when none are healthy. When `defer_intel` is `false` (for
+/// example, explicit `CpuFirst::Gpu` / `RUNE_CPU_FIRST=gpu` / `prefer-gpu` or `CpuFirst::Off` /
+/// `RUNE_CPU_FIRST=off` / `0`), ignores `deferred` and honors `prefer_integrated` directly so
+/// dual-GPU low-power requests select Intel again.
+pub fn pick_preferred_macos_metal_index(
+    candidates: &[(bool, bool)],
+    prefer_integrated: bool,
+    defer_intel: bool,
+) -> Option<usize> {
+    if defer_intel {
+        if let Some(index) = candidates
+            .iter()
+            .position(|&(unified, deferred)| !deferred && unified == prefer_integrated)
+            .or_else(|| candidates.iter().position(|&(_, deferred)| !deferred))
+        {
+            return Some(index);
+        }
+    }
+    candidates
+        .iter()
+        .position(|&(unified, _)| unified == prefer_integrated)
+        .or_else(|| (!candidates.is_empty()).then_some(0))
 }
 
 #[cfg(test)]

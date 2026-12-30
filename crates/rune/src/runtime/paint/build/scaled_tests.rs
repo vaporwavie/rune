@@ -559,7 +559,6 @@ fn frame_draw_ui_at_scale_renders_3x_offscreen_and_1x_window_on_same_encoder() {
 
 #[test]
 fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
-    use crate::render::KIND_RECT;
     use crate::runtime::paint::PaintSlotExt as _;
     use crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind;
     use crate::{CaretStyle, Cycle, DotCycle, DotCycleDot, TextEdit, col, row, text_input};
@@ -679,7 +678,7 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
             .iter()
             .copied()
             .filter(|q| {
-                q.params[1] == KIND_RECT
+                q.kind() == Some(crate::render::Kind::Rect)
                     && q.rect[2] > 0.0
                     && q.rect[2] <= 5.0
                     && q.rect[3] > 0.0
@@ -845,4 +844,110 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
         instance_bytes(&dot_instances(&fresh)),
         "shifted kept dot instances must match a fresh repaint bit-for-bit"
     );
+}
+
+#[test]
+fn paint_at_scale_keeps_sticky_header_inside_anchored_overlay() {
+    fn scene(_: &(), _: &mut Cx<()>) -> El {
+        el().w_full()
+            .h_full()
+            .child(
+                el().key("anchor")
+                    .absolute(20.0, 300.0)
+                    .size(80.0, 20.0)
+                    .fill(Color { r: 0.2, g: 0.6, b: 0.3, a: 1.0 }),
+            )
+            .child(
+                crate::col()
+                    .key("pop")
+                    .anchored("anchor", crate::Side::Bottom, crate::Align::Start, 4.0)
+                    .size(200.0, 200.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(
+                        crate::col()
+                            .key("list")
+                            .w_full()
+                            .child(
+                                el().key("hdr-a")
+                                    .w_full()
+                                    .h(24.0)
+                                    .sticky_top(0.0)
+                                    .stuck_fade(0.0, 16.0)
+                                    .mark(11)
+                                    .fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+                                    .child(
+                                        el().key("lbl-a")
+                                            .size(60.0, 12.0)
+                                            .mark(12)
+                                            .fill(Color::WHITE),
+                                    ),
+                            )
+                            .child(
+                                el().key("row-1")
+                                    .w_full()
+                                    .h(20.0)
+                                    .fill(Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }),
+                            )
+                            .child(
+                                el().key("hdr-b")
+                                    .w_full()
+                                    .h(24.0)
+                                    .sticky_top(0.0)
+                                    .mark(13)
+                                    .fill(Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }),
+                            )
+                            .child(
+                                el().key("row-2")
+                                    .w_full()
+                                    .h(300.0)
+                                    .fill(Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 }),
+                            ),
+                    ),
+            )
+    }
+
+    let rect_for = |instances: &[Instance], marks: &[u32], mark: u32| -> Option<Instance> {
+        instances
+            .iter()
+            .zip(marks)
+            .find(|(inst, m)| **m == mark && inst.kind() == Some(Kind::Rect))
+            .map(|(inst, _)| *inst)
+    };
+
+    // Mirrors a 2.5x DPR window downscaled to a 2.0x CPU backing store (`ratio = 0.8`).
+    let mut rt = Runtime::new((), scene, (400.0, 600.0), Env::new(true, 2.5));
+    rt.track_marks = true;
+    rt.frame(0.0);
+    let live_frames_before: Vec<[u32; 8]> =
+        rt.core().scroll.sticky_frame.iter().map(|f| f.map(f32::to_bits)).collect();
+
+    let mut native_2x = Runtime::new((), scene, (400.0, 600.0), Env::new(true, 2.0));
+    native_2x.track_marks = true;
+    native_2x.frame(0.0);
+
+    let Ok(scaled) = rt.paint_at_scale(2.0) else {
+        panic!("paint_at_scale(2.0) must succeed");
+    };
+    let live_frames_after: Vec<[u32; 8]> =
+        rt.core().scroll.sticky_frame.iter().map(|f| f.map(f32::to_bits)).collect();
+    assert_eq!(live_frames_after, live_frames_before, "paint_at_scale must restore live sticky_frame");
+
+    for mark in [11u32, 13u32] {
+        let (Some(got), Some(want)) = (
+            rect_for(&scaled.instances, &scaled.marks, mark),
+            rect_for(&native_2x.instances, &native_2x.marks, mark),
+        ) else {
+            panic!("sticky header mark {mark} must be painted in both scaled and native 2x passes");
+        };
+        assert!(
+            (got.rect[1] - want.rect[1]).abs() <= 1.0,
+            "sticky header mark {mark} y diverged: scaled={} native_2x={}",
+            got.rect[1],
+            want.rect[1],
+        );
+    }
+    let Some(lbl) = rect_for(&scaled.instances, &scaled.marks, 12) else {
+        panic!("sticky header title must remain visible instead of fading out against stale live sticky_frame");
+    };
+    assert!(lbl.fill[3] > 0.99, "sticky header title alpha must stay opaque, got {}", lbl.fill[3]);
 }

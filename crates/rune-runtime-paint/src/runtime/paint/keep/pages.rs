@@ -18,6 +18,16 @@ use crate::text::MAX_OVERFLOW_PAGES;
 }
 
 impl PageTrack {
+    #[inline]
+    pub(super) fn prev_gens(&self) -> [u64; MAX_OVERFLOW_PAGES] {
+        self.prev_gens
+    }
+
+    #[inline]
+    pub(super) fn swap_prev_gens(&mut self, other: &mut [u64; MAX_OVERFLOW_PAGES]) {
+        std::mem::swap(&mut self.prev_gens, other);
+    }
+
     /// Captures the outgoing frame's page generations into `prev_gens` ahead of
     /// `TextSystem::begin_frame_with_pins`. When no eviction occurred after the last `keep_open`,
     /// also stamps any newly created overflow pages whose `cur_gens` slot was still `0`.
@@ -135,13 +145,14 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn keep_reset_retry(&mut self) {
-        let n = self.tree.nodes.len();
+        let n = self.tree.slot_cap();
         let k = self.paint.keep.or_insert();
         let preserve_keep = k.on
             && k.recording
+            && !k.off_once
             && k.scan_flags.len() == n
             && k.own_at.len() == n
-            && k.end.len() == n
+            && k.subtree_len.len() == n
             && k.old.len() == n;
         k.page_track.reset_retry(&self.text.atlas);
         k.has_outlines = false;
@@ -159,7 +170,6 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.open_starts.clear();
         k.has_lifted = false;
         k.in_lifted = false;
-        k.retained.clear_cur();
         k.clip_remap.fill(0);
         k.cold_remap.fill(0);
         k.shifted_cold_remap.fill(shift::ShiftedColdEntry::default());
@@ -167,12 +177,17 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.origin_remap.fill(0);
         k.sticky_remap.fill(0);
         k.cur_nodes_gen = None;
+        k.cur_bank_stamps.clear();
+        k.bank.on_retry();
         if !preserve_keep {
             k.cur_max_id = 0;
+        } else if !k.cur_scene_stamps.is_empty() {
+            k.cur_scene_stamps.fill(buffers::SceneStamp::NONE);
         }
         k.hi = 0;
         k.kept = 0;
         k.unshifted_kept = 0;
+        k.clear_clean_inst_spans();
         k.reset_pass_telemetry();
         k.record_retained_retry();
         k.base_cache = None;
@@ -183,16 +198,22 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
     }
 
     /// Re-validates Pass 1's `scan_flags` on a same-frame retained fallback retry pass: invalidates
-    /// any pages evicted during Pass 1 and clears `SCAN_CLEAN` strictly on the retried retained
-    /// layer subtree(s) and their ancestors, leaving unrelated clean subtrees reusable.
+    /// any pages evicted during Pass 1, clears `SCAN_CLEAN` strictly on the retried retained layer
+    /// subtree(s), and propagates only those retry-specific invalidations upward so unrelated
+    /// folded-layer owners (whose `!prev[o].keep()` descendants already had `SCAN_CLEAN` stripped
+    /// in `propagate_scan_flags`) stay reusable. Also clears `SCAN_LAYOUT_CAND`, reusing it as a
+    /// zero-allocation scratch bit while propagating.
     #[cold]
     #[inline(never)]
     fn keep_finish_retry_begin(&mut self, evicted_pages: u32) {
-        let n = self.tree.nodes.len();
-        let (present, keep) = (&self.paint.present, self.paint.keep.or_insert());
+        const RETRY_DIRTY: u8 = SCAN_LAYOUT_CAND;
+        let n = self.tree.slot_cap();
+        let keep = self.paint.keep.or_insert();
+        layout_shift::clear_layout_cand(&mut keep.scan_flags);
+        let mut any_dirty = false;
         if evicted_pages != 0 {
             for i in 0..n {
-                if (keep.scan_flags[i] & SCAN_CLEAN) == 0 {
+                if !self.tree.is_alive(i) || (keep.scan_flags[i] & SCAN_CLEAN) == 0 {
                     continue;
                 }
                 let o = keep.old[i];
@@ -204,36 +225,23 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
                         evicted_pages,
                     )
                 {
-                    keep.scan_flags[i] &= !SCAN_CLEAN;
+                    keep.scan_flags[i] = (keep.scan_flags[i] & !SCAN_CLEAN) | RETRY_DIRTY;
+                    any_dirty = true;
                 }
             }
         }
-        if let Some(bridge) = present.as_deref()
-            && !bridge.fallback_fresh_ids.is_empty()
-        {
-            for i in 0..n {
-                let is_retried = self.tree.nodes[i]
-                    .cold
-                    .get()
-                    .and_then(|c| c.retained_layer.as_deref())
-                    .is_some_and(|spec| {
-                        bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == spec.id)
-                    });
-                if is_retried {
-                    let end = (keep.end[i] as usize).min(n).max(i + 1);
-                    for f in &mut keep.scan_flags[i..end] {
-                        *f &= !SCAN_CLEAN;
+        if any_dirty {
+            let mut rev = crate::runtime::paint::helpers::RevAllSlots::new(&self.tree);
+            while let Some(i) = rev.next(&self.tree) {
+                if (keep.scan_flags[i] & RETRY_DIRTY) != 0 {
+                    keep.scan_flags[i] &= !RETRY_DIRTY;
+                    if let Some(p) = self.tree.node(i).parent() {
+                        keep.scan_flags[p] = (keep.scan_flags[p] & !SCAN_CLEAN) | RETRY_DIRTY;
                     }
                 }
             }
         }
-        for i in (0..n).rev() {
-            if (keep.scan_flags[i] & SCAN_CLEAN) == 0
-                && let Some(p) = self.tree.nodes[i].parent()
-            {
-                keep.scan_flags[p] &= !SCAN_CLEAN;
-            }
-        }
+        debug_assert!(keep.scan_flags.iter().all(|&f| (f & RETRY_DIRTY) == 0));
     }
 }
 

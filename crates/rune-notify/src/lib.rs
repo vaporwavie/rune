@@ -49,10 +49,18 @@
 //! Notifications are silent by default; call `Notification::sound(true)` to opt into the
 //! system's default notification sound.
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[cfg(target_os = "android")]
 pub mod android;
 #[cfg(any(target_os = "android", test))]
 mod android_format;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod apple_focus;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod apple_media;
 mod dispatch;
@@ -79,9 +87,11 @@ mod windows;
 #[cfg(any(target_os = "windows", test))]
 mod windows_format;
 
+mod interruptions;
 mod permission;
 mod settings;
 pub use image::{MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, NotificationImage};
+pub use interruptions::interruptions_allowed;
 pub use model::{Click, DeliveredNotification, Identity, Notification, Urgency};
 // Shared with the platform backends and tests, each of which uses a subset.
 #[allow(unused_imports)]
@@ -606,8 +616,13 @@ pub fn app_focused() -> bool {
 /// - **iOS:** opens the app's notification settings in Settings via UIKit
 ///   (`UIApplicationOpenNotificationSettingsURLString` on iOS 16+, falling back to
 ///   `UIApplicationOpenSettingsURLString`).
-/// - **Linux, web, Android, and elsewhere:** returns [`OpenSettingsError::Unsupported`] (there is
-///   no shared system notification settings page); check [`open_settings_supported`] beforehand to
+/// - **Android:** launches `Settings.ACTION_APP_NOTIFICATION_SETTINGS` (API 26+) for the current
+///   package via the active `Activity` or `applicationContext` (adding
+///   `Intent.FLAG_ACTIVITY_NEW_TASK` when launched from a non-`Activity` context), falling back
+///   to `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` (`package:<pkg>`) on API `< 26` or when no
+///   activity handles the notification-settings intent.
+/// - **Linux, web, and elsewhere:** returns [`OpenSettingsError::Unsupported`] (there is no
+///   shared system notification settings page); check [`open_settings_supported`] beforehand to
 ///   hide the button on unsupported platforms.
 /// - **Headless / memory mode** (automatically engaged by any Rune headless run or
 ///   `App::headless_runtime`, or via [`set_headless`], `RUNE_NOTIFY=memory`, or tests): records the
@@ -638,7 +653,16 @@ fn open_settings_system() -> Result<(), OpenSettingsError> {
     {
         ios::open_settings()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    {
+        android::open_settings()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android"
+    )))]
     {
         Err(settings::unsupported_for_platform())
     }
@@ -662,6 +686,8 @@ pub fn bring_to_front() {
 mod android_tests;
 #[cfg(test)]
 mod image_tests;
+#[cfg(test)]
+mod interruptions_tests;
 #[cfg(test)]
 mod ios_tests;
 #[cfg(test)]

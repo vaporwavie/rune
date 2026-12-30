@@ -20,6 +20,8 @@ use crate::a11y::roles;
 #[doc(hidden)] pub mod actions;
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
 #[doc(hidden)] pub mod focus;
+#[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
+#[doc(hidden)] pub mod hook;
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod patch;
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
@@ -66,6 +68,7 @@ struct FrameStamp {
     is_page: bool,
     #[doc(hidden)] pub web_automation: bool,
     web_focus_default: bool,
+    labelled_buttons_keep_text: bool,
     #[doc(hidden)] pub has_portal: bool,
     scroll_digest: u64,
     positioned_digest: u64,
@@ -75,6 +78,8 @@ struct FrameStamp {
     loop_nodes: Vec<usize>,
     live_spatial_nodes: Vec<usize>,
     live_spatial_digest: u64,
+    live_region_nodes: Vec<usize>,
+    live_region_digest: u64,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub last_refresh_scanned: usize,
     /// Monotonic counter bumped when a direct spatial scene property (e.g. zero-spring
@@ -178,6 +183,14 @@ struct FrameStamp {
     pub test_id: Option<String>,
     /// Secure password textbox marker (`sec: true` in web automation mode; value stays empty).
     pub secure: bool,
+    /// When `true` on a `button` or `link`, `text` goes to `aria-label` rather than visible DOM
+    /// text (no visible canvas text, or accessible name differs from visible `runs`).
+    pub label_only: bool,
+    /// Single-line shaped glyph advance in zoomed CSS pixels for plain `text`/`heading` items.
+    pub shaped_width: Option<f32>,
+    /// Optional horizontal-inset clip box `[x, y, w, h]` in zoomed CSS pixels relative to `rect`
+    /// (set for unfocused single-line textboxes so scrolled text clips at inset edges, not outer box).
+    pub clip_box: Option<[f32; 4]>,
 }
 
 /// Bit-packed WAI-ARIA boolean flags stored on [`MirrorAria`].
@@ -193,6 +206,7 @@ impl MirrorAriaFlags {
     #[doc(hidden)] pub const READ_ONLY: u8 = 1 << 3;
     #[doc(hidden)] pub const INVALID: u8 = 1 << 4;
     #[doc(hidden)] pub const MODAL: u8 = 1 << 5;
+    #[doc(hidden)] pub const PLACEHOLDER_HTML_ONLY: u8 = 1 << 6;
 
     #[inline]
     #[doc(hidden)] pub const fn has(self, bit: u8) -> bool {
@@ -296,6 +310,18 @@ impl MirrorAria {
         self.flags.set(MirrorAriaFlags::MODAL, on);
     }
 
+    /// Whether `placeholder` applies only to the HTML `placeholder` attribute of an automation
+    /// input (non-textbox role where `aria-placeholder` is not permitted).
+    #[inline]
+    #[doc(hidden)] pub const fn placeholder_html_only(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::PLACEHOLDER_HTML_ONLY)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_placeholder_html_only(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::PLACEHOLDER_HTML_ONLY, on);
+    }
+
     #[inline]
     #[doc(hidden)] pub const fn sorted_aria(&self) -> Option<&'static str> {
         match self.sorted {
@@ -338,16 +364,26 @@ const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
     /// Explicit per-span BCP 47 language override (`SpanStyle::lang`), when differing from the
     /// enclosing item's language.
     pub lang: Option<crate::text::Language>,
+    /// Whether this run is inside a semantic `mark` highlight (`TextHighlight::mark(true)`).
+    pub mark: bool,
+    /// Shaped glyph advance in zoomed CSS pixels for an inline calibrated line run.
+    pub shaped_width: Option<f32>,
+    /// Remaining width in zoomed CSS pixels to the wrap boundary after a soft-wrapped inline line.
+    pub soft_wrap_slack: Option<f32>,
+    /// Emit a literal space separator before this run (first run of a subsequent sibling leaf
+    /// inside a control, never between wrapped lines of the same text leaf).
+    pub sep_before: bool,
 }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 impl A11yRun {
     #[doc(hidden)] pub fn plain(text: String) -> Self {
-        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None }
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None, mark: false, shaped_width: None, soft_wrap_slack: None, sep_before: false }
     }
 
     #[doc(hidden)] pub fn is_plain(&self) -> bool {
-        self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none()
+        self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none() && !self.mark
+            && self.shaped_width.is_none() && self.soft_wrap_slack.is_none() && !self.sep_before
     }
 }
 
@@ -356,7 +392,8 @@ impl A11yItem {
     #[doc(hidden)] pub fn new(kind: &'static str, path: &str, rect: [f32; 4]) -> Self {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
             runs: Vec::new(), tag: None, role: None, parent: None, id: None, href: None, font: None, selectable: false, description: String::new(), value: String::new(), pressed: None, selected: None, checked: None, set: None,
-            live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, lang: None, custom_action: None, test_id: None, secure: false }
+            live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, lang: None, custom_action: None, test_id: None, secure: false,
+            label_only: false, shaped_width: None, clip_box: None }
     }
 
     #[doc(hidden)] pub fn to_json(&self) -> Value {

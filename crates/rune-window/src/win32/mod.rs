@@ -13,6 +13,7 @@ pub(crate) mod icon;
 pub(crate) mod ime;
 pub(crate) mod keyboard;
 pub(crate) mod monitor;
+pub(crate) mod os_drag;
 pub(crate) mod pointer;
 pub(crate) mod raw_input;
 pub(crate) mod runner;
@@ -32,6 +33,8 @@ mod dpi_nccalcsize_tests;
 mod fullscreen_tests;
 #[cfg(test)]
 mod hooks_tests;
+#[cfg(test)]
+mod raw_input_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

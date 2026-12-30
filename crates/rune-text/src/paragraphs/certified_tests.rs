@@ -34,7 +34,7 @@ fn by_line_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> T
         wrap_anywhere: true,
         pretty: false,
         total_fit: false,
-        redacted: false, masked_display: false,
+        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
         by_line: true,
         by_paragraph: true,
         dir: TextDir::Fixed(Flow::Ltr), language: None,
@@ -331,6 +331,34 @@ fn color_only_sorted_disjoint_spans_skip_layout_scan_with_identical_layout_and_i
     );
     assert_eq!(ref_stats.allocated, 0);
 
+    assert_flows_identical(
+        &mut ts_cert,
+        &tl_cert,
+        &mut ts_ref,
+        &tl_ref,
+        &certified,
+        code.len(),
+        scale,
+    );
+
+    // Drain both deferred wrapped `by_line` layouts and re-check full shaped glyph-ink parity
+    // before recolouring, keeping the initial deferred certified-vs-uncertified check above.
+    let drain = |ts: &mut TextSystem, tl: TextLayout| match tl {
+        TextLayout::Paragraphs(mut pl) if pl.waiting() => {
+            let moved = ts.fill_paragraphs_in_place(
+                &mut pl,
+                std::time::Duration::MAX,
+                (0.0, f32::INFINITY),
+                f32::INFINITY,
+            );
+            assert_eq!(moved, Some(false), "filling wrapped certified layout must not shift height");
+            assert!(!pl.waiting());
+            TextLayout::Paragraphs(pl)
+        }
+        other => other,
+    };
+    let tl_cert = drain(&mut ts_cert, tl_cert);
+    let tl_ref = drain(&mut ts_ref, tl_ref);
     assert_flows_identical(
         &mut ts_cert,
         &tl_cert,

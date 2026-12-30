@@ -35,7 +35,8 @@ fn clamp_vertical_overlap_excluding(
         let Some(i) = out.get(idx) else {
             continue;
         };
-        if i.params[1] != crate::render::KIND_RECT
+        // Keep untagged only until `cur_sid` is plumbed so rects from other spatial scopes cannot overlap-clamp here.
+        if i.kind() != Some(crate::render::Kind::Rect) || i.spatial_id() != 0
             || i.params[0] != 0.0
             || i.fill != fill
             || i.clip != clip
@@ -93,8 +94,7 @@ fn clamp_vertical_overlap_excluding(
     }
 }
 
-/// A text field's selection: one layout, so no runs to join, and a field's own fill behind it
-/// is the field, not a chip the highlight should stretch to.
+/// A text field's selection: one layout, so no runs to join.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_field_selection(
     out: &mut Vec<Instance>,
@@ -137,7 +137,6 @@ fn extend_run(
     reach: f32,
     join_from: usize,
 ) {
-    let from = out.len().saturating_sub(256).max(join_from);
     let found = sel_rects
         .iter()
         .rev()
@@ -150,34 +149,12 @@ fn extend_run(
             i.fill == fill
                 && i.clip == clip
                 && i.radii == [radius; 4]
-                && i.params[1] == crate::render::KIND_RECT
+                && i.kind() == Some(crate::render::Kind::Rect)
+                && i.spatial_id() == 0
                 && (-1.0..=reach).contains(&gap)
                 && overlap > 0.6 * i.rect[3].min(rect[3])
         });
     let Some(at) = found else {
-        // First on its line, inside a chip's background: start the highlight at the chip's edge.
-        let chip = out[from..]
-            .iter()
-            .rfind(|i| {
-                let overlap = (i.rect[1] + i.rect[3]).min(rect[1] + rect[3]) - i.rect[1].max(rect[1]);
-                i.params[1] == crate::render::KIND_RECT
-                    && i.fill != fill
-                    && i.fill[3] > 0.0
-                    && i.rect[0] >= rect[0] - reach
-                    && i.rect[0] < rect[0]
-                    && i.rect[0] + i.rect[2] > rect[0]
-                    && i.rect[3] <= 1.8 * rect[3]
-                    && overlap > 0.6 * rect[3]
-            })
-            .map(|i| i.rect);
-        if let Some(c) = chip {
-            let (top, bottom) = (c[1].min(rect[1]), (c[1] + c[3]).max(rect[1] + rect[3]));
-            rect = [c[0], top, rect[0] + rect[2] - c[0], bottom - top];
-            clamp_vertical_overlap(out, sel_rects, &mut rect, fill, clip);
-            if rect[3] <= 0.0 {
-                return;
-            }
-        }
         let idx = out.len();
         out.push(rect_inst(rect, fill, radius, clip, fade));
         sel_rects.push(idx);
@@ -185,7 +162,7 @@ fn extend_run(
     };
     let covered = out[at + 1..]
         .iter()
-        .any(|i| i.params[1] == crate::render::KIND_RECT && i.fill != fill && i.fill[3] > 0.0);
+        .any(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill != fill && i.fill[3] > 0.0);
     let prev_rect = out[at].rect;
     let (top, bottom) = (
         prev_rect[1].min(rect[1]),

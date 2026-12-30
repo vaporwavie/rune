@@ -52,8 +52,33 @@ fn hot_requests_and_reads_box_nothing() {
     assert_eq!(tx.take_cold(|cold| &mut cold.drop_op_set), None);
     assert_eq!(tx.take_cold(|cold| &mut cold.wheel_route), None);
     assert_eq!(tx.take_cold(|cold| &mut cold.wheel_forward_event), None);
+    assert_eq!(tx.take_cold(|cold| &mut cold.wheel_forward_curve), None);
+    assert!(!tx.take_cold(|cold| &mut cold.wheel_forward_keep_handler));
     tx.clear_commit_asks();
     assert!(tx.cold.is_none(), "hot requests and reads must not box the cold requests");
+}
+
+#[test]
+fn scoped_input_visual_does_not_box_tx_cold() {
+    let tx = Tx::default();
+    let snap = std::rc::Rc::new(InputVisualSnapshot {
+        path: "root/field".to_owned(),
+        key: Some("field".to_owned()),
+        source: InputVisualSource::Computed(1, 3),
+        caret: 0,
+        affinity: Default::default(),
+        caret_rect: Some([4.0, 8.0, 1.5, 16.0]),
+    });
+    {
+        let _guard = Tx::scope_input_visual(Some(snap));
+        assert_eq!(tx.input_visual_line("field"), Some((1, 3)));
+        assert_eq!(tx.input_at_visual_edge("field", true), Some(false));
+        assert_eq!(tx.input_at_visual_edge("field", false), Some(false));
+        assert_eq!(tx.input_caret("field"), Some([4.0, 8.0, 1.5, 16.0]));
+        assert!(tx.cold.is_none(), "input_visual scope must not box TxCold");
+    }
+    assert_eq!(tx.input_visual_line("field"), None);
+    assert!(tx.cold.is_none());
 }
 
 #[test]
@@ -103,10 +128,18 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 20] = [
+    let others: [(&str, Ask); 22] = [
         ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
         ("defer_hover_enter", |tx| tx.defer_hover_enter(std::time::Duration::from_millis(50))),
         ("forward_wheel_to", |tx| tx.forward_wheel_to("list")),
+        ("forward_wheel_with", |tx| {
+            tx.forward_wheel_with(
+                "list",
+                crate::WheelForward::new()
+                    .curve(crate::WheelCurve::FastStart)
+                    .keep_handler(true),
+            );
+        }),
         ("release_wheel_owner", |tx| tx.release_wheel_owner()),
         ("drag_repeat_next_frame", |tx| tx.drag_repeat_next_frame()),
         ("recheck_held_drag", |tx| tx.recheck_held_drag("track")),
@@ -116,6 +149,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("set_srgb_blend", |tx| tx.set_srgb_blend(false)),
         ("set_animated_images_paused", |tx| tx.set_animated_images_paused(true)),
         ("set_font_smoothing", |tx| tx.set_font_smoothing(crate::text::FontSmoothing::default())),
+        ("set_text_tuning", |tx| tx.set_text_tuning(crate::text::TextTuning::new().gamma(1.2, 0.7))),
         ("set_wheel_glide", |tx| tx.set_wheel_glide(false)),
         ("set_wheel_curve", |tx| tx.set_wheel_curve(crate::WheelCurve::FastStart)),
         ("set_trackpad_momentum", |tx| tx.set_trackpad_momentum(false)),
@@ -279,6 +313,7 @@ fn wheel_forward_event_is_tx_owned_and_cleared_on_override_or_drop() {
         Some((1.0, 2.0))
     );
     drop(outer.take_cold(|c| &mut c.wheel_route));
+    assert!(outer.take_cold(|c| &mut c.wheel_forward_keep_handler));
     assert!(outer.is_clean_for_text_coalesce());
 
     // forward_wheel_to and release_wheel_owner clear any pending transformed event.
@@ -296,6 +331,71 @@ fn wheel_forward_event_is_tx_owned_and_cleared_on_override_or_drop() {
     let mut src = Tx::default();
     src.forward_wheel_event_to("vp", WheelEvent::new(11.0, 12.0));
     crate::runtime::input::action::merge(&mut dst, src);
+    assert_eq!(dst.take_cold(|c| &mut c.wheel_forward_event), None);
+    assert!(dst.is_clean_for_text_coalesce());
+}
+
+#[test]
+fn wheel_forward_options_builder_and_tx_clearing() {
+    use crate::{WheelCurve, WheelEvent, WheelForward};
+
+    fn assert_traits<T: Copy + Clone + Default + PartialEq + std::fmt::Debug>() {}
+    assert_traits::<WheelForward>();
+    let base = WheelForward::new();
+    let copy: WheelForward = base;
+    assert_eq!(base, WheelForward::default());
+    assert_eq!(copy, base);
+    assert!(!format!("{base:?}").is_empty());
+
+    let ev = WheelEvent::new(2.0, -40.0).notch(true);
+    let opts = WheelForward::new()
+        .curve(WheelCurve::FastStart)
+        .event(ev)
+        .keep_handler(true);
+    assert_ne!(opts, base);
+    assert_ne!(base.curve(WheelCurve::FastStart), base);
+    assert_ne!(base.event(ev), base);
+    assert_ne!(base.keep_handler(true), base);
+    assert_eq!(base.keep_handler(true).keep_handler(false), base);
+
+    // forward_wheel_with stores all options in TxCold and marks Tx non-clean for coalescing.
+    let mut tx = Tx::default();
+    tx.forward_wheel_with("vp", opts);
+    assert!(!tx.is_clean_for_text_coalesce());
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_curve), Some(WheelCurve::FastStart));
+    assert!(tx.take_cold(|c| &mut c.wheel_forward_keep_handler));
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_event).map(|e| (e.dx, e.dy)), Some((2.0, -40.0)));
+    drop(tx.take_cold(|c| &mut c.wheel_route));
+    assert!(tx.is_clean_for_text_coalesce());
+
+    // forward_wheel_to clears curve, event, and keep_handler.
+    tx.forward_wheel_with("vp", opts);
+    tx.forward_wheel_to("vp2");
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_curve), None);
+    assert!(!tx.take_cold(|c| &mut c.wheel_forward_keep_handler));
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_event), None);
+
+    // forward_wheel_event_to clears curve and retains keep_handler = true.
+    tx.forward_wheel_with("vp", opts);
+    tx.forward_wheel_event_to("vp3", WheelEvent::new(0.0, -10.0));
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_curve), None);
+    assert!(tx.take_cold(|c| &mut c.wheel_forward_keep_handler));
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_event).map(|e| e.dy), Some(-10.0));
+
+    // release_wheel_owner clears all forward options.
+    tx.forward_wheel_with("vp", opts);
+    tx.release_wheel_owner();
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_curve), None);
+    assert!(!tx.take_cold(|c| &mut c.wheel_forward_keep_handler));
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_event), None);
+
+    // Merging drops local forward options without leaking into the target transaction.
+    let mut dst = Tx::default();
+    let mut src = Tx::default();
+    src.forward_wheel_with("vp", opts);
+    crate::runtime::input::action::merge(&mut dst, src);
+    assert_eq!(dst.take_cold(|c| &mut c.wheel_forward_curve), None);
+    assert!(!dst.take_cold(|c| &mut c.wheel_forward_keep_handler));
     assert_eq!(dst.take_cold(|c| &mut c.wheel_forward_event), None);
     assert!(dst.is_clean_for_text_coalesce());
 }

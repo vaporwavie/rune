@@ -60,7 +60,7 @@ use crate::window::{DriverBridge, WakeEvent};
     /// Whether the DIB backing was missing, newly created, or replaced since the last full blit.
     #[doc(hidden)] pub backing_lost: bool,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
-    show: Option<bool>,
+    pub(crate) show: Option<bool>,
     /// Outcome of the most recent CPU `prepare_render` attempt (so `count_drift` only compares
     /// exact same-scene CPU and GPU frames when the GPU takes over).
     #[doc(hidden)] pub last_frame: CpuLastFrame,
@@ -497,7 +497,20 @@ fn log_and_start_gpu(
     }
 }
 
-#[doc(hidden)] pub use crate::window::cpu_first::opens_on_cpu;
+/// Whether a Windows window opens on `CpuPainter`: opaque windows follow
+/// [`crate::window::cpu_first::opens_on_cpu`], and transparent windows also open on `CpuPainter`
+/// once [`TransparentCpuFallback::Active`](crate::window::host::create::recovery::TransparentCpuFallback::Active)
+/// pins them there after GPU startup or surface recovery fails.
+#[doc(hidden)] pub fn opens_on_cpu(host: &Host) -> bool {
+    (host.options.transparent && host.transparent_cpu_fallback.is_active())
+        || crate::window::cpu_first::opens_on_cpu(host)
+}
+
+/// Whether a Windows window may open on `CpuPainter`, including hidden-start (`visible(false)`)
+/// windows (which stay `Life::Unopened` without showing or painting until `open()` / `show()`).
+#[doc(hidden)] pub const fn can_open_on_cpu(cpu_boot: bool, launcher: bool, terminal_gpu_policy: bool) -> bool {
+    cpu_boot && !launcher && !terminal_gpu_policy
+}
 
 impl Host {
     /// The CPU side for a new window of `size` physical pixels on a display of `display`: a
@@ -531,12 +544,13 @@ impl Host {
         a11y_start: native::A11yStart,
         frame: Option<crate::platform::win32::CustomFrame>,
         cloak: crate::platform::win32::Cloak,
+        visible: bool,
         focus: bool,
         open_as: crate::windows::OpenAs,
         built: bool,
     ) -> Result<(), String> {
         // Maximizing (or full screen) shows a window: cloaked, so it shows only with its frame.
-        if open_as != crate::windows::OpenAs::Normal {
+        if visible && open_as != crate::windows::OpenAs::Normal && !crate::platform::win32::handover::is_incoming_window(&window) {
             let until = crate::time::now() + win::READY_FALLBACK;
             if open_as.full_screens() {
                 cloak.hold_fullscreen(&window, until, focus);
@@ -544,7 +558,7 @@ impl Host {
                 cloak.hold(&window, until, focus);
             }
             window.set_visible(true);
-            chrome::open_as(&window, open_as);
+            chrome::open_as_on(&window, open_as, self.reopen.full_screen_display.as_ref().and_then(|t| crate::overlay::monitor_at(event_loop, t, None)));
             crate::platform::win32::apply_window_styles(&window, &self.windows_window);
         }
         let phys = window.inner_size();
@@ -567,7 +581,10 @@ impl Host {
             None => return Err("no memory for the window's frame buffer".into()),
         };
         let scale = window.scale_factor() as f32;
-        self.app.rt_mut().set_transparent(false);
+        let transparent_fallback =
+            self.options.transparent && self.transparent_cpu_fallback.is_active();
+        let gpu_failed = !cfg!(feature = "dx12-backend") || transparent_fallback;
+        self.app.rt_mut().set_transparent(transparent_fallback);
         let native = {
             let mode = SurfaceMode::Cpu {
                 cpu: Cpu {
@@ -582,13 +599,14 @@ impl Host {
                     shown: Shown::Nothing,
                     shown_scale_bits: scale.to_bits(),
                     backing_lost: false,
-                    show: Some(focus),
+                    show: visible.then_some(focus),
                     last_frame: CpuLastFrame::None,
                     needs_gpu_log: NeedsGpuLogGate::default(),
                 },
-                job: GpuJob::Waiting {
-                    tries: 0,
-                    retry_at: None,
+                job: if gpu_failed {
+                    GpuJob::Failed
+                } else {
+                    GpuJob::Waiting { tries: 0, retry_at: None }
                 },
             };
             let aspect_ratio = self
@@ -620,6 +638,9 @@ impl Host {
                 mode,
                 a11y_start,
                 native_views,
+                tooltip: crate::platform::win32::tooltip::HelpTooltip::with_owner_excluded(
+                    self.windows_window.effective_exclude_from_capture(self.exclude_from_capture).unwrap_or(false),
+                ),
                 ..Default::default()
             }
         };
@@ -627,13 +648,16 @@ impl Host {
             size,
             scale,
             usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
-            has_alpha: false,
-            visible: true,
+            has_alpha: transparent_fallback,
+            visible,
             settle_reveal: self.shown && !built,
             launcher: false,
-            render_tier: initial_cpu_render_tier(self.effective_cpu_first(), false, true),
+            render_tier: initial_cpu_render_tier(self.effective_cpu_first(), gpu_failed, !gpu_failed),
         };
         install_cpu_win(self, window, a11y, native, init);
+        if transparent_fallback {
+            self.sync_window_backdrop(false);
+        }
         self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
@@ -641,17 +665,25 @@ impl Host {
             return Ok(());
         }
         sync_cpu_win_after_create(self, false);
-        // If `on_window` or `on_window_geometry` already asked to close/quit/minimize at creation,
-        // skip the synchronous first CPU frame so closing from creation draws zero frames.
-        if self.closing_at_creation() {
+        // Hidden starts and windows already closing/minimizing at creation stay unshown and skip
+        // the synchronous first CPU frame until `open()` / `show()` (matching `linux::cpu_frame`).
+        if !visible || self.closing_at_creation() {
             return Ok(());
+        }
+        // Clear any stale prior-attempt error before the synchronous first frame so only a
+        // fresh failure recorded during `draw_cpu` (e.g. `give_up_surface`) returns `Err`.
+        if !self.gpu_loss_failed() {
+            self.shared.set_window_error(None);
         }
         // The first frame, into the hidden window, then the window with it.
         crate::marks::mark("frame.first.begin");
         self.draw_cpu(false);
         crate::marks::mark("frame.first.done");
         let Some(w) = self.win.as_mut() else {
-            return Ok(());
+            return match self.shared.window_error() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         };
         if !w.first_frame.ready() {
             // Only the GPU draws this frame (`start_gpu` began it): shown cloaked until it has.
@@ -694,3 +726,4 @@ struct Win32CpuFrame {
 }
 
 mod backend;
+mod demote;

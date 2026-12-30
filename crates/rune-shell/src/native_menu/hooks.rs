@@ -49,6 +49,7 @@ struct NativeMenuVtable {
         Option<crate::PhysicalKeyCode>,
         Option<&crate::KeyEvent>,
         crate::Mods,
+        bool,
     ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)>,
     drop_guard: fn(&mut MenuGuard),
 }
@@ -76,6 +77,8 @@ fn register_native_menu_cold() {
         crate::overlay::runtime_hooks::shell_presenters::NativeMenuHostHooks {
             #[cfg(all(target_os = "linux", feature = "dbus"))]
             shutdown: linux::shutdown,
+            #[cfg(target_os = "macos")]
+            shutdown: standard_macos::shutdown,
             #[cfg(target_os = "macos")]
             bar_waits: || {
                 super::guard::bar_waits_impl();
@@ -223,10 +226,11 @@ fn register_native_menu_cold() {
     physical: Option<crate::PhysicalKeyCode>,
     logical: Option<&crate::KeyEvent>,
     mods: crate::Mods,
+    alt_graph: bool,
 ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
     NATIVE_MENU_HOOK
         .get()
-        .and_then(|h| (h.match_accelerator)(guard, physical, logical, mods))
+        .and_then(|h| (h.match_accelerator)(guard, physical, logical, mods, alt_graph))
 }
 
 #[inline]

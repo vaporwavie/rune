@@ -80,9 +80,9 @@ impl PaintProbeCoreExt for RuntimeCore {
     ) {
         let mut g_bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut g_origins = Vec::new();
-        let is_icon = self.tree.nodes[i].vis.icon.is_some();
+        let is_icon = self.tree.node(i).vis.icon.is_some();
         for inst in &self.instances[content_start..] {
-            if inst.params[1] == crate::render::KIND_GLYPH {
+            if inst.kind() == Some(crate::render::Kind::Glyph) {
                 // Skip icons with an active 1-texel filtering apron (rotating/scaling icons drop
                 // their transparent apron at rest, which shifts quad bounds without moving ink).
                 if is_icon && !self.paint.icon_aprons().is_empty() && inst.uv[2] > 0.0 {
@@ -103,7 +103,7 @@ impl PaintProbeCoreExt for RuntimeCore {
             bounds: g_bounds,
             origins: std::sync::Arc::from(g_origins),
         });
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.slot_cap();
         let probes = self.paint.pixel_probes_or_insert();
         if probes.len() < n_nodes {
             probes.resize(n_nodes, None);
@@ -115,8 +115,9 @@ impl PaintProbeCoreExt for RuntimeCore {
     /// from the last frame built once [`Runtime::paint_rank`] is on.
     fn paints(&self) -> HashMap<(String, bool), Paint> {
         let mut out = HashMap::default();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            let Some(p) = self.scene.presented(n.id) else { continue };
+        for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+            let n = self.tree.node(i);
+            let Some(p) = self.scene_presented_at(i, n.id) else { continue };
             let v = &n.vis;
             let mut overlay = Color::TRANSPARENT;
             let mut pointer = [0.0; 2];
@@ -125,10 +126,10 @@ impl PaintProbeCoreExt for RuntimeCore {
             };
             let focus_flat = n.focus.flat_within && self.focus_within(i);
             let hov_v = if !focus_flat && (v.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C)) {
-                self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+                self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else { 0.0 };
             let prs_v = if v.tracks_press() || self.scene.store().is_animating(n.id, P_PRESS_C) {
-                self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+                self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
             } else { 0.0 };
             if v.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C) {
                 pointer[0] = hov_v;
@@ -213,7 +214,7 @@ impl PaintProbeCoreExt for RuntimeCore {
                 for c in &mut colors { *c = c.brightness(eff_b); }
                 gradient_end = gradient_end.brightness(eff_b);
             }
-            let intent = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent()).fold(0u16, |bits, j| bits | self.tree.nodes[j].vis.motion_intent.bits());
+            let intent = std::iter::successors(Some(i), |&j| self.tree.node(j).parent()).fold(0u16, |bits, j| bits | self.tree.node(j).vis.motion_intent.bits());
             let probe = self
                 .paint
                 .pixel_probes()
@@ -224,7 +225,7 @@ impl PaintProbeCoreExt for RuntimeCore {
                 sizes,
                 corners,
                 gradient_end,
-                effect: v.effect.as_ref().map(|e| e.data),
+                effect: v.effect.as_ref().map(|e| crate::runtime::paint::slots::resolve_effect_data(&self.scene, n.id, e.data)),
                 image: v.pixels.as_ref().map(crate::pixels::Pixels::signature),
                 rank: self.paint.paint_rank(i),
                 intent,
@@ -248,8 +249,9 @@ impl PaintProbeCoreExt for RuntimeCore {
         let mut out = HashMap::default();
         let s = self.env.scale.max(1e-3);
         let store = self.scene.store();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            let Some(p) = self.scene.presented(n.id) else { continue };
+        for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+            let n = self.tree.node(i);
+            let Some(p) = self.scene_presented_at(i, n.id) else { continue };
             let exiting = self.subtree_exiting(i);
             let flight = self
                 .motion
@@ -304,7 +306,7 @@ impl PaintProbeCoreExt for RuntimeCore {
             let (mut anc_vx, mut anc_vy, mut anc_anim) = (0.0_f32, 0.0_f32, false);
             let mut anc = n.parent();
             while let Some(pi) = anc {
-                let pn = &self.tree.nodes[pi];
+                let pn = self.tree.node(pi);
                 if let Some(af) = store.sample_velocity(pn.id, prop::FRAME) {
                     anc_vx += af.x;
                     anc_vy += af.y;
@@ -419,7 +421,8 @@ impl PaintProbeCoreExt for RuntimeCore {
     /// for `rune::motion_gate`.
     fn rich_scroll_samples(&self) -> Vec<ScrollSample> {
         let mut out = Vec::new();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
+        for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+            let n = self.tree.node(i);
             if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
                 continue;
             }
@@ -429,8 +432,8 @@ impl PaintProbeCoreExt for RuntimeCore {
                 other => other.y() as f32,
             };
             let viewport_rect = self.paint.drawn.get(i).copied().unwrap_or_else(|| {
-                self.scene.presented(n.id).map_or(
-                    [n.local.x, n.local.y, n.local.w, n.local.h],
+                self.scene_presented_at(i, n.id).map_or(
+                    { let l = self.node_local(i); [l.x, l.y, l.w, l.h] },
                     |p| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h],
                 )
             });
@@ -438,13 +441,10 @@ impl PaintProbeCoreExt for RuntimeCore {
             // Locate any visible companion vertical scrollbar track & thumb under the scroll-area wrapper.
             let (mut painted_track, mut painted_thumb) = (None, None);
             if let Some(area_idx) = n.parent() {
-                for (j, cn) in self.tree.nodes.iter().enumerate() {
-                    if j == i || self.subtree_exiting(j) {
-                        continue;
-                    }
-                    let Some(k) = cn.key.as_deref() else { continue };
+                let mut inspect_bar = |j: usize, cn: &Node| {
+                    let Some(k) = cn.key.as_deref() else { return };
                     if !matches!(k, "scroll-bar" | "v-scroll-bar" | "thumb") {
-                        continue;
+                        return;
                     }
                     let mut under_area = false;
                     let mut nested_scroll = false;
@@ -456,28 +456,25 @@ impl PaintProbeCoreExt for RuntimeCore {
                             under_area = true;
                             break;
                         }
-                        if anc == i || self.tree.nodes[anc].scroll.is_some() {
+                        if anc == i || self.tree.node(anc).scroll.is_some() {
                             nested_scroll = true;
                             break;
                         }
-                        match self.tree.nodes[anc].key.as_deref() {
+                        match self.tree.node(anc).key.as_deref() {
                             Some("scroll-bar" | "v-scroll-bar") => in_vertical_bar = true,
                             Some("scroll-bar-x" | "h-scroll-bar") => in_horizontal_bar = true,
                             _ => {}
                         }
-                        anc_opt = self.tree.nodes[anc].parent();
+                        anc_opt = self.tree.node(anc).parent();
                     }
-                    if !under_area || nested_scroll || in_horizontal_bar {
-                        continue;
+                    if !under_area || nested_scroll || in_horizontal_bar || (k == "thumb" && !in_vertical_bar) {
+                        return;
                     }
-                    if k == "thumb" && !in_vertical_bar {
-                        continue;
-                    }
-                    let Some(cp) = self.scene.presented(cn.id) else { continue };
+                    let Some(cp) = self.scene_presented_at(j, cn.id) else { return };
                     let cop = self.paint.inh_scratch.get(j).map_or(cp.opacity, |h| h.opacity)
                         * self.tree.effective_layer_opacity(j);
                     if cop <= 0.02 {
-                        continue;
+                        return;
                     }
                     let crect = self.paint.drawn.get(j).copied().unwrap_or([
                         cp.rect.x,
@@ -486,12 +483,37 @@ impl PaintProbeCoreExt for RuntimeCore {
                         cp.rect.h,
                     ]);
                     if crect[2] <= 0.0 || crect[3] <= 0.0 {
-                        continue;
+                        return;
                     }
                     if k == "thumb" {
                         painted_thumb = Some(crect);
                     } else if painted_track.is_none() || crect[3] >= crect[2] {
                         painted_track = Some(crect);
+                    }
+                };
+                if self.tree.topo_is_synced() {
+                    let area_present = self.tree.is_present(area_idx);
+                    let mut cur = self.tree.walk_preorder_skip(area_idx);
+                    while let Some(j) = cur.next() {
+                        if j == area_idx {
+                            continue;
+                        }
+                        if j == i || (area_present && self.tree.is_exiting(j)) || self.subtree_exiting(j) {
+                            cur.skip_subtree(j);
+                            continue;
+                        }
+                        let cn = self.tree.node(j);
+                        inspect_bar(j, cn);
+                        if cn.scroll.is_some() {
+                            cur.skip_subtree(j);
+                        }
+                    }
+                } else {
+                    for (j, cn) in self.tree.walk_nodes() {
+                        if j == i || self.subtree_exiting(j) {
+                            continue;
+                        }
+                        inspect_bar(j, cn);
                     }
                 }
             }

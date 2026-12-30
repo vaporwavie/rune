@@ -1,5 +1,9 @@
 //! Motion builders: transforms, origin, time scale and hover, press and group curves.
 
+use std::cell::{Cell, RefCell};
+
+use rune_motion::{CubicBezier, Curve, Decay, Easing, Spring, Velocity};
+
 use super::*;
 
 impl El {
@@ -29,6 +33,18 @@ impl El {
         self
     }
 
+    /// The curve this element's text or icon colour changes on, overriding the default
+    /// halved-duration (100 ms floor) colour spring without affecting other elements or
+    /// properties in the same commit.
+    ///
+    /// Accepts a [`Spring`], a timed [`Curve`] (for example `Curve::tween(0.14, Easing::EASE)`),
+    /// or an [`Anim`], and runs at its full duration. Under Reduce Motion, colour-fade reduction
+    /// still applies; instant transactions land at once.
+    pub fn text_color_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().text_color_motion = Some(Box::new(anim.into()));
+        self
+    }
+
     /// Scale this element and its entire subtree independently along X and Y by `(sx, sy)` about
     /// its [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
     ///
@@ -41,7 +57,8 @@ impl El {
     ///
     /// Multiplies with [`Self::scale`] and composes in CSS order
     /// (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about [`Self::origin`].
-    /// Non-finite components default to `1.0`.
+    /// Non-finite components default to `1.0`. Non-uniform and negative scales require the
+    /// default-on `layer-effects` feature on `rune` (otherwise drawn untransformed, warning once).
     pub fn scale_xy(mut self, sx: f32, sy: f32) -> Self {
         let clean = |v: f32| if v.is_finite() { if v == 0.0 { 0.0 } else { v } } else { 1.0 };
         let next = [clean(sx), clean(sy)];
@@ -68,7 +85,8 @@ impl El {
     /// `tan(ax) * tan(ay) == 1.0`) collapse cleanly to an empty, non-hittable rect.
     ///
     /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn skew_xy(mut self, ax: f32, ay: f32) -> Self {
         let clean = |rad: f32| {
             if rad.is_finite() && rad.abs() < std::f32::consts::FRAC_PI_2 {
@@ -102,7 +120,8 @@ impl El {
     /// collapse the subtree cleanly to an empty, non-hittable rect without `NaN` or panics.
     ///
     /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn transform_matrix(mut self, matrix: [f32; 6]) -> Self {
         let next = if matrix.iter().all(|v| v.is_finite()) {
             let clean = matrix.map(|v| if v == 0.0 { 0.0 } else { v });
@@ -136,6 +155,10 @@ impl El {
     /// [`Self::system_material`] backdrop views and any external child view (such as a platform
     /// web view) positioned from the reported rect—stay upright. Hit testing follows the turned
     /// box; the reported rect uses its upright bounding box. Anything not finite is `0.0`.
+    ///
+    /// Offscreen-layer rotation (anything other than a pure vector [`Shape`] or plain solid-box
+    /// leaf) requires the default-on `layer-effects` feature on `rune`; under
+    /// `default-features = false` without it, the subtree draws upright with a one-time warning.
     pub fn rotate(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
         if r != 0.0 {
@@ -170,7 +193,8 @@ impl El {
     /// A change springs on the element's layout spring (or [`Self::rotate_y_motion`]); under
     /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
     /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_y`]. Non-finite
-    /// values and `-0.0` normalize to `0.0`.
+    /// values and `-0.0` normalize to `0.0`. Requires the default-on `layer-effects` feature on
+    /// `rune` (otherwise drawn untransformed with a one-time warning).
     pub fn rotate_y(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
         if r != 0.0 {
@@ -203,7 +227,8 @@ impl El {
     /// A change springs on the element's layout spring (or [`Self::rotate_x_motion`]); under
     /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
     /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_x`]. Non-finite
-    /// values and `-0.0` normalize to `0.0`.
+    /// values and `-0.0` normalize to `0.0`. Requires the default-on `layer-effects` feature on
+    /// `rune` (otherwise drawn untransformed with a one-time warning).
     pub fn rotate_x(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
         if r != 0.0 {
@@ -231,7 +256,8 @@ impl El {
     /// normalized safely in `f64`; a zero-length axis, zero angle, or any non-finite input is a
     /// no-op with zero cold allocation. Composes in order
     /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn rotate_3d(mut self, x: f32, y: f32, z: f32, radians: f32) -> Self {
         let next = if x.is_finite() && y.is_finite() && z.is_finite() && radians.is_finite() && radians != 0.0 {
             let (ax, ay, az) = (f64::from(x), f64::from(y), f64::from(z));
@@ -275,7 +301,8 @@ impl El {
     ///
     /// Composes in order
     /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn transform_4x4(mut self, m: [f32; 16]) -> Self {
         const IDENTITY_4X4: [f32; 16] = [
             1.0, 0.0, 0.0, 0.0,
@@ -303,8 +330,8 @@ impl El {
 
     /// Set the perspective viewing distance in logical points for [`Self::rotate_y`],
     /// [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`], [`Self::live_rotate_y`],
-    /// and [`Self::live_rotate_x`] on this element, with the vanishing point at its
-    /// [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
+    /// and [`Self::live_rotate_x`] on this element, with the vanishing point at
+    /// [`Self::perspective_origin`] (or [`Self::origin`], default centre `(0.5, 0.5)`, when unset).
     ///
     /// Smaller positive values strengthen foreshortening; larger values approach orthographic
     /// projection. Non-positive (`<= 0.0`) or non-finite values reset to the default `1000.0` pt.
@@ -321,6 +348,27 @@ impl El {
         }
         if d != 0.0 || self.vis.cold.perspective != 0.0 {
             self.vis.cold_mut().perspective = d;
+        }
+        self
+    }
+
+    /// Set the vanishing point (eye position) for [`Self::perspective`] and 3D transforms
+    /// ([`Self::rotate_y`], [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`],
+    /// [`Self::live_rotate_y`], [`Self::live_rotate_x`]), in units of this element's own size
+    /// like [`Self::origin`] (matching CSS `perspective-origin`).
+    ///
+    /// Moves only the camera's vanishing point while [`Self::origin`] stays the rotation hinge.
+    /// Unset (or reset with any non-finite coordinate), it follows [`Self::origin`]. Values
+    /// outside `0..1` place the vanishing point outside the element. Has zero overhead (no
+    /// isolated layer) when the element has no active 3D transform.
+    pub fn perspective_origin(mut self, x: f32, y: f32) -> Self {
+        let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
+        if x.is_finite() && y.is_finite() {
+            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_effect_warm();
+            self.vis.cold_mut().perspective_origin = Some([clean(x), clean(y)]);
+        } else if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|e| e.perspective_origin.is_some()) {
+            extra.perspective_origin = None;
         }
         self
     }
@@ -388,23 +436,20 @@ impl El {
 
     /// Curves for this element's hover track: `enter` when the pointer arrives, `exit` when it
     /// leaves (e.g. a delayed reveal).
-    pub fn hover_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
-        let c = self.vis.cold_mut();
-        c.hover_motion = Some(Rc::new((enter.into(), exit.into())));
-        c.hover_motion_default = false;
-        self
+    #[inline]
+    pub fn hover_motion(self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
+        self.hover_motion_inner(enter.into(), exit.into())
     }
 
     /// [`Self::hover_motion`] with curves a theme or token chose rather than this element: an
     /// explicit [`Self::hover_motion`] on this element (before or after) or an enclosing
     /// [`Self::hover_motion_within`] overrides it.
-    pub fn token_hover_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
-        if self.vis.hover_motion.is_none() || self.vis.hover_motion_default {
-            let c = self.vis.cold_mut();
-            c.hover_motion = Some(Rc::new((enter.into(), exit.into())));
-            c.hover_motion_default = true;
+    #[inline]
+    pub fn token_hover_motion(self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
+        if !self.accepts_token_hover_motion() {
+            return self;
         }
-        self
+        self.token_hover_motion_inner(enter.into(), exit.into())
     }
 
     /// The pair set by [`Self::hover_motion`] or [`Self::token_hover_motion`].
@@ -434,18 +479,19 @@ impl El {
     ///     );
     /// # let _ = btn;
     /// ```
-    pub fn press_motion(mut self, down: impl Into<Anim>, up: impl Into<Anim>) -> Self {
-        self.vis.cold_mut().press_motion = Some(Rc::new((down.into(), up.into())));
-        self
+    #[inline]
+    pub fn press_motion(self, down: impl Into<Anim>, up: impl Into<Anim>) -> Self {
+        self.press_motion_inner(down.into(), up.into())
     }
 
     /// [`Self::press_motion`] with curves a theme or token chose rather than this element: an
     /// explicit [`Self::press_motion`] on this element (before or after) overrides it.
-    pub fn token_press_motion(mut self, down: impl Into<Anim>, up: impl Into<Anim>) -> Self {
-        if self.vis.press_motion.is_none() {
-            self.vis.cold_mut().press_motion = Some(Rc::new((down.into(), up.into())));
+    #[inline]
+    pub fn token_press_motion(self, down: impl Into<Anim>, up: impl Into<Anim>) -> Self {
+        if !self.accepts_token_press_motion() {
+            return self;
         }
-        self
+        self.token_press_motion_inner(down.into(), up.into())
     }
 
     /// The pair set by [`Self::press_motion`] or [`Self::token_press_motion`].
@@ -461,9 +507,9 @@ impl El {
     /// carries it to the overlays it layers beside the view). Without any, hover lands at once
     /// and fades out over 0.1 s. Rows highlighted by `focus_highlight` (menu items, select
     /// options) are never faded.
-    pub fn hover_motion_within(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
-        self.vis.cold_mut().hover_within = Some(Rc::new((enter.into(), exit.into())));
-        self
+    #[inline]
+    pub fn hover_motion_within(self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
+        self.hover_motion_within_inner(enter.into(), exit.into())
     }
 
     /// The pair set by [`Self::hover_motion_within`].
@@ -487,9 +533,9 @@ impl El {
     ///     .child(el().group_opacity(0.0, 1.0));
     /// # let _ = row;
     /// ```
-    pub fn group_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
-        self.vis.cold_mut().group_motion = Some(Rc::new((enter.into(), exit.into())));
-        self
+    #[inline]
+    pub fn group_motion(self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
+        self.group_motion_inner(enter.into(), exit.into())
     }
 
     /// Wall-clock opacity loop, using the shared loop engine and host wake deadline.
@@ -509,3 +555,259 @@ impl El {
         self
     }
 }
+
+impl El {
+    #[inline(never)]
+    fn hover_motion_inner(mut self, enter: Anim, exit: Anim) -> Self {
+        let c = self.vis.cold_mut();
+        c.hover_motion = Some(cached_motion_pair(enter, exit));
+        c.hover_motion_default = false;
+        self
+    }
+
+    fn accepts_token_hover_motion(&self) -> bool {
+        self.vis.hover_motion.is_none() || self.vis.hover_motion_default
+    }
+
+    #[inline(never)]
+    fn token_hover_motion_inner(mut self, enter: Anim, exit: Anim) -> Self {
+        let c = self.vis.cold_mut();
+        c.hover_motion = Some(cached_motion_pair(enter, exit));
+        c.hover_motion_default = true;
+        self
+    }
+
+    #[inline(never)]
+    fn press_motion_inner(mut self, down: Anim, up: Anim) -> Self {
+        self.vis.cold_mut().press_motion = Some(cached_motion_pair(down, up));
+        self
+    }
+
+    fn accepts_token_press_motion(&self) -> bool {
+        self.vis.press_motion.is_none()
+    }
+
+    #[inline(never)]
+    fn token_press_motion_inner(mut self, down: Anim, up: Anim) -> Self {
+        self.vis.cold_mut().press_motion = Some(cached_motion_pair(down, up));
+        self
+    }
+
+    #[inline(never)]
+    fn hover_motion_within_inner(mut self, enter: Anim, exit: Anim) -> Self {
+        self.vis.cold_mut().hover_within = Some(cached_motion_pair(enter, exit));
+        self
+    }
+
+    #[inline(never)]
+    fn group_motion_inner(mut self, enter: Anim, exit: Anim) -> Self {
+        self.vis.cold_mut().group_motion = Some(cached_motion_pair(enter, exit));
+        self
+    }
+}
+
+const MOTION_PAIR_CACHE_LEN: usize = 8;
+
+/// Bounded, inline thread-local cache for shared `Rc<(Anim, Anim)>` motion pairs.
+///
+/// `(Anim::INSTANT, Anim::INSTANT)` gets a dedicated slot so it never competes with custom curves
+/// in the prefix-packed 8-entry MRU array (`slots`). Drained back to `0 B` on idle `rest()`.
+struct MotionPairCache {
+    instant: Option<Rc<(Anim, Anim)>>,
+    slots: [Option<Rc<(Anim, Anim)>>; MOTION_PAIR_CACHE_LEN],
+}
+
+impl MotionPairCache {
+    const fn new() -> Self {
+        Self {
+            instant: None,
+            slots: [const { None }; MOTION_PAIR_CACHE_LEN],
+        }
+    }
+}
+
+rune_core::tls::thread_local! {
+    static MOTION_PAIR_CACHE: RefCell<MotionPairCache> =
+        const { RefCell::new(MotionPairCache::new()) };
+    static MOTION_PAIR_REST_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn cached_motion_pair(enter: Anim, exit: Anim) -> Rc<(Anim, Anim)> {
+    let is_instant = crate::el::ElColdSlot::anim_eq_instant_bits(&enter)
+        && crate::el::ElColdSlot::anim_eq_instant_bits(&exit);
+    let mut need_hook = false;
+    let mut evicted = None;
+    let cached = MOTION_PAIR_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.try_borrow_mut().ok()?;
+            if is_instant {
+                if let Some(hit) = &cache.instant {
+                    return Some(Rc::clone(hit));
+                }
+                let rc = Rc::new((enter, exit));
+                cache.instant = Some(Rc::clone(&rc));
+                need_hook = true;
+                return Some(rc);
+            }
+            // `slots` stays prefix-packed (`Some`s before `None`s), so the first `None` ends lookup.
+            for i in 0..MOTION_PAIR_CACHE_LEN {
+                let Some(slot) = &cache.slots[i] else {
+                    break;
+                };
+                if anim_bits_eq(&slot.0, &enter) && anim_bits_eq(&slot.1, &exit) {
+                    let hit = Rc::clone(slot);
+                    if i != 0 {
+                        cache.slots[..=i].rotate_right(1);
+                    }
+                    return Some(hit);
+                }
+            }
+            let rc = Rc::new((enter, exit));
+            cache.slots.rotate_right(1);
+            evicted = cache.slots[0].replace(Rc::clone(&rc));
+            need_hook = true;
+            Some(rc)
+        })
+        .ok()
+        .flatten();
+    drop(evicted);
+    if need_hook {
+        register_motion_pair_rest_hook_once();
+    }
+    cached.unwrap_or_else(|| Rc::new((enter, exit)))
+}
+
+#[cold]
+#[inline(never)]
+fn register_motion_pair_rest_hook_once() {
+    let should_register = MOTION_PAIR_REST_HOOK_REGISTERED
+        .try_with(|flag| !flag.replace(true))
+        .unwrap_or(false);
+    if should_register {
+        rune_core::rest_hooks::register_thread_rest_hook(clear_motion_pair_cache);
+    }
+}
+
+fn clear_motion_pair_cache() {
+    let drained = MOTION_PAIR_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.try_borrow_mut().ok()?;
+            Some((
+                cache.instant.take(),
+                std::mem::replace(&mut cache.slots, [const { None }; MOTION_PAIR_CACHE_LEN]),
+            ))
+        })
+        .ok()
+        .flatten();
+    drop(drained);
+}
+
+/// Bit-exact equality for [`Anim`], comparing every float field with `f32::to_bits` so `-0.0` vs
+/// `+0.0`, distinct `NaN` payloads, and distinct custom curves never alias. Exhaustive
+/// destructuring ensures adding a field or variant to `Anim`, `Curve`, `Easing`, or `Velocity`
+/// fails to compile until handled here.
+fn anim_bits_eq(a: &Anim, b: &Anim) -> bool {
+    let Anim {
+        curve: ac,
+        delay: ad,
+        blend: ab,
+        velocity: av,
+        token: at,
+        preserve_reduced_easing: ap,
+        rest_within: ar,
+    } = *a;
+    let Anim {
+        curve: bc,
+        delay: bd,
+        blend: bb,
+        velocity: bv,
+        token: bt,
+        preserve_reduced_easing: bp,
+        rest_within: br,
+    } = *b;
+    curve_bits_eq(ac, bc)
+        && ad.to_bits() == bd.to_bits()
+        && ab == bb
+        && velocity_bits_eq(av, bv)
+        && at == bt
+        && ap == bp
+        && ar.map(f32::to_bits) == br.map(f32::to_bits)
+}
+
+fn curve_bits_eq(a: Curve, b: Curve) -> bool {
+    match a {
+        Curve::Spring(Spring { duration: ad, bounce: ab }) => matches!(
+            b,
+            Curve::Spring(Spring { duration: bd, bounce: bb })
+                if ad.to_bits() == bd.to_bits() && ab.to_bits() == bb.to_bits()
+        ),
+        Curve::Tween { duration: ad, easing: ae } => matches!(
+            b,
+            Curve::Tween { duration: bd, easing: be }
+                if ad.to_bits() == bd.to_bits() && easing_bits_eq(ae, be)
+        ),
+        Curve::Decay(Decay { rate: ar }) => {
+            matches!(b, Curve::Decay(Decay { rate: br }) if ar.to_bits() == br.to_bits())
+        }
+        Curve::Instant => matches!(b, Curve::Instant),
+        Curve::Hermite { duration: ad, end_velocity: av } => matches!(
+            b,
+            Curve::Hermite { duration: bd, end_velocity: bv }
+                if ad.to_bits() == bd.to_bits() && av.to_bits() == bv.to_bits()
+        ),
+    }
+}
+
+fn easing_bits_eq(a: Easing, b: Easing) -> bool {
+    match a {
+        Easing::Linear => matches!(b, Easing::Linear),
+        Easing::CubicBezier(CubicBezier { x1: ax1, y1: ay1, x2: ax2, y2: ay2 }) => matches!(
+            b,
+            Easing::CubicBezier(CubicBezier { x1: bx1, y1: by1, x2: bx2, y2: by2 })
+                if ax1.to_bits() == bx1.to_bits()
+                    && ay1.to_bits() == by1.to_bits()
+                    && ax2.to_bits() == bx2.to_bits()
+                    && ay2.to_bits() == by2.to_bits()
+        ),
+        Easing::Steps(na, pa) => matches!(b, Easing::Steps(nb, pb) if na == nb && pa == pb),
+        Easing::Piecewise(sa) => matches!(
+            b,
+            Easing::Piecewise(sb)
+                if sa.len() == sb.len()
+                    && (std::ptr::eq(sa.as_ptr(), sb.as_ptr())
+                        || sa.iter().zip(sb.iter()).all(|(&[ax, ay], &[bx, by])| {
+                            ax.to_bits() == bx.to_bits() && ay.to_bits() == by.to_bits()
+                        }))
+        ),
+    }
+}
+
+fn velocity_bits_eq(a: Velocity, b: Velocity) -> bool {
+    match a {
+        Velocity::Inherit => matches!(b, Velocity::Inherit),
+        Velocity::Zero => matches!(b, Velocity::Zero),
+        Velocity::Uniform(va) => matches!(b, Velocity::Uniform(vb) if va.to_bits() == vb.to_bits()),
+    }
+}
+
+#[cfg(test)]
+fn motion_pair_cache_counts() -> (usize, usize) {
+    MOTION_PAIR_CACHE
+        .try_with(|cell| {
+            let cache = cell.borrow();
+            (usize::from(cache.instant.is_some()), cache.slots.iter().flatten().count())
+        })
+        .unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+fn with_motion_pair_cache_borrowed<R>(f: impl FnOnce() -> R) -> R {
+    MOTION_PAIR_CACHE.with(|cell| {
+        let _guard = cell.borrow_mut();
+        f()
+    })
+}
+
+#[cfg(test)]
+#[path = "motion_cache_tests.rs"]
+mod tests;

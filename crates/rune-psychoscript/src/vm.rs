@@ -522,9 +522,10 @@ impl Vm {
         base: Base,
         compiled: &Compiled,
         clock: f64,
-    ) -> Result<(Vm, Rc<ModuleLoader>), ScriptError> {
+        host_clock: bool,
+    ) -> (Vm, Rc<ModuleLoader>) {
         let Base {
-            mut session,
+            session,
             id,
             view,
             modules,
@@ -532,15 +533,14 @@ impl Vm {
             run_task,
             dispose_abort,
         } = base;
-        session.with_user_data_mut::<Sched, _>(|s| s.set_clock(clock));
+        session.with_user_data_mut::<Sched, _>(|s| {
+            if host_clock {
+                s.set_host_clock(clock);
+            } else {
+                s.set_clock(clock);
+            }
+        });
         let loader = ModuleLoader::new(compiled.clone(), modules);
-        let entry = compiled.entry.clone();
-        session
-            .with_ctx(|ctx| {
-                let root_require = loader.make_require(ctx, entry);
-                ctx.set_global("require", root_require);
-            })
-            .map_err(ScriptError::from)?;
         let vm = Vm {
             session: RefCell::new(session),
             id,
@@ -556,7 +556,7 @@ impl Vm {
             dispose_abort,
             disposed: Cell::new(false),
         };
-        Ok((vm, loader))
+        (vm, loader)
     }
 
     /// Aborts the VM's disposal `AbortSignal` (`task.signal`) once on hot reload or teardown,

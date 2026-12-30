@@ -425,3 +425,220 @@ fn live_only_on_layout_tx_verification_commits_stay_quiet_through_a_scroll() {
     let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("of a scroll")).collect();
     assert_eq!(log, Vec::<String>::new());
 }
+
+#[test]
+fn effective_budget_prefers_env_override_and_marks_stderr_source() {
+    assert_eq!(budget::effective_budget(None, None), None);
+    assert_eq!(budget::effective_budget(Some(0.0), None), None);
+    assert_eq!(budget::effective_budget(Some(f64::NAN), None), None);
+    assert_eq!(budget::effective_budget(None, Some(8.0)), Some((8.0, false)));
+    assert_eq!(budget::effective_budget(Some(4.0), Some(8.0)), Some((4.0, true)));
+    assert_eq!(budget::effective_budget(Some(-1.0), Some(8.0)), Some((8.0, false)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn commit_budget_emits_diagnostic_without_env_var() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::{
+        App, AppSpec, Diagnostic, DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem,
+        tap_diagnostics,
+    };
+
+    static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+    struct ResetBudget;
+    impl Drop for ResetBudget {
+        fn drop(&mut self) {
+            rune_runtime::runtime::watchdog::set_commit_budget(Duration::ZERO);
+            budget::reset_for_test();
+        }
+    }
+
+    let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetBudget;
+    budget::reset_for_test();
+
+    let spec = AppSpec::new("budget", (200.0, 120.0), || (), |_, _| crate::el::el());
+    let app = App::new(spec).commit_budget(Duration::from_micros(100));
+    assert!(budget::on());
+
+    let tid = std::thread::current().id();
+    let seen: Arc<Mutex<Vec<Diagnostic>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _tap = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid
+            && diag.code() == DiagnosticCode::CommitOverBudget
+            && diag.window() == Some("budget-test-win")
+        {
+            sink.lock().unwrap_or_else(|e| e.into_inner()).push(diag.clone());
+        }
+    });
+
+    let commit = budget::Commit::start();
+    budget::add(crate::frame::profile::Phase::View, 3.0);
+    budget::add(crate::frame::profile::Phase::Layout, 1.5);
+    std::thread::sleep(Duration::from_millis(2));
+    commit.end_for(crate::runtime::CommitWhy::POLL, Some("budget-test-win"));
+
+    let list = seen.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(list.len(), 1, "expected one CommitOverBudget diagnostic: {list:?}");
+    let diag = &list[0];
+    assert_eq!(diag.subsystem(), DiagnosticSubsystem::Runtime);
+    assert_eq!(diag.severity(), DiagnosticSeverity::Degraded);
+    assert_eq!(diag.code(), DiagnosticCode::CommitOverBudget);
+    assert_eq!(diag.window(), Some("budget-test-win"));
+    assert!(diag.message().contains("view 3.0"), "{}", diag.message());
+    assert!(diag.message().contains("layout 1.5"), "{}", diag.message());
+    assert!(diag.message().contains("poll"), "{}", diag.message());
+    drop(list);
+
+    let _disabled = app.commit_budget(Duration::ZERO);
+    assert_eq!(rune_runtime::runtime::watchdog::commit_budget_ms(), None);
+}
+
+#[test]
+fn noop_on_key_up_warns_once_after_eight_unchanged_rebuilds() {
+    use crate::edit::{Key, KeyEvent, Mods};
+    take_log();
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        col()
+            .key("page")
+            .size(200.0, 200.0)
+            .on_key_up(|n: &mut u32, _, _| {
+                *n += 1;
+                true
+            })
+    }
+    let mut rt = runtime(0u32, view);
+    for _ in 0..7 {
+        rt.key_up(KeyEvent { key: Key::Up, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+    }
+    assert!(
+        take_log().into_iter().all(|l| !l.contains("nothing changed")),
+        "must not warn before 8 unchanged rebuilds"
+    );
+    for _ in 0..5 {
+        rt.key_up(KeyEvent { key: Key::Up, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(
+        log[0].contains("`on_key_up`")
+            && log[0].contains("8 times in a row")
+            && log[0].contains("tx.live_only()"),
+        "{}",
+        log[0]
+    );
+}
+
+#[test]
+fn live_only_on_key_up_and_changing_on_key_stay_quiet() {
+    use crate::edit::{Key, KeyEvent, Mods};
+    take_log();
+    fn view(n: &u32, _: &mut Cx<u32>) -> El {
+        col()
+            .key("page")
+            .size(200.0, 200.0)
+            .child(crate::el::text(format!("{n}")).key("label"))
+            .on_key_up(|_: &mut u32, _, tx: &mut Tx| {
+                tx.live_only();
+                true
+            })
+    }
+    let mut rt = runtime(0u32, view);
+    rt.on_key = Some(|n, ev, _| {
+        if ev.key == Key::Right {
+            *n += 1;
+        }
+        true
+    });
+    for i in 0..12 {
+        rt.key_up(KeyEvent { key: Key::Up, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+        // Reset the `on_key` streak every 4th press with a visible change.
+        let key = if i % 4 == 3 { Key::Right } else { Key::Left };
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log, Vec::<String>::new());
+}
+
+#[test]
+fn noop_on_press_warns_once_and_respects_perf_warn_zero() {
+    take_log();
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        col().size(200.0, 200.0).child(
+            row()
+                .key("noop-btn")
+                .size(100.0, 40.0)
+                .fill(Color::WHITE)
+                .on_press(|n: &mut u32| *n += 1),
+        )
+    }
+    {
+        let _off = FakeEnabled::new(false);
+        let mut rt = runtime(0u32, view);
+        for _ in 0..10 {
+            rt.pointer_down(20.0, 20.0);
+            rt.pointer_up(20.0, 20.0);
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(take_log().into_iter().all(|l| !l.contains("nothing changed")));
+    }
+    let mut rt = runtime(0u32, view);
+    for _ in 0..10 {
+        rt.pointer_down(20.0, 20.0);
+        rt.pointer_up(20.0, 20.0);
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("`on_press` on ") && log[0].contains("noop-btn"), "{}", log[0]);
+}
+
+#[test]
+fn noop_on_focus_change_warns_once_without_blaming_on_key() {
+    use crate::edit::{Key, KeyEvent, Mods};
+    take_log();
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        col().size(200.0, 200.0).children((0..2).map(|k| {
+            row()
+                .key(format!("item-{k}"))
+                .size(100.0, 30.0)
+                .focusable(true)
+                .on_focus_change(|n: &mut u32, _, _| *n += 1)
+        }))
+    }
+    let mut rt = runtime(0u32, view);
+    for _ in 0..12 {
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("`on_focus_change`") && !log[0].contains("`on_key`"), "{}", log[0]);
+}
+
+#[test]
+fn noop_on_window_focus_warns_once() {
+    take_log();
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        col()
+            .key("root")
+            .size(200.0, 200.0)
+            .on_window_focus(|n: &mut u32, _, _| *n += 1)
+    }
+    let mut rt = runtime(0u32, view);
+    for i in 0..10 {
+        rt.window_focus(i % 2 == 0);
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("`on_window_focus`"), "{}", log[0]);
+}

@@ -8,7 +8,7 @@ use super::control::{Control, Shared};
 use super::phases::{Event, step};
 use super::MediaRequest;
 use super::source::{MediaSource, MediaStream};
-use super::{BACKEND, HEADLESS, WakerSlot, backend, headless_clock, playback_enabled};
+use super::{BACKEND, WakerSlot, backend, headless_clock, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::NativeSurface;
 use std::path::PathBuf;
@@ -90,6 +90,59 @@ impl Player {
     pub fn stream(stream: impl Into<MediaStream>) -> Self {
         Self::new(MediaSource::Stream(stream.into()))
     }
+    /// On web (`wasm32`, with `web-video`), a live video player bound to a browser `MediaStream`
+    /// (for example from `navigator.mediaDevices.getUserMedia` or `RTCPeerConnection.ontrack`) via
+    /// `HTMLMediaElement.srcObject`.
+    ///
+    /// Typed as [`wasm_bindgen::JsValue`] (matching [`Player::js_element`]) so Rune's public API
+    /// does not pin callers to a specific `web-sys` version, while keeping [`MediaSource`]
+    /// unchanged. The stream must contain at least one live video track (`getVideoTracks()`
+    /// returning a track with `readyState == "live"`); passing `null`, `undefined`, a primitive, a
+    /// non-`MediaStream` value, or a `MediaStream` with zero live video tracks (such as an
+    /// audio-only, empty, or already-ended stream) yields a player in [`PlayerState::Failed`]
+    /// immediately (matching every other `Player` constructor) without waiting for the load
+    /// timeout.
+    ///
+    /// The player starts muted and paused (matching [`Player::new`]); call [`play`](Self::play) to
+    /// begin playback and [`set_muted`](Self::set_muted)`(false)` to hear remote audio. Live
+    /// streams have no finite length ([`duration`](Self::duration) returns `None`),
+    /// [`time`](Self::time) follows the underlying `<video>` element, and [`seek`](Self::seek),
+    /// [`seek_fast`](Self::seek_fast), [`step`](Self::step), and
+    /// [`set_looping`](Self::set_looping) are no-ops. Frames flow through the existing
+    /// `requestVideoFrameCallback` GPU upload path without CPU pixel readback.
+    ///
+    /// When the stream becomes inactive or all of its video tracks end, the player transitions to
+    /// [`PlayerState::Ended`] (non-restartable) and stops uploading frames. Transient
+    /// `MediaStreamTrack` `mute`/`unmute` events keep the player in [`PlayerState::Playing`]
+    /// holding the last frame so playback resumes automatically on `unmute`.
+    ///
+    /// The caller owns the `MediaStream` and its `MediaStreamTrack` lifetimes. Dropping the player
+    /// (and every element displaying it) detaches listeners and clears `video.srcObject = null`,
+    /// without calling `track.stop()` or `URL.revokeObjectURL`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn web_media_stream(stream: wasm_bindgen::JsValue) -> Self {
+        backend::create_media_stream(stream)
+    }
+    /// On web (`wasm32`, with `web-video`), a video player backed by a detached `<video>` element
+    /// handed to `attach` before `src` is assigned (so callers can check `canPlayType` and attach
+    /// `hls.js` or a custom `MediaSource` while keeping Rune's GPU frame upload, transport
+    /// controls, Picture-in-Picture, and WebVTT captions).
+    ///
+    /// Typed as [`wasm_bindgen::JsValue`] (matching [`Player::js_element`]) so the API does not
+    /// pin a `web-sys` version. The element is created lazily once playback is enabled (when
+    /// drawn, preloaded, played, or read via [`Player::js_element`]) with
+    /// `crossOrigin = "anonymous"`, `preload = "metadata"`, and `playsinline` set, and `attach`
+    /// runs at most once with no player locks held (not called if dropped before creation).
+    ///
+    /// Return `Some(cleanup)` to run a teardown callback (such as `hls.destroy()`) when the last
+    /// handle and displaying element drop, or when the element fails or is replaced; return `None`
+    /// otherwise. Starts muted and paused; teardown clears both `srcObject` and `src`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn web_custom(
+        attach: impl FnOnce(wasm_bindgen::JsValue) -> Option<Box<dyn FnOnce()>> + 'static,
+    ) -> Self {
+        backend::create_custom(attach)
+    }
     /// A video-only player (no audio track opened or routed), permanently muted.
     ///
     /// Useful for silent previews, looping backgrounds, or video-only feeds where the backend
@@ -122,6 +175,37 @@ impl Player {
     pub fn request(url: impl Into<String>) -> MediaRequest {
         MediaRequest::new(url)
     }
+    /// Pairs a separate video source and audio source (such as split DASH renditions) into one
+    /// synchronized [`Player`], starting muted like [`Player::new`].
+    ///
+    /// Each leg accepts a path, URL, [`MediaSource`], [`MediaStream`], or [`MediaRequest`] (so
+    /// each leg can carry its own signed URL and HTTP headers). [`source`](Self::source) returns
+    /// the video leg and [`audio_source`](Self::audio_source) returns the audio leg. Either leg
+    /// failing to open fails the whole player in [`PlayerState::Failed`]. When the two legs differ
+    /// in length, the audio leg's duration drives `duration()` and `Ended` (a shorter video leg
+    /// holds its last frame until audio ends). Live byte streams ([`MediaStream::live`]) are not
+    /// supported on either leg.
+    ///
+    /// Platform support:
+    /// - **macOS / iOS:** single `AVMutableComposition` (direct media containers; HLS `.m3u8`
+    ///   legs fail immediately).
+    /// - **Windows:** dual Media Foundation readers sharing one clock and WASAPI output (custom
+    ///   HTTP headers and remote HLS `.m3u8` legs fail immediately, matching [`Player::request`]).
+    /// - **Linux:** single-clock GStreamer `GstPipeline` with two `uridecodebin` legs (preserving
+    ///   the local-only `autoplug-select` guard for `MediaStream` legs).
+    /// - **Android:** dual `MediaExtractor` / `MediaCodec` legs sharing one `AudioTrack` clock and
+    ///   transport, with per-leg HTTP headers and finite `MediaStream` legs (API 23+ for
+    ///   `MediaStream`; HLS `.m3u8` legs fail immediately, and containers/codecs are those
+    ///   supported by the device's `MediaExtractor` and `MediaCodec`).
+    /// - **Web:** fails immediately in [`PlayerState::Failed`].
+    pub fn tracks(
+        video: impl Into<super::TrackSource>,
+        audio: impl Into<super::TrackSource>,
+    ) -> Self {
+        let video = video.into();
+        let audio = audio.into();
+        Self::create_with_audio(video.source, Kind::Video, video.headers, false, Some(audio))
+    }
 
     pub(super) fn create(
         source: MediaSource,
@@ -129,16 +213,29 @@ impl Player {
         headers: Vec<(String, String)>,
         video_only: bool,
     ) -> Self {
-        let video_only = video_only && kind == Kind::Video;
+        Self::create_with_audio(source, kind, headers, video_only, None)
+    }
+
+    fn create_with_audio(
+        source: MediaSource,
+        kind: Kind,
+        headers: Vec<(String, String)>,
+        video_only: bool,
+        audio: Option<super::TrackSource>,
+    ) -> Self {
+        let video_only = video_only && kind == Kind::Video && audio.is_none();
+        let paired_live = audio.as_ref().is_some_and(|a| source.is_live() || a.source.is_live());
         let ctl = Control {
             muted: kind == Kind::Video || video_only,
             kind,
             video_only,
+            live_stream: source.is_live(),
             ..Control::default()
         };
         let shared = Arc::new(Shared {
             source,
             headers,
+            audio,
             kind,
             video_only,
             ctl: Mutex::new(ctl),
@@ -146,18 +243,32 @@ impl Player {
             waker: WakerSlot::default(),
             notified: AtomicU64::new(0),
             native: Mutex::new(backend::Native::default()),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            text_tracks: super::text_track::TextTrackSlot::default(),
+            grade: Default::default(),
             backend: &BACKEND,
         });
         super::register_enable_hook();
-        backend::created(&shared);
+        if paired_live {
+            lock(&shared.ctl).fail(
+                "paired video and audio sources (Player::tracks) do not support live byte streams"
+                    .into(),
+            );
+        } else {
+            backend::created(&shared);
+        }
         if kind == Kind::Audio && !playback_enabled() {
-            HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
+            super::register_headless_audio(&shared);
         }
         Self { surface: NativeSurface::with_video_source(shared.clone()), shared }
     }
 
     pub fn source(&self) -> &MediaSource {
         &self.shared.source
+    }
+    /// The separate audio leg passed to [`Player::tracks`], or `None` for single-source players.
+    pub fn audio_source(&self) -> Option<&MediaSource> {
+        self.shared.audio.as_ref().map(|a| &a.source)
     }
     /// Whether this is an audio-only player from [`Player::audio`].
     pub fn is_audio(&self) -> bool {
@@ -191,6 +302,9 @@ impl Player {
     }
     /// Jump to `seconds` (clamped to the clip). Keeps playing if it was playing.
     pub fn seek(&self, seconds: f64) {
+        if lock(&self.shared.ctl).live_stream {
+            return;
+        }
         self.send(Event::Seek { to: seconds, exact: true });
     }
     /// Jump to the nearest keyframe at or before `seconds` (clamped to the clip), skipping the
@@ -210,6 +324,9 @@ impl Player {
     /// clip.seek(12.5);
     /// ```
     pub fn seek_fast(&self, seconds: f64) {
+        if lock(&self.shared.ctl).live_stream {
+            return;
+        }
         self.send(Event::Seek { to: seconds, exact: false });
     }
     /// Pause playback and step by `frames` video pictures (positive moves forward, negative moves
@@ -231,7 +348,7 @@ impl Player {
     /// clip.step(-1);
     /// ```
     pub fn step(&self, frames: i32) {
-        if self.shared.kind == Kind::Audio {
+        if self.shared.kind == Kind::Audio || lock(&self.shared.ctl).live_stream {
             return;
         }
         self.send(Event::Step(frames));
@@ -243,6 +360,9 @@ impl Player {
         }
     }
     pub fn set_looping(&self, looping: bool) {
+        if lock(&self.shared.ctl).live_stream {
+            return;
+        }
         self.edit(|c| c.looping = looping);
     }
     /// Sound plays only while unmuted. Videos start muted, audio clips unmuted.
@@ -260,9 +380,13 @@ impl Player {
             self.edit(|c| c.volume = volume.clamp(0.0, 1.0));
         }
     }
-    /// Routes sound to the platform audio output device UID (macOS: CoreAudio's
-    /// `kAudioDevicePropertyDeviceUID`, via `AVPlayer.audioOutputDeviceUniqueID`). `None`
-    /// (default) or an empty string follows the system output; other platforms record the UID.
+    /// Routes sound to the platform audio output device UID (from
+    /// [`list_audio_output_devices`](crate::list_audio_output_devices)). Applied on macOS
+    /// (`AVPlayer.audioOutputDeviceUniqueID`), Windows (WASAPI render endpoint ID), Linux
+    /// (GStreamer `pulsesink` / `pipewiresink` / `alsasink`), and web browsers supporting
+    /// `HTMLMediaElement.setSinkId`. `None` (default) or an empty string
+    /// follows the system output; other platforms record the UID without changing routing (check
+    /// [`supports_output_device`](Self::supports_output_device)).
     /// ```no_run
     /// let clip = rune_media_av::Player::audio("track.m4a");
     /// clip.set_output_device(Some("BuiltInSpeakerDevice"));
@@ -326,6 +450,19 @@ impl Player {
     pub fn is_seeking(&self) -> bool {
         backend::is_seeking(&self.shared)
     }
+    /// Whether active playback is stalled waiting for more source bytes with no buffered output
+    /// left to play (including while the item is still loading or right after a seek into bytes
+    /// that have not arrived yet).
+    ///
+    /// [`state`](Self::state) stays [`PlayerState::Playing`] while buffering so play/pause
+    /// controls keep reflecting playback intent; changes wake [`set_waker`](Self::set_waker) and
+    /// views drawing the clip. Reported on macOS and iOS (`AVPlayer`), Windows (Media Foundation),
+    /// Linux (GStreamer), web (`HTMLMediaElement`), and Android (for [`MediaSource::Stream`]
+    /// playback); returns `false` while paused, ended, failed, in headless runs, and on
+    /// unsupported backends.
+    pub fn is_buffering(&self) -> bool {
+        backend::is_buffering(&self.shared)
+    }
     /// Playback position in seconds. Video: as of the last drawn frame (or the last `seek`).
     /// Audio: read from the player when called on the main thread while it plays.
     pub fn time(&self) -> f64 {
@@ -352,6 +489,13 @@ impl Player {
     /// ```
     pub fn presented_time(&self) -> Option<f64> {
         backend::presented_time(&self.shared)
+    }
+    /// Delivery path of the most recently presented video frame (last-frame semantics).
+    ///
+    /// Returns `None` before the first frame is presented, for audio-only players, or on backends
+    /// that do not yet report a decode path.
+    pub fn decode_path(&self) -> Option<super::DecodePath> {
+        (self.shared.kind == Kind::Video).then(|| lock(&self.shared.ctl).decode_path).flatten()
     }
     /// Length in seconds, once loaded.
     pub fn duration(&self) -> Option<f64> {
@@ -406,6 +550,35 @@ impl Player {
     pub fn output_device(&self) -> Option<String> {
         lock(&self.shared.ctl).output_device.clone()
     }
+    /// Whether this target and active backend apply [`set_output_device`](Self::set_output_device)
+    /// to playback (macOS with `macos-media`, Windows with `windows-media`, Linux via GStreamer,
+    /// and web browsers that expose `HTMLMediaElement.prototype.setSinkId` with `web-audio`).
+    /// ```
+    /// let _supported = rune_media_av::Player::supports_output_device();
+    /// ```
+    pub fn supports_output_device() -> bool {
+        #[cfg(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux"
+        ))]
+        {
+            true
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
+        {
+            super::web::supports_sink_id()
+        }
+        #[cfg(not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")
+        )))]
+        {
+            false
+        }
+    }
     /// The surface video frames land in: for frame observers and draw counts.
     pub fn surface(&self) -> &NativeSurface {
         &self.surface
@@ -434,143 +607,6 @@ impl Player {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
     pub fn js_element(&self) -> Option<wasm_bindgen::JsValue> {
         backend::js_element(&self.shared)
-    }
-
-    /// Registers a WebVTT subtitle track by `url`, BCP 47 `language` tag (for example `"en"`),
-    /// and optional display `label`, returning its stable track ID.
-    ///
-    /// On web (`wasm32`, with `web-video`), tracks attach as `<track kind="subtitles">` children
-    /// of the underlying media element (immediately if it exists, or once it is created) with the
-    /// selected track in `"hidden"` mode (switching to `"showing"` during Picture-in-Picture if
-    /// opted in via [`set_pip_native_captions`](Self::set_pip_native_captions)) so the browser
-    /// fetches and parses cues while the app draws them in Rune via
-    /// [`active_text_cues`](Self::active_text_cues) or
-    /// [`active_text_cue`](Self::active_text_cue). When the track list is empty, the newly added
-    /// track is selected automatically; adding more tracks keeps the current selection (including
-    /// an explicit [`select_text_track(None)`](Self::select_text_track) disable).
-    ///
-    /// Returns `None` for empty or `file://` URLs, failed clips, or platforms without WebVTT
-    /// text-track support.
-    ///
-    /// ```no_run
-    /// let clip = rune_media_av::Player::url("https://example.com/movie.mp4");
-    /// if let Some(en) = clip.add_text_track("https://example.com/en.vtt", "en", Some("English")) {
-    ///     clip.replace_text_track(en, "https://example.com/fr.vtt", "fr", Some("French"));
-    /// }
-    /// ```
-    pub fn add_text_track(&self, url: &str, language: &str, label: Option<&str>) -> Option<u64> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::add_text_track(&self.shared, url, language, label)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            let _ = (url, language, label);
-            None
-        }
-    }
-
-    /// Replaces the WebVTT track identified by `id` in place with a new `url`, `language`, and
-    /// optional `label`, keeping `id` and whether the track is currently active.
-    ///
-    /// Calling this with the same normalized `(url, language, label)` is a no-op and returns
-    /// `true` without reloading the track. If the replaced track was active and changed, stale
-    /// cues clear immediately until the new WebVTT resource emits cues.
-    ///
-    /// Returns `false` if `id` is unknown, `url` is invalid, the clip has failed, or the platform
-    /// does not support WebVTT text tracks.
-    pub fn replace_text_track(&self, id: u64, url: &str, language: &str, label: Option<&str>) -> bool {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::replace_text_track(&self.shared, id, url, language, label)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            let _ = (id, url, language, label);
-            false
-        }
-    }
-
-    /// Removes the WebVTT track identified by `id`. If it was active, clears the active track and
-    /// any active cues and wakes windows drawing this clip.
-    ///
-    /// Returns `false` if `id` is unknown or unsupported on this platform.
-    pub fn remove_text_track(&self, id: u64) -> bool {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::remove_text_track(&self.shared, id)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            let _ = id;
-            false
-        }
-    }
-
-    /// Removes all registered WebVTT text tracks, clearing the active selection and cues.
-    /// No-op on platforms without WebVTT text-track support.
-    pub fn clear_text_tracks(&self) {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        backend::clear_text_tracks(&self.shared);
-    }
-
-    /// Selects the active WebVTT track by `id` (`Some(id)`), or disables all tracks (`None`).
-    ///
-    /// Returns `true` on web when `id` is `None` or matches a registered track; `false` when `id`
-    /// is unknown or on platforms without WebVTT text-track support.
-    pub fn select_text_track(&self, id: Option<u64>) -> bool {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::select_text_track(&self.shared, id)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            let _ = id;
-            false
-        }
-    }
-
-    /// Returns the ID of the currently selected WebVTT text track, or `None` when disabled or
-    /// unsupported.
-    pub fn active_text_track(&self) -> Option<u64> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::active_text_track(&self.shared)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            None
-        }
-    }
-
-    /// Returns the non-empty cue texts currently active on the selected WebVTT track, in DOM
-    /// order, for rendering subtitles inside Rune over the video surface.
-    ///
-    /// Views drawing this player automatically wake and re-run when browser `cuechange` updates
-    /// the active cue list. Returns an empty `Vec` when no track is active, between cues, or on
-    /// platforms without WebVTT text-track support.
-    pub fn active_text_cues(&self) -> Vec<String> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::active_text_cues(&self.shared)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            Vec::new()
-        }
-    }
-
-    /// Convenience wrapper over [`active_text_cues`](Self::active_text_cues) that joins all
-    /// simultaneous active cues with `"\n"`, returning `None` when no cue is active.
-    pub fn active_text_cue(&self) -> Option<String> {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-        {
-            backend::active_text_cue(&self.shared)
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
-        {
-            None
-        }
     }
 
     /// Whether this video clip can enter Picture-in-Picture on the current platform.
@@ -678,6 +714,33 @@ impl Player {
         }
     }
 
+    /// Allows an audio player ([`Player::audio`], [`Player::audio_stream`]) to keep playing when
+    /// the app moves to the background on Android (`Activity.onStop`).
+    ///
+    /// Defaults to `false`, so Android pauses active players and releases audio focus when the
+    /// activity stops. When `true` on an audio player, `onStop` leaves its playback state, rate,
+    /// and audio focus untouched; the app must still run its own `mediaPlayback` foreground
+    /// service and notification so Android does not stop the process. Permanent activity
+    /// destruction still releases the player.
+    ///
+    /// No-op for video players, which always pause on `onStop` on Android so they do not keep
+    /// decoding frames off-screen. Desktop, web, and iOS do not auto-pause players on
+    /// backgrounding, though audio players still record the setting.
+    pub fn set_background_playback(&self, allow: bool) {
+        if self.shared.kind != Kind::Audio {
+            return;
+        }
+        lock(&self.shared.ctl).background_playback = allow;
+    }
+
+    /// Whether this audio player is allowed to keep playing when the app moves to the background
+    /// on Android.
+    ///
+    /// Defaults to `false`, and is always `false` for video players.
+    pub fn background_playback(&self) -> bool {
+        self.shared.kind == Kind::Audio && lock(&self.shared.ctl).background_playback
+    }
+
     fn read(&self) -> MutexGuard<'_, Control> {
         if self.shared.kind == Kind::Audio && !playback_enabled() {
             self.shared.open_now();
@@ -714,6 +777,10 @@ impl Player {
             self.shared.settle(false);
         }
         backend::apply(&self.shared);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if self.shared.sync_text_tracks() {
+            self.shared.settle(false);
+        }
         self.shared.wake_windows();
     }
 }

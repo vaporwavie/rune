@@ -21,6 +21,8 @@ use crate::ui::ring::{
 use crate::ui::snapshot::{FramePoint, PanelSnapshot};
 use crate::ui::sparkline::build_memory_spark;
 use crate::ui::theme::PerfTheme;
+use crate::ui::waterfall::bounded_dash_plan;
+pub(crate) use crate::ui::waterfall::budget_dash_count;
 
 const ALPHA_EPS: f32 = 0.0005;
 
@@ -73,7 +75,7 @@ impl P995Scratch {
     }
 }
 
-thread_local! {
+rune::tls::thread_local! {
     // Reusable UI-thread scratch for histogram rolling-P99.5 polyline runs (bounded by PLOT_CAPACITY).
     static P995_SCRATCH: RefCell<P995Scratch> = const { RefCell::new(P995Scratch::new()) };
 }
@@ -182,13 +184,6 @@ pub struct StageSlice {
     pub ms: f64,
 }
 
-/// Number of horizontal budget dashes emitted for a full histogram of width `w` at pixel size `px`.
-#[inline]
-pub(crate) fn budget_dash_count(w: f32, px: f32) -> usize {
-    let min_dim = px * 0.125;
-    (((w - min_dim).max(0.0) / 7.0).floor() as usize) + 1
-}
-
 /// Auto-expanding Y-axis ceiling shared between histogram/tape charts and axis tick labels.
 pub fn compute_frame_ceil(frames: &[FramePoint], budget_ms: f32, latest_p995: Option<f32>) -> f32 {
     let mut max_seen = 0.0f64;
@@ -246,7 +241,7 @@ pub fn build_live_shape(
             let count = ring.len().min(grid.visible);
             render_vertical_bars(
                 shape.with_fixed_arity(),
-                ring.iter_tail(count),
+                &mut ring.iter_tail(count),
                 count,
                 grid,
                 [budget, ceil],
@@ -261,7 +256,7 @@ pub fn build_live_shape(
             let count = ring.len().min(grid.visible);
             render_alloc_bars(
                 shape.with_fixed_arity(),
-                ring.iter_tail(count),
+                &mut ring.iter_tail(count),
                 count,
                 ring.max_alloc_bytes(),
                 grid,
@@ -275,7 +270,7 @@ pub fn build_live_shape(
             let count = ring.len().min(grid.visible);
             render_tape_v_bars(
                 shape.with_fixed_arity(),
-                ring.iter_tail(count),
+                &mut ring.iter_tail(count),
                 count,
                 grid,
                 [budget, ceil],
@@ -330,7 +325,7 @@ pub(crate) fn build_shape_with_budget(
             let tail = tail_slice(&snap.window.frames, grid.visible);
             render_vertical_bars(
                 Shape::new(),
-                tail.iter().map(LiveBar::from_point),
+                &mut tail.iter().map(LiveBar::from_point),
                 tail.len(),
                 grid,
                 range,
@@ -351,7 +346,7 @@ pub(crate) fn build_shape_with_budget(
             let tail = tail_slice(retained, grid.visible);
             render_alloc_bars(
                 Shape::new(),
-                tail.iter().map(LiveBar::from_point),
+                &mut tail.iter().map(LiveBar::from_point),
                 tail.len(),
                 max_bytes,
                 grid,
@@ -366,7 +361,7 @@ pub(crate) fn build_shape_with_budget(
             let tail = tail_slice(&snap.window.frames, grid.visible);
             render_tape_v_bars(
                 Shape::new(),
-                tail.iter().map(LiveBar::from_point),
+                &mut tail.iter().map(LiveBar::from_point),
                 tail.len(),
                 grid,
                 range,
@@ -376,12 +371,26 @@ pub(crate) fn build_shape_with_budget(
             )
         }
         PerfChartKind::StageRing => build_stage_ring(&snap.window, theme, w, h, opts),
-        PerfChartKind::MemorySpark => {
-            build_memory_spark(snap, theme, w, h, sc, false, cfg!(target_os = "windows"))
-        }
-        PerfChartKind::MemorySparkMini => {
-            build_memory_spark(snap, theme, w, h, sc, true, cfg!(target_os = "windows"))
-        }
+        PerfChartKind::MemorySpark => build_memory_spark(
+            Shape::new(),
+            snap,
+            theme,
+            w,
+            h,
+            sc,
+            false,
+            cfg!(target_os = "windows"),
+        ),
+        PerfChartKind::MemorySparkMini => build_memory_spark(
+            Shape::new(),
+            snap,
+            theme,
+            w,
+            h,
+            sc,
+            true,
+            cfg!(target_os = "windows"),
+        ),
     }
 }
 
@@ -417,7 +426,7 @@ pub(crate) fn hairline(px: f32, limit: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn render_vertical_bars(
     mut shape: Shape,
-    bars: impl Iterator<Item = LiveBar>,
+    bars: &mut dyn Iterator<Item = LiveBar>,
     count: usize,
     grid: PixelGrid,
     [budget, ceil]: [f32; 2],
@@ -524,7 +533,7 @@ fn render_vertical_bars(
     let line_h = hairline(px, h);
     let p995_color = opaque_over(theme.p995, theme.surface_1);
     let slots = grid.visible.min(PLOT_CAPACITY);
-    let emit_bars = |mut shape: Shape, mut scratch: Option<&mut P995Scratch>| -> Shape {
+    let mut emit_bars = |mut shape: Shape, mut scratch: Option<&mut P995Scratch>| -> Shape {
         let mut run_start = 0usize;
         if let Some(sc) = scratch.as_deref_mut() {
             sc.pts.clear();
@@ -549,7 +558,6 @@ fn render_vertical_bars(
         if fixed_arity {
             let used = count.min(slots);
             let empty_prefix = slots - used;
-            let mut bars = bars;
             for slot_idx in 0..slots {
                 let bar = if slot_idx < empty_prefix {
                     None
@@ -579,13 +587,18 @@ fn render_vertical_bars(
             (false, None) => s,
         };
         if full {
-            let (dashes, dash_min) = (budget_dash_count(w, px), px * 0.125);
+            let (dashes, dash_min, (_, pitch, dash_w)) = (
+                budget_dash_count(w, px),
+                px * 0.125,
+                bounded_dash_plan(0.0, w, 3.0, 7.0),
+            );
             for d in 0..dashes {
-                let x = (d as f32) * 7.0;
-                let dw = (w - x).clamp(0.0, 3.0);
+                let x = (d as f64) * pitch;
+                let (xf, dw) = (x as f32, (f64::from(w) - x).clamp(0.0, dash_w) as f32);
                 shape = push_rect(
                     shape,
-                    (dw > 0.0 && dw >= dash_min).then_some([x, y_line, dw, line_h]),
+                    (xf.is_finite() && dw > 0.0 && dw >= dash_min)
+                        .then_some([xf, y_line, dw, line_h]),
                 );
             }
         } else {
@@ -628,7 +641,7 @@ fn render_vertical_bars(
 #[allow(clippy::too_many_arguments)]
 fn render_alloc_bars(
     mut shape: Shape,
-    bars: impl Iterator<Item = LiveBar>,
+    bars: &mut dyn Iterator<Item = LiveBar>,
     count: usize,
     max_bytes: u64,
     grid: PixelGrid,
@@ -650,7 +663,6 @@ fn render_alloc_bars(
         } else {
             0.0
         };
-        let mut bars = bars;
         for slot_idx in 0..slots {
             let bar = if slot_idx < empty_prefix {
                 None
@@ -699,7 +711,7 @@ fn render_alloc_bars(
 #[allow(clippy::too_many_arguments)]
 fn render_tape_v_bars(
     mut shape: Shape,
-    bars: impl Iterator<Item = LiveBar>,
+    bars: &mut dyn Iterator<Item = LiveBar>,
     count: usize,
     grid: PixelGrid,
     [budget, ceil]: [f32; 2],
@@ -770,7 +782,6 @@ fn render_tape_v_bars(
     if fixed_arity {
         let slots = grid.visible.min(PLOT_CAPACITY);
         let empty_prefix = slots - count.min(slots);
-        let mut bars = bars;
         for slot_idx in 0..slots {
             let bar = if slot_idx >= empty_prefix {
                 bars.next()

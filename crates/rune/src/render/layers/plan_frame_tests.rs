@@ -46,6 +46,7 @@ fn a_layerless_frame_plans_nothing() {
 fn one_layer_left_of_a_burst_reads_no_spare() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.layers.spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let burst = burst();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst, (256, 256));
@@ -124,6 +125,7 @@ fn a_list_showing_twelve_and_thirteen_cached_rows_by_turns_allocates_nothing() {
 fn a_menu_after_a_burst_opens_and_closes_without_allocating() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.layers.spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let burst = burst();
     let menu = &burst[..3];
@@ -453,13 +455,13 @@ fn in_place_rejects_active_element_shader_layers() {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
-        isolated: false,
+        isolated: false, filter: crate::render::LayerFilter::Linear, mips: false,
         blur: 0.0,
         blur_atlas: false,
         shader,
         mask: None,
         motion_blur: None, motion_blur_reach: [0.0; 2],
-        drop_shadow: None, drop_shadow_reach: [0.0; 4],
+        drop_shadow: None, drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4],
         scroll_fade_blur: None, fade_stops: None,
         support: 0.0,
         cache: None,
@@ -469,7 +471,7 @@ fn in_place_rejects_active_element_shader_layers() {
         free: false, hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
-        inline_cutout: cutout::InlineCutout::None,
+        inline_cutout: cutout::InlineCutout::None, dither: Default::default(),
     };
     let rect = [0.0, 0.0, 32.0, 32.0];
     let cases = [
@@ -488,18 +490,17 @@ fn in_place_rejects_active_element_shader_layers() {
 }
 
 /// High-layer-count headroom regression test: a 1,280-layer burst (25% above the 1,024-layer
-/// burst, ~12,800 non-sampler descriptors on Windfoil across `base` + `composite` bind groups)
-/// prepares, draws, and submits cleanly without descriptor-heap exhaustion or device loss under
-/// the `16_384` `MAX_VIEWS` cap (especially on Windows D3D12's static shader-visible heap).
+/// burst; 20,480 slots on Windfoil / 17,920 on Classic, 14–16 slots/target with DX12's
+/// `sampler_index_buffer` SRV) prepares, draws, and submits cleanly under `MAX_VIEWS` (`32_768`).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn high_layer_count_burst_fits_within_16384_descriptor_limit_with_headroom() {
+fn high_layer_count_burst_fits_within_32768_descriptor_limit_with_headroom() {
     const LAYERS: usize = 1_280;
     let Some(gpu) = Gpu::test_headless() else { return };
     let limit = gpu.device.limits().max_non_sampler_bindings;
     assert!(
         limit <= super::super::device::MAX_VIEWS,
-        "device must enforce MAX_VIEWS (16_384), got {limit}",
+        "device must enforce MAX_VIEWS (32_768), got {limit}",
     );
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
@@ -669,7 +670,7 @@ fn cached_target_count_cap_prevents_descriptor_exhaustion() {
 
     // 2,048 distinct 32x32 El::cache scopes (64x64 bucket = 16 KiB @ 4 B/px = 32 MiB raw total).
     // Without MAX_RETAINED_TARGETS = 1,024 this would allocate 2,048 targets and blow past
-    // D3D12's MAX_VIEWS = 16,384 descriptor heap limit.
+    // D3D12's MAX_VIEWS = 32,768 descriptor heap limit (14–16 slots/target).
     let count = 2048u64;
     let scene: Vec<Instance> = (0..count)
         .flat_map(|id| {
@@ -913,15 +914,15 @@ fn sdr_and_hdr_default_layer_budgets_scale_with_bpp_and_preserve_override() {
         (0..count).flat_map(|_| group([0.0, 0.0, 512.0, 512.0], 0.0)).collect()
     };
 
-    let sdr_budget = default_cache_budget_for_bpp(4);
-    let hdr_budget = default_cache_budget_for_bpp(8);
-    let sdr_spare = spare_bytes_for_bpp(4);
-    let hdr_spare = spare_bytes_for_bpp(8);
-    let max_cached_512 = (sdr_budget / (512 * 512 * 4)) as usize;
-    let max_spare_512 = (sdr_spare / (512 * 512 * 4)) as usize;
-
     // 1. SDR Bgra8Unorm (4 B/px): scales cache and spare caps proportionally to 4 B/px.
     let mut renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
+    let sdr_budget = default_cache_budget_for_bpp(4);
+    let hdr_budget = default_cache_budget_for_bpp(8);
+    let sdr_spare = renderer.layers.spare_policy.max_bytes_for_bpp(4);
+    let hdr_spare = renderer.layers.spare_policy.max_bytes_for_bpp(8);
+    assert_eq!(hdr_spare, sdr_spare * 2);
+    let max_cached_512 = (sdr_budget / (512 * 512 * 4)) as usize;
+    let max_spare_512 = (sdr_spare / (512 * 512 * 4)) as usize;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(max_cached_512 as u64 + 2), (512, 512));
     assert_eq!(renderer.cache_budget(), sdr_budget);
     assert_eq!(renderer.layer_stats().targets, max_cached_512);

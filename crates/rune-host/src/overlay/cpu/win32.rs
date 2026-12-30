@@ -93,7 +93,8 @@ impl OverlayCore {
             .with_visible(false)
             .with_skip_taskbar(true)
             .with_undecorated_shadow(false)
-            .with_no_redirection_bitmap(flags.no_redirection_bitmap);
+            .with_no_redirection_bitmap(flags.no_redirection_bitmap)
+            .with_drag_and_drop(false);
         if let Some(p) = placement::position(event_loop, self.at, &self.options, self.pointer_edge) {
             attrs = attrs.with_position(p);
         }
@@ -151,8 +152,11 @@ impl OverlayCore {
         let a11y = if crate::a11y::env_a11y_disabled() {
             None
         } else {
-            wake.and_then(|w| crate::a11y_host::Adapter::new(&window, w))
+            wake.and_then(|w| crate::a11y_host::Adapter::new(&window, self.wrap_a11y_wake(w)))
         };
+        if a11y.is_none() {
+            self.a11y_woken = None;
+        }
         let scale = crate::window::backing_scale(&window);
         let size = layered::bounded_layered_size(self.at.size, scale);
         let mut engine = CpuPaintEngine::new(RealLayeredSeam, cpu_overlay_threads());
@@ -189,6 +193,7 @@ impl OverlayCore {
             scale,
             size,
         });
+        self.sync_raw_handles();
         self.sync_window_backdrop(app.rt_mut(), false);
         crate::sync::lock_unpoisoned(&self.shared.failure).take();
         self.set_availability_notify(app, Availability::Available);
@@ -259,11 +264,13 @@ impl OverlayCore {
         }
         let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) else { return true };
         self.resume_live(app);
+        let prev_origin = self.origin;
         if prev_size != self.at.size { self.resized(app, event_loop); }
         if !fading { self.settle_before_reveal(app.rt_mut()); }
         if self.position_owner.is_managed() { self.place_window(app.rt_mut(), event_loop, &window); }
         else { self.sync_origin(app.rt_mut(), &window); }
-        self.rescale_cpu(app, crate::window::backing_scale(&window));
+        let scale = self.take_show_scale(crate::window::backing_scale(&window), self.origin != prev_origin);
+        self.rescale_cpu(app, scale);
         if let Some(cpu) = self.cpu.as_mut() { cpu.engine.invalidate_full(); }
         let now = crate::time::now();
         let (animating, _dt) = frame::step(app, &mut self.clock, now, false);
@@ -306,7 +313,7 @@ impl OverlayCore {
         }
         self.show_window(app, &window, fade);
         self.sync_window_backdrop(app.rt_mut(), true);
-        frame::record_presented(false);
+        frame::record_presented(false, app.rt().text.async_fallbacks_unresolved());
         let after_ids = app.rt_mut().take_after_presented();
         self.record_overlay_presented(app, after_ids, Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false }));
         self.note_overlay_committed(app, false, true);
@@ -363,7 +370,14 @@ impl OverlayCore {
     #[doc(hidden)] pub fn rescale_cpu(&mut self, app: &mut dyn OverlayApp, scale: f32) {
         let Some(cpu) = self.cpu.as_mut() else { return };
         let next_size = layered::bounded_layered_size(self.at.size, scale);
-        if (cpu.scale - scale).abs() < f32::EPSILON && cpu.size == next_size { return; }
+        if (cpu.scale - scale).abs() < f32::EPSILON && cpu.size == next_size {
+            if (app.rt().window_scale() - scale).abs() > f32::EPSILON {
+                app.rt_mut().set_viewport(self.at.size, scale);
+                self.publish_screen_transform(app.rt());
+                self.dirty = true;
+            }
+            return;
+        }
         (cpu.scale, cpu.size) = (scale, next_size);
         cpu.engine.invalidate_full();
         app.rt_mut().set_viewport(self.at.size, scale);
@@ -386,8 +400,10 @@ impl OverlayCore {
         let cpu = self.cpu.take();
         self.clear_screen_transform();
         if let Some(CpuOverlay { a11y, engine, window, .. }) = cpu {
+            self.clear_raw_handles();
             drop(a11y);
             drop(engine);
+            self.drop_target.clear(Some(&window));
             self.native.take();
             self.backdrop_tracker = Default::default();
             drop(window);
@@ -401,6 +417,8 @@ impl OverlayCore {
             self.sync_window_backdrop(app.rt_mut(), false);
         }
         self.take_window_requests(app.rt_mut());
+        self.begin_drag_out(app.rt_mut());
+        self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         if self.options.keys.takes_keys() && let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) {
             let focused = window.has_focus();
@@ -498,7 +516,7 @@ impl OverlayCore {
                 if degraded != prev_degraded {
                     *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
                 }
-                frame::record_presented(false);
+                frame::record_presented(false, app.rt().text.async_fallbacks_unresolved());
             }
             CpuPaintOutcome::Unchanged { degraded } => {
                 committed = true;
@@ -538,16 +556,22 @@ impl OverlayCore {
             if app.rt().has_pending_subtree_captures() {
                 let rt = app.rt_mut();
                 let requests = rt.take_subtree_captures();
-                if let Some(cpu) = self.cpu.as_mut() {
-                    for (id, key) in requests {
-                        let res = cpu.engine.painter.capture_subtree_core(rt, &key);
-                        rt.resolve_subtree_capture(id, res);
-                    }
-                } else {
-                    for (id, key) in requests {
-                        let res = rt.capture_subtree_pixels_core(&key);
-                        rt.resolve_subtree_capture(id, res);
-                    }
+                let detached = rt.take_detached_captures();
+                for (id, key, options) in requests {
+                    let res = match (self.cpu.as_mut(), options) {
+                        (Some(cpu), Some(o)) => cpu.engine.painter.capture_subtree_with_core(rt, &key, o),
+                        (Some(cpu), None) => cpu.engine.painter.capture_subtree_core(rt, &key),
+                        (None, Some(o)) => rt.capture_subtree_pixels_with_core(&key, o),
+                        (None, None) => rt.capture_subtree_pixels_core(&key),
+                    };
+                    rt.resolve_subtree_capture(id, res);
+                }
+                for (id, root, size, opts) in detached {
+                    let res = match self.cpu.as_mut() {
+                        Some(cpu) => cpu.engine.painter.capture_el_with_core(rt, *root, size, opts),
+                        None => rt.capture_el_pixels_with_core(*root, size, opts),
+                    };
+                    rt.resolve_subtree_capture(id, res);
                 }
                 self.dirty = true;
             }

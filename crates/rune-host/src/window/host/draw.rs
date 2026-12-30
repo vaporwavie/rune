@@ -21,12 +21,12 @@ use crate::window::handle::native_window_number;
 use crate::window::state::{RestEvent, rest};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::acquire;
-use crate::window::surface::{BackoffEvent, Missed, Presented, Win, reblend_core};
+use crate::window::surface::{BackoffEvent, Missed, Presented, Win};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::window::surface::RedrawEvent;
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
+    TIMER_FRAME, TimeoutCause, acquire_with_cause,
     frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]
@@ -86,14 +86,13 @@ impl Host {
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
         let Some(guard) = frame::DrawGuard::enter(self) else { return };
         #[cfg(target_os = "macos")]
-        guard.host.revoke_metal_pose_lease();
-        #[cfg(target_os = "macos")]
         rune_objc::autoreleasepool(|| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
         guard.host.draw_inner(resizing, from_display_tick);
     }
 
     fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
+        self.revoke_stall_present();
         self.reset_frame_hold();
         if self.poll_gpu_loss() {
             return;
@@ -101,13 +100,18 @@ impl Host {
         // Windows: a window still on the CPU renderer draws there (`cpu_frame`).
         #[cfg(target_os = "windows")]
         {
+            if self.transparent_cpu_fallback.is_pending() {
+                return;
+            }
             self.chores.note_frame_turn();
             self.look();
-            self.hand_over_if_done();
+            if cfg!(feature = "dx12-backend") {
+                self.hand_over_if_done();
+            }
             if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
                 return self.draw_cpu(resizing);
             }
-            if self.try_draw_drag_resize() {
+            if !cfg!(feature = "dx12-backend") || self.try_draw_drag_resize() {
                 return;
             }
         }
@@ -129,18 +133,21 @@ impl Host {
             self.sync_macos_launch_activity();
             return;
         }
+        if let Some((_, renderer)) = self.gpu.as_mut() {
+            renderer.core.layers.frame_seq = renderer.core.layers.frame_seq.saturating_add(1);
+        }
         let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
         let saved_attempt = frame_scope.saved_attempt();
+        let mut state = FrameState::default();
+        state.frame_scope = frame_scope;
         let mut frame = WindowFrame {
             host: self,
             resizing,
             from_display_tick,
-            state: FrameState {
-                frame_scope,
-                ..FrameState::default()
-            },
+            state,
         };
         let _outcome = host_step::run(&mut frame);
+        frame.state.clear_looped();
         #[cfg(target_os = "macos")]
         self.sync_macos_launch_activity();
         #[cfg(target_os = "windows")]
@@ -196,8 +203,6 @@ impl Host {
     #[cfg(target_os = "macos")]
     timeout_cause: Option<TimeoutCause>,
     frame_decision: crate::window::surface::FrameDecision,
-    #[doc(hidden)] pub pose_plan: Option<crate::present::PosePlan>,
-    encoded_present_frame_id: Option<crate::present::FrameId>,
     #[doc(hidden)] pub quiet_tick: QuietTick,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
@@ -238,6 +243,24 @@ impl Host {
     under_alpha_checked: bool,
     #[cfg(target_os = "windows")]
     win32_ime: reacquire::DeferredIme,
+}
+
+impl FrameState {
+    /// Recycles any checked-out `loop_step` patched-indices buffer before clearing `looped` so
+    /// `LOOP_PATCHED_IN_FLIGHT` stays balanced across fallback paths, early exits, and unwinds.
+    #[inline]
+    fn clear_looped(&mut self) {
+        if let Some(buf) = self.looped.take() {
+            quiet::recycle_loop_patched_scratch(buf);
+        }
+    }
+}
+
+impl Drop for FrameState {
+    #[inline]
+    fn drop(&mut self) {
+        self.clear_looped();
+    }
 }
 
 #[doc(hidden)] pub struct WindowFrame<'a> {
@@ -316,29 +339,135 @@ impl WindowFrame<'_> {
         Ok(())
     }
 
+    fn window_needs_reblend(&self) -> bool {
+        let rt = self.host.app.rt();
+        let srgb = self
+            .host
+            .gpu
+            .as_ref()
+            .is_some_and(|(_, renderer)| renderer.srgb_blend() != rt.srgb_blend());
+        let depth = self.host.wide_color_depth != rt.wide_color_depth()
+            && self
+                .host
+                .win
+                .as_ref()
+                .is_some_and(|l| crate::window::is_wide_color_config(&l.config));
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        let hdr10 = self.host.wayland
+            && !self.host.wide_color
+            && self.host.win.as_ref().is_some_and(|l| {
+                l.surface_ok
+                    && l.surface.is_some()
+                    && l.config.width > 0
+                    && l.config.height > 0
+                    && l.native.wayland_hdr10.needs_reconfigure(
+                        crate::window::surface::wayland_hdr10::any_visible_hdr10_surface(
+                            &rt.surfaces,
+                            (l.config.width, l.config.height),
+                        ),
+                        crate::window::is_wide_color_config(&l.config),
+                    )
+            });
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+        let hdr10 = false;
+        srgb || depth || hdr10
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+    fn clear_wayland_hdr10_unavailable_if_idle(&mut self) {
+        let Some(l) = self.host.win.as_mut() else { return };
+        if l.native.wayland_hdr10.is_unavailable() && l.config.width > 0 && l.config.height > 0 {
+            let want = crate::window::surface::wayland_hdr10::any_visible_hdr10_surface(
+                &self.host.app.rt().surfaces,
+                (l.config.width, l.config.height),
+            );
+            l.native.wayland_hdr10.clear_unavailable_if_idle(want);
+        }
+    }
+
     fn reblend_surface(&mut self) -> bool {
+        self.reblend_surface_inner(None)
+    }
+
+    fn reblend_surface_after_step(&mut self, info: &mut crate::frame::host_step::StepInfo) -> bool {
+        self.reblend_surface_inner(Some(info))
+    }
+
+    fn reblend_surface_inner(&mut self, after_step: Option<&mut crate::frame::host_step::StepInfo>) -> bool {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut())
         else {
             return false;
         };
+        #[cfg(target_os = "windows")]
+        l.wait_present_worker();
         let Some(surface) = l.surface.as_ref() else {
             return false;
         };
-        let ok = reblend_core(
-            surface,
-            gpu,
-            &mut l.config,
-            renderer,
-            &mut l.alpha,
-            self.host.app.rt_mut(),
-            &mut self.host.wide_color_depth,
-            Some(&mut self.host.meter),
-        );
-        if ok {
+        let rt = self.host.app.rt_mut();
+        let prev_rt_srgb = rt.srgb_blend();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        let hdr_outcome = if self.host.wayland
+            && !self.host.wide_color
+            && l.surface_ok
+            && l.config.width > 0
+            && l.config.height > 0
+        {
+            let want = crate::window::surface::wayland_hdr10::any_visible_hdr10_surface(
+                &rt.surfaces,
+                (l.config.width, l.config.height),
+            );
+            l.native.wayland_hdr10.sync(
+                surface,
+                gpu,
+                &mut l.config,
+                renderer,
+                &mut l.alpha,
+                rt,
+                want,
+                Some(&mut self.host.meter),
+            )
+        } else {
+            crate::window::surface::wayland_hdr10::Hdr10Sync::PassThrough
+        };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        let (ok, bumped) = match hdr_outcome {
+            crate::window::surface::wayland_hdr10::Hdr10Sync::Handled { reconfigured } => (true, reconfigured),
+            crate::window::surface::wayland_hdr10::Hdr10Sync::Failed => (false, false),
+            crate::window::surface::wayland_hdr10::Hdr10Sync::PassThrough => {
+                let needs_core = renderer.srgb_blend() != rt.srgb_blend()
+                    || (self.host.wide_color_depth != rt.wide_color_depth()
+                        && crate::window::is_wide_color_config(&l.config));
+                if needs_core {
+                    let ok = crate::window::surface::wayland_color::reblend_window_surface(
+                        &l.window, surface, gpu, &mut l.config, renderer, &mut l.alpha, rt,
+                        &mut self.host.wide_color_depth, Some(&mut self.host.meter),
+                    );
+                    (ok, ok)
+                } else {
+                    (true, false)
+                }
+            }
+        };
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+        let (ok, bumped) = {
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            let ok = crate::window::surface::wayland_color::reblend_window_surface(
+                &l.window, surface, gpu, &mut l.config, renderer, &mut l.alpha, rt,
+                &mut self.host.wide_color_depth, Some(&mut self.host.meter),
+            );
+            #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+            let ok = crate::window::surface::reblend_core(
+                surface, gpu, &mut l.config, renderer, &mut l.alpha, rt,
+                &mut self.host.wide_color_depth, Some(&mut self.host.meter),
+            );
+            (ok, ok)
+        };
+        let cur_rt_srgb = rt.srgb_blend();
+        if bumped {
             l.bump_swap_generation();
         }
         if ok && crate::window::is_wide_color_config(&l.config) {
-            self.host.wide_color_blend = if self.host.app.rt().srgb_blend() {
+            self.host.wide_color_blend = if cur_rt_srgb {
                 crate::WideColorBlend::Srgb
             } else {
                 crate::WideColorBlend::Linear
@@ -351,11 +480,18 @@ impl WindowFrame<'_> {
         if ok {
             l.note_surface_configured();
         }
+        if ok && let Some(info) = after_step && cur_rt_srgb != prev_rt_srgb {
+            self.state.ran_loop_step = false;
+            self.state.clear_looped();
+            let more = self.host.app.frame(0.0);
+            info.runtime_animating |= more;
+            info.animating |= more;
+        }
         ok
     }
 
-    #[cfg(target_os = "macos")]
-    fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
         !hidden
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
@@ -363,15 +499,63 @@ impl WindowFrame<'_> {
             && !rt.loop_check_on()
     }
 
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn wants_native_carets(
+        hidden: bool,
+        full_screen: bool,
+        rt: &RuntimeCore,
+        tracing: bool,
+        setup_failed: bool,
+        env_enabled: bool,
+    ) -> bool {
+        env_enabled
+            && !full_screen
+            && !setup_failed
+            && Self::wants_native_dot_cycles(hidden, rt, tracing)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_macos_native_paint_flags(hidden: bool, tracing: bool, l: &Win, rt: &mut RuntimeCore) {
+        let nd = Self::wants_native_dot_cycles(hidden, rt, tracing);
+        let nc = Self::wants_native_carets(
+            hidden,
+            l.is_full_screen(),
+            rt,
+            tracing,
+            l.native.carets.setup_failed(),
+            crate::platform::macos::caret::ca_carets_enabled(),
+        );
+        rt.paint.set_native_materials(l.native.materials.native());
+        rt.paint.set_native_dot_cycles(nd);
+        rt.paint.set_native_carets(nc);
+    }
+
     #[cfg(target_os = "macos")]
     fn ensure_dot_cycles_for_capture(&mut self, info: &mut StepInfo) {
         let tracing = self.host.is_tracing();
-        if !Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing)
-            && !self.host.app.rt().paint.host_dot_cycles().is_empty()
-        {
-            self.host.app.rt_mut().paint.set_native_dot_cycles(false);
+        let (full_screen, setup_failed) = self
+            .host
+            .win
+            .as_ref()
+            .map_or((false, false), |l| (l.is_full_screen(), l.native.carets.setup_failed()));
+        let rt = self.host.app.rt();
+        let wants_dc = Self::wants_native_dot_cycles(self.state.hidden, rt, tracing);
+        let wants_ca = Self::wants_native_carets(
+            self.state.hidden,
+            full_screen,
+            rt,
+            tracing,
+            setup_failed,
+            crate::platform::macos::caret::ca_carets_enabled(),
+        );
+        let demote_dc = !wants_dc && !rt.paint.host_dot_cycles().is_empty();
+        let demote_ca = !wants_ca && !rt.paint.host_carets().is_empty();
+        if demote_dc || demote_ca {
+            let paint = &mut self.host.app.rt_mut().paint;
+            if !wants_dc { paint.set_native_dot_cycles(false); }
+            if !wants_ca { paint.set_native_carets(false); }
             self.state.ran_loop_step = false;
-            self.state.looped = None;
+            self.state.clear_looped();
             let more = self.host.app.frame(0.0);
             info.runtime_animating |= more;
             info.animating |= more;
@@ -396,15 +580,31 @@ impl WindowFrame<'_> {
     #[cfg(target_os = "macos")]
     fn prepare_macos_acquire(&mut self) -> bool {
         let may_restore = self.host.life.shown() && self.host.life.uncovered() || self.host.launcher();
+        let rt = self.host.app.rt();
+        let want_after = !self.state.hidden && rt.has_pending_after_presented();
+        let keep_after = want_after || self.host.after_presented.has_pending_drawable();
+        let obs_on = self.host.frame_reports.obs_fast_path_target().is_some();
         if let Some(l) = self.host.win.as_mut() {
             if may_restore {
                 let _ = l.restore_hidden_drawable_internal();
             }
-            if !self.state.hidden
-                && (self.host.app.rt().has_pending_after_presented()
-                    || self.host.app.rt().wants_present_feedback())
-            {
+            if want_after {
                 l.ensure_after_presented_hook();
+            }
+            if let Some(log) = l.native.present_log.as_ref() {
+                if !keep_after && log.has_temporary_callbacks() {
+                    log.set_after_presented_active(false);
+                }
+                let hw_period = l.native.pacing.as_ref().map(|p| p.hw_period());
+                if obs_on && let Some(period) = hw_period {
+                    log.set_expected_period(period);
+                }
+                log.set_obs_active(obs_on);
+                let tracks_fifo = !self.state.hidden
+                    && !self.state.live_resize
+                    && !l.native.materials.presents_with_transaction()
+                    && crate::window::surface::present_mode_tracks_fifo_drain(l.config.present_mode);
+                log.note_fifo_acquire(if tracks_fifo { self.state.target } else { None }, hw_period);
             }
         }
         let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {

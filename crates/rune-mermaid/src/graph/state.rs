@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rune::Color;
+use crate::compat::Color;
 
 use super::lenient::{Lenient, Reader};
 use crate::canvas::parts::Names;
@@ -120,9 +120,15 @@ impl Lenient for Parser {
         (self.d.states.len(), self.d.edges.len())
     }
     fn undo(&mut self, (states, edges): (usize, usize)) {
-        self.d.states.truncate(states);
         self.d.edges.truncate(edges);
-        self.ids.retain(|_, &mut i| i < states);
+        if self.d.states.len() <= states {
+            return;
+        }
+        for (off, state) in self.d.states.drain(states..).enumerate() {
+            if self.ids.get(&state.id) == Some(&(states + off)) {
+                self.ids.remove(&state.id);
+            }
+        }
     }
     fn read_statement(&mut self, s: &str) -> Option<()> {
         self.statement(s)
@@ -505,7 +511,7 @@ pub(crate) fn draw(d: &StateDiagram, paint: &DiagramStyle, hover: Option<(Hover,
             }
         })
         .collect();
-    let clusters: Vec<ClusterSpec> = d.composites.iter().map(|c| ClusterSpec { title: c.title.clone(), parent: c.parent }).collect();
+    let clusters: Vec<ClusterSpec> = d.composites.iter().map(|c| ClusterSpec { title: c.title.clone(), parent: c.parent, dir: None }).collect();
     let names = Names::new(d.states.iter().map(|s| s.id.clone()).collect(), &d.edges, Vec::new());
     let mut c = layered_canvas(d.dir, &nodes, &names.nodes, &d.edges, &clusters, &SPACING, paint, hover)?;
     c.names = names;

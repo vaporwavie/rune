@@ -4,7 +4,8 @@ use std::time::Duration;
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::event::{
     DeviceEvent, DeviceEvents, DeviceId, ElementState, Event, Force, Ime, InnerSizeWriter,
-    MouseButton, MouseScrollDelta, RawKeyEvent, StartCause, Touch, TouchPhase, WindowEvent,
+    MouseButton, MouseScrollDelta, MouseScrollSource, RawKeyEvent, StartCause, Touch, TouchPhase,
+    WindowEvent,
 };
 use crate::event_loop::{
     ControlFlow, EventLoopClosed, EventLoopError, ExternalError, NotSupportedError, OsError,
@@ -118,12 +119,40 @@ fn force_normalization_and_event_variants() {
     };
     assert!(matches!(token_ev, WindowEvent::ActivationTokenDone { serial: AsyncRequestSerial(9), .. }));
 
+    assert_eq!(MouseScrollSource::default(), MouseScrollSource::Unknown);
     let wheel = WindowEvent::MouseWheel {
         device_id: DeviceId(1),
         delta: MouseScrollDelta::LineDelta(0.0, -3.0),
         phase: TouchPhase::Moved,
+        source: MouseScrollSource::Wheel,
+        inverted: None,
+        momentum: None,
+        may_begin: Some(false),
+        momentum_follows: None,
+        time: Some(Duration::from_millis(42)),
     };
-    assert!(matches!(wheel, WindowEvent::MouseWheel { .. }));
+    assert!(matches!(
+        wheel,
+        WindowEvent::MouseWheel {
+            may_begin: Some(false),
+            momentum_follows: None,
+            time: Some(t),
+            ..
+        } if t == Duration::from_millis(42)
+    ));
+    let moved = WindowEvent::CursorMoved {
+        device_id: DeviceId(1),
+        position: PhysicalPosition::new(10.0, 20.0),
+        time: Some(Duration::from_millis(50)),
+    };
+    let press = WindowEvent::MouseInput {
+        device_id: DeviceId(1),
+        state: ElementState::Pressed,
+        button: MouseButton::Left,
+        time: None,
+    };
+    assert!(matches!(moved, WindowEvent::CursorMoved { time: Some(t), .. } if t == Duration::from_millis(50)));
+    assert!(matches!(press, WindowEvent::MouseInput { time: None, .. }));
     assert_eq!(MouseButton::Other(4), MouseButton::Other(4));
     assert_eq!(Ime::Commit("ok".into()), Ime::Commit("ok".into()));
     assert_eq!(WindowEvent::ThemeChanged(Theme::Dark), WindowEvent::ThemeChanged(Theme::Dark));

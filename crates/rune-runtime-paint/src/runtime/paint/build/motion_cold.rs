@@ -79,10 +79,11 @@ impl NodeLoopSample {
 ) -> NodeLoopSample {
     let lnow = scene.store().node_time(n.id);
     let loop_value = Some(track.sample_at(lnow, clock, reduced_motion));
-    // Reduced motion holds a loop that isn't essential (`LoopTrack::held`); one whose held
-    // pose no longer changes is one a loop-only step needn't draw.
+    // Reduced motion holds a loop that isn't essential (`LoopTrack::held`), and a finished finite
+    // track rests at its end pose (`LoopTrack::has_ended`); neither changes with time once still,
+    // so a loop-only step needn't draw it.
     let loop_held = track.held(reduced_motion);
-    let loop_still = track.held_still(lnow, reduced_motion);
+    let loop_still = track.held_still(lnow, reduced_motion) || track.has_ended(lnow);
     if fades(n.looping.as_deref().copied())
         && let Some(v) = loop_value
     {
@@ -159,7 +160,12 @@ impl NodeLoopSample {
     } else {
         base
     };
-    (live_cap * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5
+    let mb = (live_cap * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5;
+    let re = n.vis.cold.rare_extra_get().and_then(|e| e.render_effect.as_deref()).map_or(0.0, |c| {
+        let r = c.scaled(sc * s).reach_px();
+        r[0].max(r[1]).max(r[2]).max(r[3])
+    });
+    mb + re
 }
 
 #[cold]
@@ -182,10 +188,11 @@ impl NodeLoopSample {
     launches: &flights::Launches,
     node_id: NodeId,
     n: &Node,
+    local_size: (f32, f32),
     rect_pt: [f32; 4],
     sc: f32,
 ) -> Option<(f32, [f32; 2])> {
-    pose::flight_cover(launches, node_id, n, rect_pt, sc)
+    pose::flight_cover(launches, node_id, n, local_size, rect_pt, sc)
 }
 
 #[cold]
@@ -270,11 +277,12 @@ impl NodeLoopSample {
 #[inline(never)]
 #[doc(hidden)] pub fn snap_moving_node(
     pixel_snap: &mut pixel_snap::Glides,
-    scene: &Scene,
+    sctx: scene_access::SceneReadCtx<'_>,
     n: &Node,
     p: &rune_motion::Presented,
     a: MovingSnapArgs<'_>,
 ) -> ([f32; 4], Option<pixel_snap::Parent>) {
+    let scene = sctx.scene;
     let snap_px = |v: f32| grid(v, a.s) * a.s;
     let growth_row = a.row_h >= 0.0;
     let mut frac_applied = false;
@@ -284,7 +292,7 @@ impl NodeLoopSample {
         && (!a.is_flight || (a.flight_dest_none && a.has_children && pixel_snap::frames(&n.vis)))
         && n.above.is_none()
         && let (Some(rest_key), Some((exact_rest, rest_y64))) =
-            (a.rest, scene.exact_rest_with_y_f64(n.id))
+            (a.rest, scene_access::exact_rest_with_y_f64(sctx, n.id))
     {
         let rf = pose::rest_size_frac(scene, n, a.size_frac);
         let rsz = [
@@ -326,7 +334,7 @@ impl NodeLoopSample {
         if a.pcold.in_scroll
             && a.s > 0.0
             && a.s.is_finite()
-            && let Some((exact_now, now_y64, _)) = scene.exact_scroll_pose(n.id)
+            && let Some((exact_now, now_y64, _)) = scene_access::exact_scroll_pose(sctx, n.id)
         {
             let h_now = if growth_row { f64::from(a.row_h) } else { f64::from(exact_now.h) };
             let h_rest = f64::from(exact_rest.h);
@@ -377,7 +385,7 @@ impl NodeLoopSample {
         && let Some(rest_key) = a.rest
     {
         let rf = pose::rest_size_frac(scene, n, a.size_frac);
-        let exact_rest = scene.exact_rest(n.id).unwrap_or(rest_key);
+        let exact_rest = scene_access::exact_rest(sctx, n.id).unwrap_or(rest_key);
         let rsz = [
             exact_rest.w * rf[0].unwrap_or(1.0),
             exact_rest.h * rf[1].unwrap_or(1.0),
@@ -548,12 +556,12 @@ impl NodeLoopSample {
 /// displacement still quantizes to a non-zero `1/64 px` step.
 #[cold]
 #[inline(never)]
-#[doc(hidden)] pub fn in_scroll_rest_fallback(scene: &Scene, id: NodeId, s: f32) -> Option<MRect> {
+#[doc(hidden)] pub fn in_scroll_rest_fallback(sctx: scene_access::SceneReadCtx<'_>, id: NodeId, s: f32) -> Option<MRect> {
     if !s.is_finite() || s <= 0.0 {
         return None;
     }
-    let (exact_rest, rest_y64) = scene.exact_rest_with_y_f64(id)?;
-    let now_y64 = scene.exact_y_f64(id)?;
+    let (exact_rest, rest_y64) = scene_access::exact_rest_with_y_f64(sctx, id)?;
+    let now_y64 = scene_access::exact_y_f64(sctx, id)?;
     let dy_px = (now_y64 - rest_y64) * f64::from(s);
     (dy_px.is_finite() && quantize_px_f64(dy_px) != 0.0)
         .then(|| rune_motion::snap::snap_rect(exact_rest, s))

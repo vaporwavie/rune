@@ -13,13 +13,16 @@ use super::protocol::{
     parse_retry_after_secs, validate_range_response,
 };
 use super::state::{
-    ReconnectDecision, ReconnectPolicy, RemoteClock, SystemClock, TransportMachine,
+    CancelSignal, ReconnectDecision, ReconnectPolicy, RemoteClock, SystemClock, TransportMachine,
+    sleep_with_cancel,
 };
 use super::stream::{HttpRangeStream, populate_cache_from_span};
-use super::url::{UrlPolicy, ValidatedUrl, validate_custom_header};
+use super::url::{
+    MAX_VALIDATOR_HEADER_BYTES, UrlPolicy, ValidatedUrl, has_invalid_header_value_bytes,
+    validate_custom_header,
+};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 /// Builder for [`HttpRangeStream`].
 pub struct HttpRangeStreamBuilder {
@@ -163,12 +166,28 @@ impl HttpRangeStreamBuilder {
             validate_custom_header(name, value)?;
         }
 
+        let expected_etag = match self.expected_etag {
+            Some(raw) => {
+                if has_invalid_header_value_bytes(&raw) {
+                    return Err(RemoteError::InvalidHeader(
+                        "ETag value contains forbidden ASCII control characters".into(),
+                    ));
+                }
+                let trimmed = raw.trim();
+                if trimmed.len() > MAX_VALIDATOR_HEADER_BYTES {
+                    return Err(RemoteError::InvalidHeader(format!(
+                        "ETag length {} exceeds {MAX_VALIDATOR_HEADER_BYTES}-byte limit",
+                        trimmed.len()
+                    )));
+                }
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            None => None,
+        };
+
         let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock::new()));
         let mut validators = ResourceValidators {
-            etag: self
-                .expected_etag
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
+            etag: expected_etag,
             last_modified: None,
             accept_ranges_bytes: None,
         };
@@ -253,7 +272,7 @@ fn probe_origin(
     validators: &mut ResourceValidators,
     transport: &mut TransportMachine,
 ) -> Result<ProbeOutcome, RemoteError> {
-    let never_cancelled = AtomicBool::new(false);
+    let never_cancelled = CancelSignal::new();
     let head_outcome = run_probe_request(
         fetcher,
         clock,
@@ -380,7 +399,7 @@ fn run_probe_request(
     headers: &[(String, String)],
     if_range: Option<String>,
     transport: &mut TransportMachine,
-    cancelled: &AtomicBool,
+    cancelled: &CancelSignal,
 ) -> Result<RedirectOutcome, RemoteError> {
     let mut attempt: u32 = 0;
     let started_ms = clock.now_ms();
@@ -427,7 +446,7 @@ fn run_probe_request(
         match transport.on_transient_failure(clock.now_ms(), started_ms, attempt, retry_after, false)
         {
             ReconnectDecision::Retry { backoff, .. } => {
-                if !clock.sleep_cancellable(backoff, cancelled) {
+                if !sleep_with_cancel(clock, backoff, cancelled) {
                     return Err(RemoteError::Cancelled);
                 }
             }

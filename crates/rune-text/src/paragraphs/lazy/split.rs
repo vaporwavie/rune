@@ -45,6 +45,7 @@ pub(super) fn split_run(
     lazy: &Lazy,
     max_width: Option<f32>,
     align: Alignment,
+    hanging: HangingIndent,
     paragraphs: &[Paragraph],
     k: usize,
     sh: types::ShiftDelta,
@@ -53,7 +54,7 @@ pub(super) fn split_run(
     family_features_hash: u64,
     lazy_unique: bool,
 ) -> Vec<Paragraph> {
-    split_run_with(lazy, max_width, align, paragraphs, k, sh, SplitTarget::Rows(rows.0, rows.1), shaped_epoch, family_features_hash, lazy_unique)
+    split_run_with(lazy, max_width, align, hanging, paragraphs, k, sh, SplitTarget::Rows(rows.0, rows.1), shaped_epoch, family_features_hash, lazy_unique)
 }
 
 /// Returns a cloned [`ParagraphLayout`] (never mutating `laid`) with packed waiting run `k` split
@@ -79,6 +80,7 @@ pub(in crate::paragraphs) fn split_waiting_run_in_layout(
         lazy,
         laid.max_width,
         laid.align,
+        laid.hanging_indent,
         &laid.paragraphs,
         k,
         sh,
@@ -141,6 +143,7 @@ fn split_run_with(
     lazy: &Lazy,
     max_width: Option<f32>,
     align: Alignment,
+    hanging: HangingIndent,
     paragraphs: &[Paragraph],
     k: usize,
     sh: types::ShiftDelta,
@@ -151,7 +154,7 @@ fn split_run_with(
 ) -> Vec<Paragraph> {
     let r = &paragraphs[k];
     if r.is_fixed_wrap()
-        && let Some(cfg) = FixedWrapCfg::from_lazy(lazy, max_width, align)
+        && let Some(cfg) = FixedWrapCfg::from_lazy(lazy, max_width, align, hanging)
     {
         return split_fixed_wrap_run_with(lazy, cfg, r, sh, target, shaped_epoch, family_features_hash, lazy_unique);
     }
@@ -197,7 +200,7 @@ fn split_run_with(
         flow = lazy.forced.or_else(|| words.bytes().any(|c| c.is_ascii_alphabetic() || c == 0xC3).then_some(Flow::Ltr)).unwrap_or(flow);
         if j < a || j >= b {
             let floor = run.map_or(0.0, |g| g.2);
-            let w = lazy.ascii.one_line(words, max_width, floor, true).or_else(|| super::one_line_latin1(&lazy.ascii, words, max_width)).map_or(floor, |(_, w)| w);
+            let w = lazy.ascii.one_line_with_pairs_dir(words, max_width, floor, true, None, false, flow == Flow::Ltr).or_else(|| super::one_line_latin1(&lazy.ascii, words, max_width)).map_or(floor, |(_, w)| w);
             let (start, lines, widest) = run.map_or((s, 1, w), |(start, lines, widest)| (start, lines + 1, widest.max(w)));
             run = Some((start, lines, widest));
             if j + 1 == a || j + 1 == n {
@@ -211,7 +214,7 @@ fn split_run_with(
             continue;
         }
         let key = keying::plain_paragraph_key(words, s, e, lazy.style_key, flow, &lazy.spans, lazy.disjoint_spans);
-        let (height, w) = lazy.ascii.one_line(words, max_width, 0.0, true).or_else(|| super::one_line_latin1(&lazy.ascii, words, max_width)).unwrap_or((h, 0.0));
+        let (height, w) = lazy.ascii.one_line_with_pairs_dir(words, max_width, 0.0, true, None, false, flow == Flow::Ltr).or_else(|| super::one_line_latin1(&lazy.ascii, words, max_width)).unwrap_or((h, 0.0));
         out.push(Paragraph::waiting_record(s, e, y, height, w, key, None, r.layout.clone(), 1, line_offset, flow, false));
         line_offset = line_offset.saturating_add(1);
         y += f64::from(height);

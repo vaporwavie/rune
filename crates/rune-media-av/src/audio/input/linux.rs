@@ -7,7 +7,7 @@
 
 use super::linux_sources::{
     AlsaHintRecord, PulseOpenError, build_alsa_devices, classify_open_failure, pulse_device_param,
-    resolved_pulse_device_id, select_linux_devices,
+    resolve_pulse_loopback_source, resolved_pulse_device_id, select_linux_devices,
 };
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
@@ -16,6 +16,7 @@ use crate::audio::linux::{
     SND_PCM_ACCESS_RW_INTERLEAVED, SND_PCM_FORMAT_FLOAT_LE, SND_PCM_STREAM_CAPTURE, alsa_error,
     alsa_fns, pa_error, pulse_fns, sanitize_c_string,
 };
+pub(in crate::audio) use introspect::{PaServerInfo, PaServerInfoCb, query_pulse_sinks};
 use introspect::{query_pulse_default_source, query_pulse_sources};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 use std::sync::Arc;
@@ -24,10 +25,11 @@ use std::thread::JoinHandle;
 mod introspect;
 
 #[cfg(test)]
+pub(in crate::audio) use introspect::PaChannelMap;
+#[cfg(test)]
 pub(super) use introspect::{
     PA_CONTEXT_FAILED, PA_CONTEXT_READY, PA_OPERATION_CANCELLED, PA_OPERATION_RUNNING, PaCVolume,
-    PaChannelMap, PaServerInfo, PaServerInfoCb, PaSourceInfo, PaSourceInfoCb, PulseIntrospectFns,
-    query_pulse_with_api,
+    PaSinkInfoCb, PaSourceInfo, PaSourceInfoCb, PulseIntrospectFns, query_pulse_with_api,
 };
 
 const ALSA_CAPTURE_LATENCY_US: c_uint = 40_000;
@@ -49,7 +51,7 @@ fn read_hint_string(
     Some(text)
 }
 
-fn list_alsa_devices() -> Vec<AudioInputDevice> {
+pub(in crate::audio) fn read_alsa_pcm_hints() -> Vec<AlsaHintRecord> {
     let Ok(api) = alsa_fns() else {
         return Vec::new();
     };
@@ -80,7 +82,11 @@ fn list_alsa_devices() -> Vec<AudioInputDevice> {
         }
         let _ = free_hint(hints);
     }
-    build_alsa_devices(records)
+    records
+}
+
+fn list_alsa_devices() -> Vec<AudioInputDevice> {
+    build_alsa_devices(read_alsa_pcm_hints())
 }
 
 pub(super) fn list_devices() -> Vec<AudioInputDevice> {
@@ -210,23 +216,48 @@ pub(super) fn open_stream(
     device_id: Option<&str>,
     sample_rate: u32,
     channels: u16,
+    loopback: bool,
 ) -> Result<PlatformHandle, AudioInputError> {
-    let (capture, resolved_id) = match open_pulse(device_id, sample_rate, channels) {
-        Ok(c) => {
-            let default_source = if pulse_device_param(device_id).is_none() {
-                query_pulse_default_source()
-            } else {
-                None
-            };
-            let id = resolved_pulse_device_id(device_id, default_source.as_deref());
-            (c, id)
-        }
-        Err(pulse_err) => match open_alsa(device_id, sample_rate, channels) {
-            Ok(c) => (c, device_id.unwrap_or("default").to_owned()),
-            Err(alsa_err) => {
-                return Err(classify_open_failure(device_id, pulse_err, alsa_err));
+    let (capture, resolved_id) = if loopback {
+        let default_sink = if pulse_device_param(device_id).is_none() {
+            query_pulse_sinks().ok().and_then(|q| q.default_sink)
+        } else {
+            None
+        };
+        let sources = query_pulse_sources().ok();
+        let Some(target) =
+            resolve_pulse_loopback_source(device_id, default_sink.as_deref(), sources.as_ref())
+        else {
+            return Err(AudioInputError::DeviceNotFound(
+                "no PulseAudio/PipeWire output monitor source found".to_owned(),
+            ));
+        };
+        let capture = open_pulse(Some(&target), sample_rate, channels).map_err(|err| {
+            classify_open_failure(
+                Some(&target),
+                err,
+                "ALSA does not provide system-audio loopback".to_owned(),
+            )
+        })?;
+        (capture, target)
+    } else {
+        match open_pulse(device_id, sample_rate, channels) {
+            Ok(c) => {
+                let default_source = if pulse_device_param(device_id).is_none() {
+                    query_pulse_default_source()
+                } else {
+                    None
+                };
+                let id = resolved_pulse_device_id(device_id, default_source.as_deref());
+                (c, id)
             }
-        },
+            Err(pulse_err) => match open_alsa(device_id, sample_rate, channels) {
+                Ok(c) => (c, device_id.unwrap_or("default").to_owned()),
+                Err(alsa_err) => {
+                    return Err(classify_open_failure(device_id, pulse_err, alsa_err));
+                }
+            },
+        }
     };
     shared.set_resolved_device_id(Some(resolved_id));
 

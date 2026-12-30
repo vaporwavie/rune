@@ -7,11 +7,19 @@
 //!
 //! - **Android:** `<Context.getCacheDir()>/rune-pipeline-cache/vk-<16 hex>.bin` (private per-app
 //!   directory; stale `vk-*.bin` files and foreign-PID `.tmp` files are pruned immediately).
-//! - **Linux desktop:** `$XDG_CACHE_HOME/rune/pipeline-cache/vk-<16 hex>.bin`, falling back to
+//! - **Linux desktop:** `$RUNE_PIPELINE_CACHE_DIR` when set to an absolute path, otherwise
+//!   `$XDG_CACHE_HOME/rune/pipeline-cache/vk-<16 hex>.bin`, falling back to
 //!   `$HOME/.cache/rune/pipeline-cache/vk-<16 hex>.bin` when `XDG_CACHE_HOME` is unset, empty,
 //!   relative, or invalid (shared across Rune apps and hybrid GPUs; keeps up to
 //!   [`LINUX_MAX_CACHE_FILES`] most-recently-modified `vk-*.bin` files and only removes
 //!   foreign-PID `.tmp` files older than [`TMP_ORPHAN_AGE`]).
+//! - **Prebuilt / appliance caches:** Set `RUNE_PIPELINE_CACHE_DIR` (absolute directory path) and
+//!   optionally `RUNE_PIPELINE_CACHE_APP_ID` (stable non-empty identifier replacing the
+//!   canonicalized executable-path hash) to seed and replay caches across relocated binaries.
+//!   Entries remain keyed on adapter/driver IDs, `pipeline_cache_uuid`, pointer width, crate
+//!   version, and shader fingerprints; on Mesa drivers (including Raspberry Pi 4 / CM4 `V3D 4.x`,
+//!   where cold builds should also set `V3D_DEBUG=opt_compile_time`), pair with Mesa's own shader
+//!   cache directory (`MESA_SHADER_CACHE_DIR`).
 //!
 //! # Memory trade-off & Linux NVIDIA default
 //!
@@ -55,24 +63,24 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub mod coordinator;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod fingerprint;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod runtime;
 pub mod storage;
 
 pub use coordinator::SaveCoordinator;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows", any(test, feature = "test-hooks")))]
 pub use coordinator::{
     BeginSpawn, CacheHandleEffect, CacheHandleEvent, CacheHandleState, FinishSpawnAction,
     FinishStep, ReleaseDecision, step_cache_handle,
 };
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use runtime::{
     AcquireMode, DeviceDiskCache, DiskReleaseAction, InstallReopenedResult, SaveCoordinators,
     VulkanDiskCaches,
 };
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows", any(test, feature = "test-hooks")))]
 pub use storage::{
     PrunePolicy, SyncOutcome, read_cache_file, sync_cache_payload, sync_cache_payload_with_prefix,
 };
@@ -84,6 +92,14 @@ pub use storage::{
 
 /// PCI vendor ID for NVIDIA GPUs.
 pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Returns `true` for Broadcom VideoCore VI (`V3D 4.x`, e.g. Raspberry Pi 4 / CM4) Vulkan
+/// adapters whose Mesa V3DV shader compiler takes minutes per cold Windfoil or pinned variant.
+#[inline]
+#[must_use]
+pub fn is_slow_embedded_vulkan_adapter(backend: rune_gpu::Backend, name: &str) -> bool {
+    backend == rune_gpu::Backend::Vulkan && name.starts_with("V3D 4.")
+}
 
 /// Subdirectory created under the Android app's `cacheDir`.
 #[cfg(any(target_os = "android", any(test, feature = "test-hooks")))]
@@ -113,6 +129,18 @@ pub const MACOS_CACHE_SUBDIR: &str = "pipeline-cache";
 /// Maximum `mtl-*.bin` cache files retained in macOS's shared cache directory.
 #[cfg(any(target_os = "macos", any(test, feature = "test-hooks")))]
 pub const MACOS_MAX_CACHE_FILES: usize = 8;
+
+/// App directory segment under `%LOCALAPPDATA%` on Windows.
+#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+pub const WINDOWS_CACHE_APP_DIR: &str = "rune";
+
+/// Subdirectory under `%LOCALAPPDATA%\rune` on Windows.
+#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+pub const WINDOWS_CACHE_SUBDIR: &str = "pipeline-cache";
+
+/// Maximum `dx-*.bin` / `dxu-*.bin` cache files retained per tier in Windows's shared cache directory.
+#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+pub const WINDOWS_MAX_CACHE_FILES: usize = 8;
 
 /// Filename prefix for persisted Vulkan auxiliary pipeline cache files (`vk-<16 hex>.bin`).
 pub const VULKAN_FILE_PREFIX: &str = "vk-";
@@ -146,6 +174,11 @@ impl VulkanCacheTier {
     pub const fn cache_label(self) -> &'static str {
         if cfg!(target_os = "macos") {
             "rune-mtl-pipeline-cache"
+        } else if cfg!(target_os = "windows") {
+            match self {
+                Self::Uber => "rune-dxu-pipeline-cache",
+                Self::Auxiliary => "rune-dx-pipeline-cache",
+            }
         } else {
             match self {
                 Self::Uber => "rune-vku-pipeline-cache",
@@ -159,6 +192,11 @@ impl VulkanCacheTier {
     pub const fn save_thread_name(self) -> &'static str {
         if cfg!(target_os = "macos") {
             "rune-mtl-cache-save"
+        } else if cfg!(target_os = "windows") {
+            match self {
+                Self::Uber => "rune-dxu-cache-save",
+                Self::Auxiliary => "rune-dx-cache-save",
+            }
         } else {
             match self {
                 Self::Uber => "rune-vku-cache-save",
@@ -170,6 +208,14 @@ impl VulkanCacheTier {
 
 /// Filename prefix for persisted macOS Metal binary archive cache files (`mtl-<16 hex>.bin`).
 pub const METAL_FILE_PREFIX: &str = "mtl-";
+
+/// Filename prefix for persisted Windows DX12 auxiliary pipeline cache files (`dx-<16 hex>.bin`).
+pub const DX12_FILE_PREFIX: &str = "dx-";
+
+/// Filename prefix for persisted Windows DX12 uber pipeline cache files (`dxu-<16 hex>.bin`).
+///
+/// Prefix-disjoint from [`DX12_FILE_PREFIX`] (`"dx-"`) so per-tier pruning never collides.
+pub const DX12_UBER_FILE_PREFIX: &str = "dxu-";
 
 /// Minimum age before a foreign-PID `vk-*.tmp` file in a shared cache directory is considered
 /// orphaned and pruned (avoids racing a concurrent Rune process mid-write).
@@ -333,6 +379,16 @@ pub fn resolve_macos_cache_dir(home: Option<&str>) -> Option<PathBuf> {
     })
 }
 
+/// Resolves the Windows DX12 pipeline cache directory (`%LOCALAPPDATA%\rune\pipeline-cache`)
+/// when `LOCALAPPDATA` is non-empty, absolute, and free of embedded NUL bytes; otherwise `None`.
+#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+pub fn resolve_windows_cache_dir(local_app_data: Option<&str>) -> Option<PathBuf> {
+    local_app_data.and_then(validate_cache_dir).map(|mut dir| {
+        dir.extend([WINDOWS_CACHE_APP_DIR, WINDOWS_CACHE_SUBDIR]);
+        dir
+    })
+}
+
 /// Three-state override parsed from `RUNE_PIPELINE_CACHE`.
 ///
 /// - `"1" | "true" | "on" | "yes"` (case-insensitive): [`Self::ForceOn`] — forces Rune's
@@ -437,7 +493,7 @@ pub fn should_open_disk_cache(
 /// Hashes an executable path's raw OS bytes into a fixed-length hex app identity for shared
 /// cache directories (Linux and macOS) so distinct Rune apps do not overwrite each other's cache
 /// files.
-#[cfg(any(target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", any(test, feature = "test-hooks")))]
 pub fn app_identity_from_exe_path(path: &Path) -> Option<String> {
     let bytes = path.as_os_str().as_encoded_bytes();
     (!bytes.is_empty()).then(|| rune_core::blake3::hash(bytes).to_hex().as_str().to_owned())

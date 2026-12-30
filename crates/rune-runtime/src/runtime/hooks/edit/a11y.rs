@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use super::edit;
 use crate::el::{Flow, InputSpec, TextSpec, Tx};
 use crate::runtime::AppDriver;
-use crate::runtime::semantic::hooks::Line;
+use crate::runtime::semantic::hooks::{Line, TextEditAct};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 /// Accessibility dispatch sub-table registered alongside `EDIT_HOOK` before the primary slot is
@@ -35,6 +35,9 @@ pub struct EditA11yHooks {
     #[doc(hidden)]
     pub a11y_edit_select:
         fn(&mut SemanticHost<'_>, &mut dyn AppDriver, String, usize, usize, &mut Tx) -> bool,
+    #[doc(hidden)]
+    pub a11y_edit_op:
+        fn(&mut SemanticHost<'_>, &mut dyn AppDriver, String, TextEditAct, &mut Tx) -> bool,
     #[doc(hidden)]
     pub a11y_field_display_misspelled: fn(SemanticView<'_>, usize, &str) -> Vec<(usize, usize)>,
     #[doc(hidden)]
@@ -92,6 +95,38 @@ pub struct EditA11yHooks {
     pub a11y_input_focus_hash: fn(SemanticView<'_>, &crate::runtime::types::Node) -> u64,
 }
 
+fn noop_input_drawn_text(_: &InputSpec) -> Cow<'_, str> {
+    Cow::Borrowed("")
+}
+
+/// No-op defaults for [`EditA11yHooks`], used by lean `wasm32` builds that omit native
+/// AccessKit-style text-field indexing while keeping browser-mirror `SetValue` actions active.
+#[doc(hidden)]
+pub const DEFAULT_EDIT_A11Y: EditA11yHooks = EditA11yHooks {
+    a11y_edit_set_value: |_, _, _, _, _| false,
+    a11y_edit_replace: |_, _, _, _, _| false,
+    a11y_edit_select: |_, _, _, _, _, _| false,
+    a11y_edit_op: |_, _, _, _, _| false,
+    a11y_field_display_misspelled: |_, _, _| Vec::new(),
+    a11y_field_display_misspelled_in_bands: |_, _, _, _| Vec::new(),
+    a11y_split_lines_for_spelling: |_, lines, _, _| lines,
+    a11y_split_lines_for_spelling_with: |_, lines, _, _, _| lines,
+    a11y_field_select_bytes: |_, anchor, focus| (anchor, focus),
+    a11y_hash_input_node_print: |_, _, _, _, _, _, _, _| {},
+    a11y_hash_input_text: |_, _| {},
+    a11y_field_selection: |_, _, _, _| None,
+    a11y_field_display_selection: |_, _| None,
+    a11y_input_drawn_text: noop_input_drawn_text,
+    a11y_input_drawn_len: |_, _| None,
+    a11y_input_props: |_, _, _, _| {},
+    a11y_uses_long_field: |_, _| false,
+    a11y_long_field_lines_box_print: |_, _, _| 0,
+    a11y_long_field_build_lines_box: |_, _, _| Vec::new(),
+    a11y_hash_input_line_cache: |_, _, _, _| {},
+    a11y_focused_input_hash: |_| 0,
+    a11y_input_focus_hash: |_, _| 0,
+};
+
 #[cfg(feature = "text-edit")]
 static EDIT_A11Y_HOOK: OnceLock<EditA11yHooks> = OnceLock::new();
 #[cfg(feature = "text-edit")]
@@ -148,7 +183,7 @@ fn edit_a11y_cold() -> Option<&'static EditA11yHooks> {
     EDIT_A11Y_HOOK.get()
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn edit_a11y() -> Option<&'static EditA11yHooks> {
     #[cfg(feature = "text-edit")]
     {

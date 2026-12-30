@@ -94,7 +94,9 @@ impl ResolvedHanging {
 /// Unwrapped layouts (`max_width.is_none()`) cannot soft-wrap and therefore have no continuation
 /// lines. For [`HangingIndent::Chars`], performs one unwrapped line pass to measure the shaped
 /// advance of each wrapping paragraph's first `n` non-isolate Unicode scalar values (plus any
-/// in-flow inline boxes inside that prefix); when all wrapping paragraphs share the same width
+/// in-flow inline boxes inside that prefix); [`HangingIndent::LeadingWhitespace`] measures the
+/// paragraph's leading spaces and tabs plus `extra_cols` more scalar values the same way, clamped
+/// to half the first line's room; when all wrapping paragraphs share the same width
 /// (such as single-paragraph text or fixed-pitch logs), simplifies to [`ResolvedHanging::Uniform`]
 /// so Parley's native hanging-indent path applies directly.
 #[allow(clippy::too_many_arguments)]
@@ -124,57 +126,126 @@ pub(crate) fn resolve_hanging(
             }
         }
         HangingIndent::Chars(0) => ResolvedHanging::None,
-        HangingIndent::Chars(n) => {
-            let n = n as usize;
-            let has_boxes = !shaped.inline_boxes.is_empty();
-            let para_ranges = crate::paragraph_ranges(text);
-            let mut widths = Vec::with_capacity(para_ranges.len());
-            let mut uniform: Option<f32> = None;
-            let mut all_uniform = true;
-            for (para_idx, &(p_start, p_end)) in para_ranges.iter().enumerate() {
-                let blk = blocks.get(para_idx).copied().unwrap_or(crate::Block::Paragraph);
-                let digits = if blk == crate::Block::Code && code_block.line_numbers {
-                    if code_block.digits_override > 0 {
-                        code_block.digits_override
-                    } else {
-                        crate::code_run_digits(blocks, para_idx)
+        HangingIndent::Chars(n) => resolve_prefix_hanging(
+            shaped, text, blocks, code_block, first_indent, line_layouts, font_size, scale, w,
+            |_| n as usize,
+            false,
+        ),
+        HangingIndent::LeadingWhitespace { extra_cols } => resolve_prefix_hanging(
+            shaped, text, blocks, code_block, first_indent, line_layouts, font_size, scale, w,
+            |para| leading_whitespace_chars(para.as_bytes()) + usize::from(extra_cols),
+            true,
+        ),
+    }
+}
+
+/// Number of leading `' '` / `'\t'` bytes in a source line.
+#[inline]
+pub(crate) fn leading_whitespace_chars(line: &[u8]) -> usize {
+    line.iter().take_while(|&&b| b == b' ' || b == b'\t').count()
+}
+
+/// Per-paragraph prefix-advance hanging indent: `prefix_chars` picks each paragraph's prefix
+/// length from its text, and `half_clamp` caps it at half the paragraph's first-line room.
+#[allow(clippy::too_many_arguments)]
+fn resolve_prefix_hanging(
+    shaped: &crate::engine::ShapedParagraph,
+    text: &str,
+    blocks: &[crate::Block],
+    code_block: crate::CodeBlockLayout,
+    first_indent: f32,
+    line_layouts: &[LineLayout],
+    font_size: f32,
+    scale: f32,
+    w: f32,
+    prefix_chars: impl Fn(&str) -> usize,
+    half_clamp: bool,
+) -> ResolvedHanging {
+    let has_boxes = !shaped.inline_boxes.is_empty();
+    let para_ranges = crate::paragraph_ranges(text);
+    let mut widths = Vec::with_capacity(para_ranges.len());
+    let mut uniform: Option<f32> = None;
+    let mut all_uniform = true;
+    let mut cursor = PrefixSweepCursor::new(shaped, para_ranges.len() > 1);
+    let mut code_run_end = 0usize;
+    let mut code_run_digits_cached = 0u8;
+    for (para_idx, &(p_start, p_end)) in para_ranges.iter().enumerate() {
+        let blk = blocks.get(para_idx).copied().unwrap_or(crate::Block::Paragraph);
+        let digits = if blk == crate::Block::Code && code_block.line_numbers {
+            if code_block.digits_override > 0 {
+                code_block.digits_override
+            } else {
+                if para_idx >= code_run_end {
+                    let mut end = para_idx + 1;
+                    while end < blocks.len() && blocks[end] == crate::Block::Code {
+                        end += 1;
                     }
-                } else {
-                    0
-                };
-                let ll = line_layout_at(line_layouts, para_idx);
-                if ll.nowrap {
-                    widths.push(0.0);
-                    continue;
+                    code_run_end = end;
+                    code_run_digits_cached = crate::code_run_digits(blocks, para_idx);
                 }
-                let [blk_indent, right_pad] = blk.pad_px_with(font_size, scale, code_block, digits);
-                let line0_indent = (if para_idx == 0 { first_indent } else { 0.0 }) + indent_px(ll.first_line_x, scale);
-                let line0_room = (w - blk_indent - right_pad - line0_indent).max(0.0);
-                let (para_adv, prefix_w) = shaped_paragraph_prefix_width(shaped, text, p_start, p_end, n);
-                let might_wrap = has_boxes || para_adv > line0_room - 1.0;
-                if !might_wrap {
-                    widths.push(0.0);
-                    continue;
-                }
-                widths.push(prefix_w);
-                match uniform {
-                    None => uniform = Some(prefix_w),
-                    Some(u) if (prefix_w - u).abs() > 1e-3 => all_uniform = false,
-                    Some(_) => {}
-                }
+                code_run_digits_cached
             }
-            match uniform {
-                None => ResolvedHanging::None,
-                Some(u) if all_uniform => {
-                    if u > 0.0 {
-                        ResolvedHanging::Uniform(u)
-                    } else {
-                        ResolvedHanging::None
-                    }
-                }
-                Some(_) => ResolvedHanging::PerParagraph(widths),
+        } else {
+            0
+        };
+        let ll = line_layout_at(line_layouts, para_idx);
+        if ll.nowrap {
+            widths.push(0.0);
+            continue;
+        }
+        let [blk_indent, right_pad] = blk.pad_px_with(font_size, scale, code_block, digits);
+        let line0_indent = (if para_idx == 0 { first_indent } else { 0.0 }) + indent_px(ll.first_line_x, scale);
+        let line0_room = (w - blk_indent - right_pad - line0_indent).max(0.0);
+        let n = prefix_chars(text.get(p_start..p_end).unwrap_or(""));
+        let (para_adv, prefix_w) =
+            shaped_paragraph_prefix_width(shaped, text, p_start, p_end, n, &mut cursor);
+        let might_wrap = has_boxes || para_adv > line0_room - 1.0;
+        if !might_wrap {
+            widths.push(0.0);
+            continue;
+        }
+        let prefix_w = if half_clamp { prefix_w.min(line0_room * 0.5) } else { prefix_w };
+        widths.push(prefix_w);
+        match uniform {
+            None => uniform = Some(prefix_w),
+            Some(u) if (prefix_w - u).abs() > 1e-3 => all_uniform = false,
+            Some(_) => {}
+        }
+    }
+    match uniform {
+        None => ResolvedHanging::None,
+        Some(u) if all_uniform => {
+            if u > 0.0 {
+                ResolvedHanging::Uniform(u)
+            } else {
+                ResolvedHanging::None
             }
         }
+        Some(_) => ResolvedHanging::PerParagraph(widths),
+    }
+}
+
+/// Monotonic sweep cursor keeping multi-paragraph prefix-width measurement `O(N + R + B + P)`.
+struct PrefixSweepCursor {
+    runs_ordered: bool,
+    boxes_ordered: bool,
+    run_idx: usize,
+    cluster_idx: usize,
+    box_idx: usize,
+    prev_start: usize,
+}
+
+impl PrefixSweepCursor {
+    fn new(shaped: &crate::engine::ShapedParagraph, multi_para: bool) -> Self {
+        let runs_ordered = multi_para
+            && shaped.runs.windows(2).all(|w| w[0].byte_range().end <= w[1].byte_range().start)
+            && shaped.clusters.windows(2).all(|w| w[0].byte_start <= w[1].byte_start);
+        let boxes_ordered = multi_para
+            && shaped
+                .inline_boxes
+                .windows(2)
+                .all(|w| w[0].inline_box.index <= w[1].inline_box.index);
+        Self { runs_ordered, boxes_ordered, run_idx: 0, cluster_idx: 0, box_idx: 0, prev_start: 0 }
     }
 }
 
@@ -186,10 +257,17 @@ fn shaped_paragraph_prefix_width(
     p_start: usize,
     p_end: usize,
     n: usize,
+    cursor: &mut PrefixSweepCursor,
 ) -> (f32, f32) {
     if p_start >= p_end || p_end > text.len() {
         return (0.0, 0.0);
     }
+    if p_start < cursor.prev_start {
+        cursor.run_idx = 0;
+        cursor.cluster_idx = 0;
+        cursor.box_idx = 0;
+    }
+    cursor.prev_start = p_start;
     let slice = text[p_start..p_end].trim_end_matches(['\r', '\n']);
     let mut count = 0usize;
     let mut rel_end = slice.len();
@@ -208,39 +286,108 @@ fn shaped_paragraph_prefix_width(
     let mut trailing_ws = 0.0f32;
     let mut prefix = 0.0f32;
 
-    for run in shaped.runs.iter() {
-        let rr = run.byte_range();
-        if rr.end <= p_start || rr.start >= p_end {
-            continue;
+    if cursor.runs_ordered {
+        while cursor.run_idx < shaped.runs.len()
+            && shaped.runs[cursor.run_idx].byte_range().end <= p_start
+        {
+            cursor.run_idx += 1;
+            cursor.cluster_idx = 0;
         }
-        let hidden = crate::is_hidden_size(run.font_size);
-        for ci in run.cluster_range() {
-            let cl = shaped.clusters[ci];
-            if cl.is_hard_line_break() {
-                continue;
+        let mut ri = cursor.run_idx;
+        while ri < shaped.runs.len() {
+            let run = &shaped.runs[ri];
+            let rr = run.byte_range();
+            if rr.start >= p_end {
+                break;
             }
-            let bs = cl.byte_start as usize;
-            if bs < p_start || bs >= p_end {
-                continue;
-            }
-            let adv = cl.advance;
-            total += adv;
-            if cl.whitespace().is_whitespace() {
-                trailing_ws += adv;
+            let cr = run.cluster_range();
+            let hidden = crate::is_hidden_size(run.font_size);
+            let mut ci = if ri == cursor.run_idx {
+                cursor.cluster_idx.clamp(cr.start, cr.end)
             } else {
-                trailing_ws = 0.0;
+                cr.start
+            };
+            while ci < cr.end && (shaped.clusters[ci].byte_start as usize) < p_start {
+                ci += 1;
             }
-            if !hidden && bs < cutoff {
-                prefix += adv;
+            if ri == cursor.run_idx {
+                cursor.cluster_idx = ci;
+            }
+            while ci < cr.end {
+                let cl = shaped.clusters[ci];
+                let bs = cl.byte_start as usize;
+                if bs >= p_end {
+                    break;
+                }
+                if !cl.is_hard_line_break() {
+                    let adv = cl.advance;
+                    total += adv;
+                    if cl.whitespace().is_whitespace() {
+                        trailing_ws += adv;
+                    } else {
+                        trailing_ws = 0.0;
+                    }
+                    if !hidden && bs < cutoff {
+                        prefix += adv;
+                    }
+                }
+                ci += 1;
+            }
+            if rr.end > p_end {
+                cursor.run_idx = ri;
+                cursor.cluster_idx = ci;
+                break;
+            }
+            ri += 1;
+        }
+    } else {
+        for run in shaped.runs.iter() {
+            let rr = run.byte_range();
+            if rr.end <= p_start || rr.start >= p_end {
+                continue;
+            }
+            let hidden = crate::is_hidden_size(run.font_size);
+            for ci in run.cluster_range() {
+                let cl = shaped.clusters[ci];
+                if cl.is_hard_line_break() {
+                    continue;
+                }
+                let bs = cl.byte_start as usize;
+                if bs < p_start || bs >= p_end {
+                    continue;
+                }
+                let adv = cl.advance;
+                total += adv;
+                if cl.whitespace().is_whitespace() {
+                    trailing_ws += adv;
+                } else {
+                    trailing_ws = 0.0;
+                }
+                if !hidden && bs < cutoff {
+                    prefix += adv;
+                }
             }
         }
     }
-    for sb in shaped.inline_boxes.iter() {
+    let boxes = if cursor.boxes_ordered {
+        while cursor.box_idx < shaped.inline_boxes.len()
+            && shaped.inline_boxes[cursor.box_idx].inline_box.index < p_start
+        {
+            cursor.box_idx += 1;
+        }
+        &shaped.inline_boxes[cursor.box_idx..]
+    } else {
+        shaped.inline_boxes.as_slice()
+    };
+    for sb in boxes {
         let ib = sb.inline_box;
+        if cursor.boxes_ordered && ib.index > p_end {
+            break;
+        }
         if ib.kind != crate::engine::InlineBoxKind::InFlow {
             continue;
         }
-        let is_trailing_pill = ib.id & PILL_BOX != 0 && ib.id & 1 == 1;
+        let is_trailing_pill = ib.id & (PILL_BOX | SPAN_BOX) != 0 && ib.id & 1 == 1;
         let in_para = if is_trailing_pill {
             ib.index > p_start && ib.index <= p_end
         } else {

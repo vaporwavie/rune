@@ -26,8 +26,6 @@ static FIRST_ENCODED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
     #[doc(hidden)] pub whole_why: Option<&'static str>,
     #[doc(hidden)] pub present_rect: Option<damage::RectList<[i32; 4]>>,
     #[doc(hidden)] pub capture: Option<crate::frame::capture::GpuCaptureBatch>,
-    #[doc(hidden)] pub encoded_present_frame_id: Option<crate::present::FrameId>,
-    #[doc(hidden)] pub pose_only: bool,
     #[doc(hidden)] pub ui_prepared: bool,
     #[doc(hidden)] pub unchanged_present_blit: bool,
 }
@@ -206,7 +204,7 @@ impl FrameProfile {
                 submitted,
                 presented: crate::frame::live_log::Stamp::now(),
                 phases: crate::frame::profile::take(),
-                nodes: rt.semantic_view().nodes().len(),
+                nodes: rt.semantic_view().live_len(),
                 shaped: rt.stats.shaped,
                 instances: rt.instances.len(),
                 animating,
@@ -322,7 +320,7 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
     let (has_corners, has_alpha) = host.win.as_ref().map_or((false, false), |l| {
         (
             l.corners.as_ref().is_some_and(|c| c.is_prepared()) && corners > 0.0,
-            l.alpha.is_some(),
+            l.has_offscreen_pass(),
         )
     });
     super::draw::gpu_telemetry::begin_gpu_frame_telemetry(host, has_corners || has_alpha);
@@ -333,7 +331,11 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
             gpu_failed: true,
         };
     };
-    let target = l.alpha.as_ref().map_or(&prepared.view, |a| &a.view);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+    let hdr_view = l.native.wayland_hdr10.compose_view();
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+    let hdr_view: Option<&rune_gpu::TextureView> = None;
+    let target = l.alpha.as_ref().map_or_else(|| hdr_view.unwrap_or(&prepared.view), |a| &a.view);
     let comp_animating = if host.app.has_compositor() {
         let animating = host.app.render_compositor(CompositorFrame {
             device: &gpu.device,
@@ -387,6 +389,7 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
             #[cfg(target_arch = "wasm32")]
             let baseline_ready = false;
             if baseline_ready {
+                renderer.set_spatial_nodes(host.app.rt().spatial_nodes());
                 renderer.draw(&mut prepared.encoder, target, clear);
             } else {
                 let rt = host.app.rt_mut();
@@ -409,9 +412,9 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
         let fast_blitted = {
             let rt = host.app.rt();
             let gate = EmptyDamageBlitGate {
-                pose_only: prepared.pose_only,
+                pose_only: false,
                 ui_prepared: prepared.ui_prepared,
-                has_alpha: l.alpha.is_some(),
+                has_alpha: l.alpha.is_some() || hdr_view.is_some(),
                 synthetic_present: l.damage.synthetic_present,
                 has_single_pixel_part: prepared.part.as_deref() == Some(&[[0, 0, 1, 1]][..]),
                 loop_check_on: rt.loop_check_on(),
@@ -486,9 +489,14 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
     );
     let captures = host.app.rt_mut().take_frame_captures();
     if !captures.is_empty() {
-        let (src_texture, can_copy) = match &l.alpha {
-            Some(alpha) => (alpha.texture(), true),
-            None => (
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        let hdr_tex = l.native.wayland_hdr10.compose_texture();
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+        let hdr_tex: Option<&rune_gpu::Texture> = None;
+        let (src_texture, can_copy) = match (&l.alpha, hdr_tex) {
+            (Some(alpha), _) => (alpha.texture(), true),
+            (None, Some(tex)) => (tex, true),
+            (None, None) => (
                 &prepared.frame.texture,
                 l.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC),
             ),
@@ -508,8 +516,16 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
         );
     }
     if let Some(alpha) = &l.alpha {
-        let alpha_ts = renderer.active_gpu_post_pass_end_writes();
-        alpha.draw_timed(&mut prepared.encoder, &prepared.view, alpha_ts);
+        let alpha_ts = hdr_view
+            .is_none()
+            .then(|| renderer.active_gpu_post_pass_end_writes())
+            .flatten();
+        alpha.draw_timed(&mut prepared.encoder, hdr_view.unwrap_or(&prepared.view), alpha_ts);
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+    if let Some(hdr) = l.native.wayland_hdr10.active_pass() {
+        let hdr_ts = renderer.active_gpu_post_pass_end_writes();
+        hdr.encode_timed(&mut prepared.encoder, &prepared.view, hdr_ts);
     }
     super::draw::gpu_telemetry::finish_gpu_encode_telemetry(
         host,

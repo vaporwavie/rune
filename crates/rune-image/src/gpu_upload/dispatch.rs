@@ -26,6 +26,10 @@ pub trait GpuImageUploader: Send + Sync + 'static {
     fn publish_tail_sync(&self, _payload: &GpuUploadPayload) -> bool {
         false
     }
+    /// Notifies the worker that `slots` were just unpinned by an atlas so it can refresh their
+    /// recency and immediately trim unpinned resident entries above its soft limit.
+    #[doc(hidden)]
+    fn on_slots_unpinned(&self, _slots: &[Arc<super::GpuResidentSlot>]) {}
 }
 
 static UPLOADERS: Mutex<Vec<Weak<dyn GpuImageUploader>>> = Mutex::new(Vec::new());
@@ -206,6 +210,21 @@ pub(crate) fn live_uploaders(only_device: Option<u64>, epoch: u64) -> Vec<Arc<dy
     out
 }
 
+/// Notifies any live uploader for `device_key` that `slots` were just unpinned so it can trim
+/// unpinned resident entries above its soft limit immediately.
+pub(crate) fn notify_slots_unpinned(
+    device_key: u64,
+    epoch: u64,
+    slots: &[Arc<super::GpuResidentSlot>],
+) {
+    if slots.is_empty() {
+        return;
+    }
+    for uploader in live_uploaders(Some(device_key), epoch) {
+        uploader.on_slots_unpinned(slots);
+    }
+}
+
 /// Returns `true` when at least one live off-thread GPU uploader is registered for `epoch`.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn has_any_live_uploader_for_epoch(epoch: u64) -> bool {
@@ -318,12 +337,15 @@ pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
             finalize_ready_without_tail(st);
             return;
         }
-        if st.has_any_live_uploader() {
-            if !crate::decode::publish_tail_later(state) {
+        let has_uploader = st.has_any_live_uploader();
+        drop(st);
+        if has_uploader {
+            if !crate::decode::publish_tail_later(state.clone())
+                && let Some(st) = state.upgrade()
+            {
                 finalize_ready_without_tail(st);
             }
         } else {
-            drop(st);
             defer_pre_device_tail(state);
         }
     }
@@ -362,10 +384,14 @@ fn flush_pending_pre_device_tails_cold() {
                 continue;
             }
             if !state.has_any_live_uploader() {
+                drop(state);
                 requeue.push(weak);
                 continue;
             }
-            if !crate::decode::publish_tail_later(weak) {
+            drop(state);
+            if !crate::decode::publish_tail_later(weak.clone())
+                && let Some(state) = weak.upgrade()
+            {
                 finalize_ready_without_tail(state);
             }
         }

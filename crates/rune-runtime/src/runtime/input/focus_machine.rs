@@ -176,11 +176,10 @@ impl FocusState {
             .map(|(_, p)| p.as_str())
     }
 
-    /// Where Tab starts while nothing is focused.
+    /// Where Tab starts when nothing or a non-stop container holds focus.
     #[doc(hidden)] pub fn tab_start(&self) -> Option<&str> {
         match &self.focus {
-            Focus::None { from, .. } => from.as_deref(),
-            Focus::On { .. } => None,
+            Focus::None { from, .. } | Focus::On { from, .. } => from.as_deref(),
         }
     }
 
@@ -228,13 +227,13 @@ impl FocusState {
                 self.focus = match (std::mem::take(&mut self.focus), path) {
                     (
                         Focus::On {
-                            path: old, hovered, ..
+                            path: old, hovered, from,
                         },
                         Some(path),
                     ) if old == path => Focus::On {
                         path,
                         hovered,
-                        from: None,
+                        from: if keep_entry { from } else { None },
                     },
                     (_, Some(path)) => Focus::On {
                         path,
@@ -344,6 +343,7 @@ impl FocusState {
     #[doc(hidden)] pub group_path: String,
     #[doc(hidden)] pub list_path: String,
     #[doc(hidden)] pub row_key: String,
+    #[doc(hidden)] pub target_path: Option<String>,
     #[doc(hidden)] pub prefer_last: bool,
     #[doc(hidden)] pub ring: bool,
 }
@@ -379,6 +379,11 @@ impl TypeSelect {
             Self::Typing { prefix, .. } => prefix,
             Self::Idle => "",
         }
+    }
+
+    /// Whether a typed prefix is still active at `now` (has not timed out).
+    #[doc(hidden)] pub fn is_active(&self, now: f64) -> bool {
+        matches!(self, Self::Typing { at, .. } if now - at <= TYPE_SELECT_PAUSE)
     }
 
     /// A key that moves by position (an arrow, Home, End) ends the prefix.
@@ -463,45 +468,7 @@ impl FocusPass {
     }
 }
 
-/// Focused non-input control whose unmodified `Space` key-down is armed to activate on key-up
-/// ([`crate::El::press_on_space_release`] / [`crate::Cx::press_on_space_release`]).
-#[derive(Clone, Default)]
-#[doc(hidden)] pub enum ArmedSpace {
-    #[default]
-    Idle,
-    Held {
-        node: rune_motion::NodeId,
-        /// Focused inline link index at arm time (`None` for non-link controls).
-        link_index: Option<usize>,
-        /// Captured `on_pressing_change` callback + `local_only` flag so unmount still delivers `false`.
-        on_pressing_change: Option<(crate::el::WindowFocusFn, bool)>,
-        /// Whether `on_pressing_change(true)` was actually delivered when this Space hold armed.
-        delivered: bool,
-    },
-}
-
-impl ArmedSpace {
-    #[inline]
-    #[doc(hidden)] pub fn is_held(&self) -> bool {
-        matches!(self, Self::Held { .. })
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn node(&self) -> Option<rune_motion::NodeId> {
-        match self {
-            Self::Idle => None,
-            Self::Held { node, .. } => Some(*node),
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn target(&self) -> Option<(rune_motion::NodeId, Option<usize>)> {
-        match self {
-            Self::Idle => None,
-            Self::Held { node, link_index, .. } => Some((*node, *link_index)),
-        }
-    }
-}
+#[doc(hidden)] pub use crate::runtime::input::focus::keys::space::{ArmedKey, ArmedSpace};
 
 /// Keyboard focus, modal focus/scope, type-select, held keys and modifier tracking owned by
 /// [`crate::runtime::RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so `modal_scope`
@@ -548,8 +515,8 @@ impl ArmedSpace {
     #[doc(hidden)] pub focus_before_commit: Option<String>,
     /// `Tx::focus*` or `Tx::blur`: the focus change the next commit applies.
     #[doc(hidden)] pub focus_request: Option<FocusRequest>,
-    /// `Tx::focus_when_shown*` still waiting for its element: optional ancestor scope key, target key, and whether its ring shows.
-    #[doc(hidden)] pub focus_owed: Option<(Option<String>, String, bool)>,
+    /// `Tx::focus_when_shown*` still waiting for its element: `(scope, key, ring, reveal)`.
+    #[doc(hidden)] pub focus_owed: Option<(Option<String>, String, bool, bool)>,
     /// Deferred focus transfer into an unmounted virtual list row scrolled in by `focus_group` nav.
     #[doc(hidden)] pub pending_virtual_focus: Option<PendingVirtualFocus>,
     /// Pending `Tx::focus_next_in` / `Tx::focus_previous_in` deferred to `finalize_apply`:
@@ -572,11 +539,12 @@ impl ArmedSpace {
     #[doc(hidden)] pub key_modifier_state: crate::KeyModifierState,
     /// `keys_lost` queued its `FocusLost` since the window last had focus.
     #[doc(hidden)] pub keys_lost: bool,
-    /// The queued window-deactivation `FocusLost` already ran; suppress duplicate element-move
-    /// `FocusLost` until window focus returns.
+    /// The queued window-deactivation `FocusLost` already ran for the current focus; suppress one
+    /// duplicate element-move `FocusLost` until focus moves or window focus returns.
     #[doc(hidden)] pub focus_lost_sent: bool,
     /// `physical_focus_lost` ran a handler that dirtied app state (not `live_only`).
     #[doc(hidden)] pub focus_lost_dirty: bool,
+    #[doc(hidden)] pub focus_cb_dirty: bool, #[doc(hidden)] pub pending_nav_key: bool,
     /// Tab visits every control; off, only text fields and lists (macOS Full Keyboard
     /// Access off). Native hosts sample the system setting; headless runtimes default on.
     #[doc(hidden)] pub full_keyboard_access: bool,
@@ -587,9 +555,11 @@ impl ArmedSpace {
     /// Active [`KeyPlatform`](crate::KeyPlatform) for chords, keymaps, and built-in editing
     /// shortcuts (`Runtime::set_key_platform`, defaulting to `KeyPlatform::current()`).
     #[doc(hidden)] pub key_platform: crate::KeyPlatform,
-    /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
-    /// doesn't take as where focus was.
-    focus_returned: bool,
+    /// Whether `Shift+Insert` triggers built-in paste off macOS (`Runtime::set_shift_insert_pastes`).
+    #[doc(hidden)] pub shift_insert_pastes: bool,
+    /// This commit's focus is a `Tx::return_focus` hand-back (ignored as a new modal's restore
+    /// target), or an explicit `Tx::blur` (which keeps a closing modal from restoring its opener).
+    focus_returned: bool, pub(crate) focus_blurred: bool,
     /// Whether `App::preserve_host_focus` / `WebIsland::preserve_host_focus` is active for this
     /// surface (resolved false in `web_document` mode and on native targets by default).
     #[doc(hidden)] pub preserve_host_focus: bool,
@@ -602,8 +572,15 @@ impl ArmedSpace {
     #[doc(hidden)] pub in_magic_tap: bool,
     /// Re-entrancy guard active while `back_gesture` is dispatching.
     #[doc(hidden)] pub in_back_gesture: bool,
+    /// Active while `focus_virtual_row` scrolls and mounts an unmounted target row before
+    /// `finish_landed_virtual_focus` runs `focus_follows`, so `sync_follows` does not pull focus
+    /// back to a still-mounted previously selected row.
+    pub(crate) in_virtual_focus_move: bool,
     /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
     #[doc(hidden)] pub native_view_focus: crate::native_view::focus::NativeViewFocus,
+    /// Reusable scratch topology buffer for `sync_requested_focus`'s temporary node swap.
+    #[doc(hidden)] pub swap_topo: Vec<crate::runtime::types::SlotTopo>,
+    pub(crate) focus_index: crate::runtime::input::focus::FocusIndexCache,
 }
 
 impl KeyboardState {
@@ -631,27 +608,32 @@ impl KeyboardState {
             keys_lost: false,
             focus_lost_sent: false,
             focus_lost_dirty: false,
+            focus_cb_dirty: false, pending_nav_key: false,
             full_keyboard_access: true,
             tab_visits_controls: false,
             media_keys: false,
             key_platform: crate::KeyPlatform::current(),
+            shift_insert_pastes: true,
             modal_focus: crate::runtime::modal_focus::ModalFocus::Closed,
             focus_before_commit: None,
             focus_request: None,
             focus_owed: None,
             pending_virtual_focus: None,
             pending_focus_step: None,
-            focus_returned: false,
+            focus_returned: false, focus_blurred: false,
             preserve_host_focus: false,
             last_tab_exit: None,
             last_key_consumed: false,
             in_magic_tap: false,
             in_back_gesture: false,
+            in_virtual_focus_move: false,
             native_view_focus: crate::native_view::focus::NativeViewFocus::default(),
             unmounted_focused: Vec::new(),
             synced_inputs: rune_core::fx::FxHashMap::default(),
             synced_inputs_gen: 0,
             modal_scope: None,
+            swap_topo: Vec::new(),
+            focus_index: Default::default(),
         }
     }
 
@@ -697,20 +679,20 @@ impl KeyboardState {
     #[inline]
     #[doc(hidden)] pub fn highlight_visible(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        self.focus.shown() && self.focus.is(&nodes[i].path)
+        self.focus.shown() && self.focus.is(&tree.node(i).path)
     }
 
     /// Focus is on node `i` or inside it (CSS `:focus-within`), however it got there.
     #[inline]
     #[doc(hidden)] pub fn focus_within(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        let path = nodes[i].path.as_str();
+        let path = tree.node(i).path.as_str();
         self.focus.path().is_some_and(|f| {
             f.strip_prefix(path)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -760,20 +742,9 @@ impl KeyboardState {
         }
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn focus_returned(&self) -> bool {
-        self.focus_returned
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) {
-        self.focus_returned = returned;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool {
-        std::mem::take(&mut self.focus_returned)
-    }
+    #[inline] #[doc(hidden)] pub fn focus_returned(&self) -> bool { self.focus_returned }
+    #[inline] #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) { self.focus_returned = returned; }
+    #[inline] #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool { std::mem::take(&mut self.focus_returned) }
 
     /// Updates the last-reported modifiers and returns them if they changed.
     #[inline]

@@ -12,6 +12,7 @@ use crate::window::DriverBridge;
 use crate::window::WakeEvent;
 use crate::window::host::{Host, WindowApp};
 use crate::window::state::{Cover, Life, RestEvent, Reveal};
+use crate::window::surface::pacing::TIMER_FRAME_STALL;
 use crate::window::surface::{BackoffEvent, Redraw, RedrawEffect, RedrawEvent, Win, timer_deadline_core};
 #[cfg(target_os = "windows")]
 use crate::window::win32::covered_draw::CoveredDrawEvent;
@@ -188,6 +189,7 @@ impl Host {
 
     /// Runs `f` inside the app's turn scope, entered once however deep the turn's calls go.
     #[doc(hidden)] pub fn in_turn<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let _wd_window = crate::watchdog::enter_window(self.native_handle.key());
         if self.turn != Turn::Between || !self.app.enter_turn() { return f(self); }
         struct Guard<'a>(&'a mut Host);
         impl Drop for Guard<'_> {
@@ -199,6 +201,7 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn terminate_in_turn(&mut self) {
+        self.shutdown_stall_present();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
         self.native_handle.mark_closed(None);
@@ -214,7 +217,9 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.auth_session_cancel();
         self.app.user_presence_cancel();
+        self.app.payment_cancel();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.cancel_wayland_activation();
@@ -236,7 +241,9 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.auth_session_cancel();
         self.app.user_presence_cancel();
+        self.app.payment_cancel();
     }
 
     #[doc(hidden)] pub fn reopen_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
@@ -341,6 +348,7 @@ impl Host {
         let now = crate::time::now();
         if self.rest_step_and_flush(event_loop, RestEvent::Woke { now }) { return; }
         self.tick_minimized_gpu(now);
+        self.tick_hidden_surface(now);
         self.retire_due(now);
         self.flush_due_frame_cap(now);
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
@@ -373,10 +381,31 @@ impl Host {
                 // A frame the due timer asked for that the window never drew (a Wayland surface
                 // covered before its frame callback fires) would come back here for the same
                 // overdue timer and turn the loop at once. Let the timer run covered, and give
-                // the next frame it asks for the stall bound afresh.
+                // the next frame it asks for the stall bound afresh. On Wayland, also pause live
+                // visibility and rest unseen (while keeping `redraw_flags` latched behind the
+                // in-flight frame callback) so ambient loops and caret blink stop re-waking the
+                // loop at `TIMER_FRAME_STALL`; the next draw on `wl_callback.done` restores
+                // `live_visible` (`WindowFrame::acquire` / `LinuxCpuFrame::gate`).
                 if self.win.as_ref().is_some_and(|w| w.timer_frame.stalled(now)) {
-                    if let Some(w) = &mut self.win {
+                    let wayland_stalled = if let Some(w) = &mut self.win {
                         w.timer_frame.stalled_again(now);
+                        if self.wayland && !launcher && matches!(w.redraw.get(), Redraw::Asked { .. }) {
+                            w.window.request_redraw();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if wayland_stalled {
+                        self.idle = true;
+                        if self.app.rt().live_visible() {
+                            self.app.set_live_visible(false);
+                        }
+                        if self.rest_step_and_flush(event_loop, RestEvent::Unseen) {
+                            return;
+                        }
                     }
                     self.app.covered_wake();
                     self.clipboard.flush_core(self.app.rt_mut());
@@ -404,20 +433,72 @@ impl Host {
                     }
                 }
             } else {
+                // Match `Host::covered_frame`: clear `loop_wake` and caret blink only when covered
+                // or minimized, not when entering solely due to recoverable `backing_off`.
+                if (!launcher && self.life.covered())
+                    || self.win.as_ref().is_some_and(Win::minimized)
+                {
+                    self.app.set_live_visible(false);
+                    #[cfg(target_os = "windows")]
+                    self.sync_draws_while_covered();
+                }
                 self.app.covered_wake();
                 self.clipboard.flush_core(self.app.rt_mut());
                 self.shell(event_loop);
             }
         }
+        // A Wayland surface whose compositor withholds `wl_surface.frame` never receives
+        // `RedrawRequested` to drain batched input (such as a close-button click). Once
+        // `TIMER_FRAME_STALL` elapses without a redraw, drain queued input directly so shell
+        // requests (including close) execute within a bounded time; if capped chained input still
+        // remains waiting, advance `Redraw::Asked` so `WaitUntil` never spins.
+        if !self.gpu_loss_failed()
+            && !self.life.finished()
+            && !event_loop.exiting()
+            && self
+                .wayland_stalled_input_deadline()
+                .is_some_and(|due| due <= crate::time::now())
+        {
+            let _ = self.run_immediate_dispatch(event_loop);
+            if !self.life.finished()
+                && !event_loop.exiting()
+                && !self.gpu_loss_failed()
+                && self.app.rt().has_input_waiting()
+                && let Some(w) = self.win.as_ref()
+                && matches!(w.redraw.get(), Redraw::Asked { .. })
+            {
+                w.redraw.set(Redraw::Asked { at: crate::time::now() });
+            }
+        }
+    }
+
+    /// Fallback deadline for draining queued user input on a shown, drawable Wayland window whose
+    /// requested redraw has not arrived (`Redraw::Asked`).
+    #[doc(hidden)] pub fn wayland_stalled_input_deadline(&self) -> Option<Instant> {
+        let w = self.shown_win()?;
+        wayland_stalled_input_deadline(
+            self.wayland,
+            self.started,
+            self.life.uncovered() && !w.minimized(),
+            self.app.rt().has_input_waiting(),
+            w.redraw.get(),
+        )
     }
 
     #[doc(hidden)] pub fn about_to_wait_in_turn(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if self.poll_gpu_loss() { return false; }
+        #[cfg(target_os = "windows")]
+        if self.flush_transparent_cpu_fallback(event_loop) && self.life.finished() {
+            return false;
+        }
         crate::window::host::draw::gpu_telemetry::release_gpu_timer_if_unobserved(self);
         if self.idle_geometry(event_loop) { return false; }
         if self.idle_placement(event_loop) { return false; }
         #[cfg(target_os = "macos")]
         {
+            self.reconcile_macos_same_app_blur();
+            self.finish_deferred_fullscreen_release();
+            self.poll_deferred_hidden_surface();
             self.fn_key(Some(event_loop)); self.media_keys(Some(event_loop)); self.drain_macos_quick_look(); self.drain_macos_keyboard_lookup();
             if self.life.shown() && !self.gpu_loss_failed() && let Some(w) = self.win.as_mut() { w.flush_deferred_cursor_core(event_loop, self.app.rt()); }
         }
@@ -427,12 +508,24 @@ impl Host {
         {
             self.flush_deferred_open_urls(Some(event_loop));
             self.poll_wayland_backdrop();
+            self.poll_wayland_color();
             self.poll_wayland_activation(event_loop, crate::time::now());
             self.poll_native_view_focus_and_redraw();
         }
         self.drain_frame_presented();
         // Another window switched the font families (`Tx::set_font_families`) or mutated shared state.
-        if (self.app.rt_mut().follow_font_families() || self.app.sync_shared_state()) && let Some(w) = &mut self.win {
+        let fonts_changed = self.app.rt_mut().follow_font_families();
+        let layout_changed = rune_el::shortcuts::keys::poll_keyboard_layout_change(&mut self.keyboard_layout_gen);
+        if layout_changed {
+            self.app.rt_mut().invalidate();
+        }
+        if (fonts_changed || self.app.sync_shared_state() || layout_changed) && let Some(w) = &mut self.win {
+            #[cfg(target_os = "windows")]
+            crate::window::win32::handover::waiting::note_turn_fonts_changed(
+                &mut w.native.font_redraw_pending,
+                fonts_changed,
+                matches!(w.native.mode, crate::window::win32::handover::SurfaceMode::HandingOver { .. }),
+            );
             w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
             w.request_redraw();
@@ -442,7 +535,9 @@ impl Host {
         if !self.win.as_ref().is_some_and(|w| self.life.shown() || w.first_frame.revealing()) {
             self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
             self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+            self.app.rt_mut().refuse_auth_session("cannot open an authentication session while the window is hidden");
             self.app.rt_mut().refuse_user_presence();
+            self.app.rt_mut().refuse_payment("cannot open a payment sheet while the window is hidden");
         }
         self.hidden_input(event_loop);
         #[cfg(target_os = "macos")]
@@ -530,9 +625,30 @@ impl Host {
 /// When a covered window looks again whether it's still covered (`look`).
 #[doc(hidden)] pub fn look_deadline(win: Option<&Win>, life: Life) -> Option<Instant> {
     #[cfg(target_os = "windows")]
-    return win.and_then(|w| w.native.look.deadline(life));
+    return win.and_then(|w| w.native.look.deadline(life).filter(|_| !w.minimized()));
     #[cfg(not(target_os = "windows"))]
     { let _ = (win, life); None }
+}
+
+/// Fallback deadline for draining queued user input when a Wayland compositor withholds
+/// `RedrawRequested` (no `wl_surface.frame` callback). Reuses [`TIMER_FRAME_STALL`] (250 ms) so
+/// normal frame-paced input batching stays undisturbed while clicks (including caption close) still
+/// run within a bounded time on a stalled surface. Returns `None` once `has_input` clears so the
+/// loop returns to `ControlFlow::Wait` without spinning.
+#[doc(hidden)] pub fn wayland_stalled_input_deadline(
+    wayland: bool,
+    started: bool,
+    shown_drawable: bool,
+    has_input: bool,
+    redraw: Redraw,
+) -> Option<Instant> {
+    if !(wayland && started && shown_drawable && has_input) {
+        return None;
+    }
+    match redraw {
+        Redraw::Asked { at } => Some(at + TIMER_FRAME_STALL),
+        _ => None,
+    }
 }
 
 /// When a Wayland window's lazy `wl_data_device` teardown grace timer expires.

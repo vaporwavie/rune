@@ -47,6 +47,71 @@ impl RuntimeCore {
         &self.instances
     }
 
+    /// Flattened per-frame spatial node table (`&[]` when inactive or disabled).
+    #[inline(always)]
+    #[doc(hidden)] pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
+        self.paint.spatial.nodes()
+    }
+
+    /// Enables or disables content-local [`crate::render::SpatialNode`] emission on this runtime.
+    #[inline]
+    #[doc(hidden)] pub fn set_spatial_nodes_enabled(&mut self, enabled: bool) {
+        let disabled = !enabled;
+        if self.paint.spatial.disabled != disabled {
+            self.paint.spatial.disabled = disabled;
+            self.paint.spatial.pure_scroll_stamp = None;
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Returns whether content-local [`crate::render::SpatialNode`] emission is enabled on this runtime.
+    #[inline]
+    #[doc(hidden)] pub fn spatial_nodes_enabled(&self) -> bool {
+        !self.paint.spatial.disabled && crate::runtime::paint::spatial::spatial_nodes_enabled()
+    }
+
+    /// Whether any active spatial node (`1..`) differs from [`crate::render::SpatialNode::IDENTITY`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_non_identity_spatial_nodes(&self) -> bool {
+        self.paint.spatial.has_non_identity_nodes()
+    }
+
+    /// Ordered contiguous content-local draw chunks (`&[]` when disabled, inactive, ineligible, or
+    /// invalidated by an in-place mutation after the last full `build()`).
+    #[inline]
+    #[doc(hidden)] pub fn draw_chunks(&self) -> &[crate::runtime::paint::spatial::DrawChunk] {
+        if !self.paint.spatial.is_chunks_valid_for(self.instances_digest_key()) {
+            return &[];
+        }
+        self.paint.spatial.draw_chunks()
+    }
+
+    /// Whether the latest spatial frame contained `Kind::Layer`, `Kind::LayerEnd`,
+    /// `Kind::BackdropBlur`, or `Kind::Effect`.
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_layer_effects_in_chunks(&self) -> bool {
+        self.paint.spatial.has_layer_effects_in_chunks
+    }
+
+    /// Single-frame spatial damage hints when active, clean, and stamped for the current instance
+    /// stream, spatial table, and drawn generation (`None` fails closed to whole-frame damage).
+    #[inline]
+    #[doc(hidden)] pub fn damage_hints(
+        &self,
+    ) -> Option<&crate::runtime::paint::damage_emit::FrameDamageHints> {
+        let hints = self.paint.spatial.damage_hints.as_ref()?;
+        let stamp = crate::runtime::paint::damage_emit::DamageHintsStamp {
+            instances: self.instances_digest_key(),
+            spatial_hash: self.paint.spatial.content_hash(),
+            drawn_gen: self.paint.drawn_gen(),
+        };
+        (self.paint.spatial.is_active()
+            && !self.paint.spatial.has_layer_effects_in_chunks
+            && self.surfaces.is_empty()
+            && hints.stamp == stamp)
+            .then_some(hints)
+    }
+
     /// Per-instance `El::mark` values aligned with [`Self::instances`] when `track_marks` is set.
     #[inline(always)]
     #[doc(hidden)] pub fn marks(&self) -> &[u32] {
@@ -94,6 +159,66 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn instances(&self) -> &[Instance] {
         self.core().instances()
+    }
+
+    /// Flattened per-frame [`SpatialNode`](crate::render::SpatialNode) table for the current frame
+    /// (`&[]` when no spatial scopes are active or when disabled via
+    /// [`Self::set_spatial_nodes_enabled`]).
+    ///
+    /// Embedders forwarding [`Self::instances`] to a separate `Renderer` should pass this slice to
+    /// `Renderer::set_spatial_nodes` before `prepare_lists` so tagged scroll, sticky, and
+    /// translated subtrees keep their offsets, clips, and opacities.
+    #[inline(always)]
+    pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
+        self.core().spatial_nodes()
+    }
+
+    /// Enables (`true`, the default) or disables (`false`) content-local
+    /// [`SpatialNode`](crate::render::SpatialNode) emission for this runtime.
+    ///
+    /// Disabling spatial nodes causes subsequent paints to emit self-contained, pre-flattened
+    /// window-space [`Instance`] records without spatial-node tags, which is useful for
+    /// out-of-process or headless consumers that do not forward [`Self::spatial_nodes`].
+    #[inline]
+    pub fn set_spatial_nodes_enabled(&mut self, enabled: bool) {
+        self.core_mut().set_spatial_nodes_enabled(enabled);
+    }
+
+    /// Returns whether content-local [`SpatialNode`](crate::render::SpatialNode) emission is
+    /// currently enabled for this runtime.
+    #[inline]
+    #[must_use]
+    pub fn spatial_nodes_enabled(&self) -> bool {
+        self.core().spatial_nodes_enabled()
+    }
+
+    /// Whether any active spatial node (`1..`) differs from [`crate::render::SpatialNode::IDENTITY`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_non_identity_spatial_nodes(&self) -> bool {
+        self.core().has_non_identity_spatial_nodes()
+    }
+
+    /// Ordered contiguous content-local draw chunks (`&[]` when disabled, inactive, ineligible, or
+    /// invalidated by an in-place mutation after the last full `build()`).
+    #[inline]
+    #[doc(hidden)] pub fn draw_chunks(&self) -> &[crate::runtime::paint::spatial::DrawChunk] {
+        self.core().draw_chunks()
+    }
+
+    /// Whether the latest spatial frame contained `Kind::Layer`, `Kind::LayerEnd`,
+    /// `Kind::BackdropBlur`, or `Kind::Effect`.
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_layer_effects_in_chunks(&self) -> bool {
+        self.core().has_layer_effects_in_chunks()
+    }
+
+    /// Single-frame spatial damage hints when active and stamped for the current frame (`None`
+    /// fails closed to whole-frame damage).
+    #[inline]
+    #[doc(hidden)] pub fn damage_hints(
+        &self,
+    ) -> Option<&crate::runtime::paint::damage_emit::FrameDamageHints> {
+        self.core().damage_hints()
     }
 
     /// Per-instance `El::mark` values aligned with [`Self::instances`] (`Runtime::marks`).

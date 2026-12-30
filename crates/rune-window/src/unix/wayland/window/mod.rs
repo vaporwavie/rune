@@ -42,7 +42,7 @@ use super::state::ActivationTokenData;
 use super::{logical_to_physical_rounded, make_window_id};
 #[cfg(feature = "wayland-full")]
 use self::configure::position_within_surface;
-use self::configure::{XdgWindowStates, accept_requested_inner_size};
+use self::configure::{XdgWindowStates, accept_requested_inner_size, resolve_has_server_decorations};
 
 static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -86,6 +86,10 @@ impl WaylandWindow {
         NonNull::new(self.conn.backend().display_ptr().cast())
     }
 
+    pub(crate) fn has_subcompositor(&self) -> bool {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_subcompositor.load(Ordering::Acquire)
+    }
+
     pub(crate) fn wayland_surface_ptr(&self) -> Option<NonNull<c_void>> {
         let guard = self.state.lock().unwrap();
         NonNull::new(guard.wl_surface.id().as_ptr().cast())
@@ -108,7 +112,8 @@ impl WaylandWindow {
     }
 
     pub(crate) fn has_server_decorations(&self) -> bool {
-        self.state.lock().unwrap().decoration.is_some()
+        let st = self.state.lock().unwrap();
+        resolve_has_server_decorations(st.decoration.is_some(), st.decorate, st.last_configure)
     }
 
     pub(crate) fn set_wayland_parent(&self, parent: Option<&WaylandWindow>) -> bool {
@@ -396,6 +401,11 @@ impl WindowBackend for WaylandWindow {
         {
             let mut st = self.state.lock().unwrap();
             st.set_window_icon(window_icon);
+            // xdg-toplevel-icon-v1 state is double-buffered; commit once configured so idle
+            // windows apply runtime icon updates without waiting for the next drawn frame.
+            if st.initial_configure_done {
+                st.wl_surface.commit();
+            }
             st.conn.flush().ok();
         }
         #[cfg(not(feature = "wayland-full"))]
@@ -653,13 +663,36 @@ impl WindowBackend for WaylandWindow {
     }
 
     fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
-        let st = self.state.lock().unwrap();
-        if hittest {
-            st.wl_surface.set_input_region(None);
-        } else {
-            let region = st.compositor.create_region(&st.qh, ());
-            st.wl_surface.set_input_region(Some(&region));
-            region.destroy();
+        self.set_input_region(if hittest { None } else { Some(&[]) })
+    }
+
+    fn set_input_region(&self, rects: Option<&[[i32; 4]]>) -> Result<(), ExternalError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match rects {
+            None => {
+                if st.input_region.is_none() {
+                    return Ok(());
+                }
+                st.input_region = None;
+                st.wl_surface.set_input_region(None);
+            }
+            Some(rects) => {
+                let valid = || rects.iter().copied().filter(|&[_, _, w, h]| w > 0 && h > 0);
+                if st.input_region.as_ref().is_some_and(|prev| valid().eq(prev.iter().copied())) {
+                    return Ok(());
+                }
+                let buf: Vec<[i32; 4]> = valid().collect();
+                let region = st.compositor.create_region(&st.qh, ());
+                for &[x, y, w, h] in &buf {
+                    region.add(x, y, w, h);
+                }
+                st.wl_surface.set_input_region(Some(&region));
+                region.destroy();
+                st.input_region = Some(buf);
+            }
+        }
+        if st.initial_configure_done {
+            st.wl_surface.commit();
         }
         st.conn.flush().ok();
         Ok(())
@@ -721,11 +754,14 @@ impl WaylandWindow {
 
     pub(crate) fn wayland_set_content_corner_radius(&self, radius: f32) {
         let mut st = self.state.lock().unwrap();
-        let radius = if radius.is_finite() && radius > 0.0 { radius } else { 0.0 };
+        let radius = Some(if radius.is_finite() && radius > 0.0 { radius } else { 0.0 });
         if st.content_corner_radius != radius {
+            let prev = st.effective_corner_radius();
             st.content_corner_radius = radius;
-            st.reload_opaque_region();
-            st.conn.flush().ok();
+            if st.effective_corner_radius() != prev {
+                st.reload_opaque_region();
+                st.conn.flush().ok();
+            }
         }
     }
 

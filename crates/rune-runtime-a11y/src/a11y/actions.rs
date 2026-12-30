@@ -23,8 +23,17 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
 /// Explicit element actions supported by `El::a11y_actions`.
 #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
 
+mod text_delegate;
+mod text_edit;
+#[doc(hidden)] pub use text_edit::edit_op;
+pub(crate) use text_delegate::{
+    delegates_text_edit, emitted_text_hash as emitted_delegated_text_hash,
+};
+#[doc(hidden)] pub use text_delegate::{
+    MAX_DELEGATED_TEXT_BYTES, push_text_actions, queue_web_value as queue_delegate_text_value,
+};
 #[doc(hidden)]
-pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, SelectTextAct};
+pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, DelegateTextAct, DelegateTextPayload, SelectTextAct};
 
 /// Stable 32-bit FNV-1a id for an AccessKit `CustomAction`, derived from `El::a11y_action`'s
 /// string id so reordering or removing sibling actions does not shift remaining ids.
@@ -155,8 +164,11 @@ const LINE: f64 = 40.0;
         node_id: id,
         fence,
     };
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
+    // `El::a11y_text_actions` / `El::on_a11y_text_action` own text actions on unbound `text_input`s.
+    if sub == 0 && n.is_delegated_text_provider() && text_delegate::is_text_action(request.action) {
+        return text_delegate::queue(host, i, id, request, queued_fence);
+    }
     // `El::a11y_actions` owns every default action; `El::a11y_action` custom actions still run below.
     if sub == 0
         && request.action != Ak::CustomAction
@@ -175,7 +187,7 @@ const LINE: f64 = 40.0;
     let secondary = enabled && (handlers.is_some_and(|h| h.on_secondary_press.is_some()) || view.has_image_menu(i));
     let read_only = view.is_node_read_only(i);
     let (input, has_access) = (
-        enabled && n.input.is_some(),
+        enabled && n.input.is_some() && !n.is_delegated_text_provider(),
         enabled && n.input.as_ref().is_some_and(|inp| inp.access.is_some()),
     );
     let editable = has_access && !read_only;
@@ -274,6 +286,13 @@ const LINE: f64 = 40.0;
             }
             host.queue_a11y(path.to_string(), A11yAct::Step(delta), queued_fence);
         }
+        (Ak::ReplaceSelectedText, None) if has_access && matches!(request.data, Some(ActionData::Edit(_))) => {
+            let Some(ActionData::Edit(op)) = &request.data else {
+                return Err(SemanticActionRejection::Unsupported);
+            };
+            let secure = n.is_secure();
+            return text_edit::queue(host, &path, op, has_access, editable, secure, queued_fence);
+        }
         (Ak::ReplaceSelectedText, None) if editable => match &request.data {
             Some(ActionData::Value(v)) => host.queue_a11y(path.to_string(), A11yAct::Replace(rune_core::zeroize::Zeroizing::new(v.to_string())), queued_fence),
             _ => return Err(SemanticActionRejection::Unsupported),
@@ -320,7 +339,7 @@ const LINE: f64 = 40.0;
                 if !view.caret_browsing_contains(i, ti) { return None; }
                 let (_, lines) = text::node_lines_local(view, ti)?;
                 let byte = text::byte_at(&lines, line as usize - 1, p.character_index)?;
-                Some((nodes[ti].path.to_string(), byte))
+                Some((view.node(ti).path.to_string(), byte))
             };
             let (Some((anchor_path, anchor)), Some((focus_path, focus))) = (resolve(sel.anchor), resolve(sel.focus)) else {
                 return Err(SemanticActionRejection::Unsupported);
@@ -404,7 +423,7 @@ const LINE: f64 = 40.0;
     if !view.allowed(i) || view.subtree_exiting(i) {
         return Err(SemanticActionRejection::NodeUnmounted { target: target_node });
     }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.a11y.more.as_deref().is_some_and(|m| m.proxy.actions.is_some()) {
         return Err(SemanticActionRejection::Unsupported);
     }
@@ -442,17 +461,16 @@ const LINE: f64 = 40.0;
 
 /// Nearest live, enabled, allowed strict ancestor of `i` with `El::on_a11y_action`.
 #[doc(hidden)] pub fn action_ancestor(view: SemanticView<'_>, i: usize) -> Option<usize> {
-    let nodes = view.nodes();
-    std::iter::successors(nodes[i].parent(), |&j| nodes[j].parent())
+    std::iter::successors(view.node(i).parent(), |&j| view.node(j).parent())
         .take_while(|&j| view.allowed(j) && !view.subtree_exiting(j))
         .find(|&j| {
-            let n = &nodes[j];
+            let n = view.node(j);
             !n.a11y.disabled && n.handlers.get().is_some_and(|h| h.on_a11y_action.is_some())
         })
 }
 
 fn explicit_a11y_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     !tree::view_changed(view) && !n.inert() && !view.node_disabled(i) && node::in_tree(view, i)
         && n.a11y.more.as_deref().and_then(|m| m.proxy.actions)
             .is_some_and(|bits| EXPLICIT.into_iter().zip(bits).any(|(a, on)| a == action && on))
@@ -460,13 +478,18 @@ fn explicit_a11y_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
 
 #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[doc(hidden)] pub fn queue_delegate(host: &mut SemanticHost<'_>, i: usize, action: Ak) -> bool {
-    let node_id = host.view().nodes()[i].id;
+    let view = host.view();
+    let node_id = view.node(i).id;
+    let proxy = view.node(i).a11y.more.as_deref().is_some_and(|m| m.proxy.actions.is_some()).then_some(node_id);
+    if proxy.is_some() && !explicit_a11y_allowed(view, i, action) {
+        return false;
+    }
     let fence = QueuedActionFence {
         target: element_id(node_id),
         node_id,
         fence: SemanticActionFence::Unfenced,
     };
-    queue_delegate_to(host, i, action, None, fence)
+    queue_delegate_to(host, i, action, proxy, fence)
 }
 
 /// Queues a delegated accessibility action for node `i` if it is enabled, allowed, not
@@ -482,7 +505,7 @@ fn queue_delegate_to(
     if !view.allowed(i) || view.subtree_exiting(i) {
         return false;
     }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.a11y.disabled || action_ancestor(view, i).is_none() {
         return false;
     }
@@ -528,7 +551,7 @@ fn queue_delegate_to(
         A11yAct::Step(delta) => {
             let f = {
                 let view = host.view();
-                view.node_index(&path).and_then(|i| view.nodes()[i].focus.step.clone())
+                view.node_index(&path).and_then(|i| view.node(i).focus.step.clone())
             };
             let Some(f) = f else { return false };
             host.log_event(|| format!("a11y step {delta} {path}"));
@@ -538,7 +561,7 @@ fn queue_delegate_to(
         A11yAct::SetNumericValue(value) => {
             let f = {
                 let view = host.view();
-                view.node_index(&path).and_then(|i| view.nodes()[i].focus.set_value.clone())
+                view.node_index(&path).and_then(|i| view.node(i).focus.set_value.clone())
             };
             let Some(f) = f else { return false };
             host.log_event(|| format!("a11y set_value {value} {path}"));
@@ -547,23 +570,25 @@ fn queue_delegate_to(
         }
         A11yAct::SetValue(value) => crate::runtime::hooks::a11y_edit_set_value(host, app, path, value, tx),
         A11yAct::Replace(value) => crate::runtime::hooks::a11y_edit_replace(host, app, path, value, tx),
+        A11yAct::Edit(op) => crate::runtime::hooks::a11y_edit_op(host, app, path, *op, tx),
         A11yAct::Select(a, b) => crate::runtime::hooks::a11y_edit_select(host, app, path, a, b, tx),
         A11yAct::SelectText(sel) => {
             let SelectTextAct { anchor_path, anchor, focus_path, focus } = *sel;
             host.set_caret_browse_selection(app, &path, anchor_path.into_string(), anchor, focus_path.into_string(), focus)
         }
         A11yAct::ScrollIntoView => {
-            tx.scroll_into_view(path);
+            tx.cold_mut().scroll_to.push(rune_el::runtime::ScrollReveal::into_view_all(None, path));
             true
         }
         A11yAct::Scroll { x, y, pages } => {
             if x == 0 && y == 0 { return false; }
             let view = host.view();
             let Some(i) = view.node_index(&path) else { return false };
-            let n = &view.nodes()[i];
+            let n = view.node(i);
             let axes = n.scroll_axes;
             let Some(st) = view.scroll_state(n.id) else { return false };
-            let (dx, dy) = if pages { (f64::from(n.local.w) * 0.9, f64::from(n.local.h) * 0.9) } else { (LINE, LINE) };
+            let (w, h) = view.node_size(n);
+            let (dx, dy) = if pages { (f64::from(w) * 0.9, f64::from(h) * 0.9) } else { (LINE, LINE) };
             let delta_x = if x != 0 {
                 if !axes.x() { return false; }
                 let d = st.x.toward(-dx * f64::from(x));
@@ -591,13 +616,13 @@ fn queue_delegate_to(
             match (set_x, set_y) {
                 (true, true) => tx.scroll_to_instant_f64(path, clamp_scroll_offset(x), clamp_scroll_offset(y)),
                 (true, false) => {
-                    if !host.view().node_index(&path).is_some_and(|i| host.view().nodes()[i].scroll_axes.x()) {
+                    if !host.view().node_index(&path).is_some_and(|i| host.view().node(i).scroll_axes.x()) {
                         return false;
                     }
                     tx.scroll_to_x_f64(path, clamp_scroll_offset(x));
                 }
                 (false, true) => {
-                    if !host.view().node_index(&path).is_some_and(|i| host.view().nodes()[i].scroll_axes.y()) {
+                    if !host.view().node_index(&path).is_some_and(|i| host.view().node(i).scroll_axes.y()) {
                         return false;
                     }
                     tx.scroll_to_y_f64(path, clamp_scroll_offset(y));
@@ -610,16 +635,15 @@ fn queue_delegate_to(
             let DelegateAct { target_key, action, proxy } = *del;
             let handlers = {
                 let view = host.view();
-                let nodes = view.nodes();
                 let Some(i) = view.node_index(&path) else { return false };
-                if !view.allowed(i) || nodes[i].a11y.disabled { return false; }
+                if !view.allowed(i) || view.node(i).a11y.disabled { return false; }
                 if let Some(id) = proxy
-                    && (nodes[i].id != id || !explicit_a11y_allowed(view, i, action))
+                    && (view.node(i).id != id || !explicit_a11y_allowed(view, i, action))
                 { return false; }
-                std::iter::successors(nodes[i].parent(), |&j| nodes[j].parent())
+                std::iter::successors(view.node(i).parent(), |&j| view.node(j).parent())
                     .take_while(|&j| view.allowed(j) && !view.subtree_exiting(j))
                     .filter_map(|j| {
-                        let n = &nodes[j];
+                        let n = view.node(j);
                         (!n.a11y.disabled).then(|| n.handlers.get().and_then(|h| h.on_a11y_action.clone())).flatten()
                     })
                     .collect::<Vec<_>>()
@@ -628,12 +652,13 @@ fn queue_delegate_to(
             host.log_event(|| format!("a11y delegate {action:?} {target_key}"));
             handlers.into_iter().any(|f| Tx::took(f(app.states(), &target_key, action, tx), tx))
         }
+        A11yAct::DelegateText(del) => text_delegate::run(host, app, path, *del, tx),
         A11yAct::CustomAction(action_id) => {
             let handler = {
                 let view = host.view();
                 let Some(i) = view.node_index(&path) else { return false };
                 if !view.allowed(i) || view.node_disabled(i) || view.subtree_exiting(i) { return false; }
-                let Some(h) = view.nodes()[i]
+                let Some(h) = view.node(i)
                     .handlers
                     .get()
                     .and_then(|h| h.custom_a11y_actions.as_deref())
@@ -715,7 +740,7 @@ fn edit(
 ) -> bool {
     let access = {
         let view = host.view();
-        view.node_index(&path).and_then(|i| view.nodes()[i].input.as_deref()?.access.clone())
+        view.node_index(&path).and_then(|i| view.node(i).input.as_deref()?.access.clone())
     };
     if access.is_some_and(|f| f(app.states()).is_none()) { return false; }
     if host.view().focus_path() != Some(path.as_str()) { host.set_focus(app, Some(path.clone()), true); }

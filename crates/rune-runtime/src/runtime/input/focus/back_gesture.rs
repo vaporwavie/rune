@@ -24,32 +24,38 @@ impl RuntimeCore {
         {
             return true;
         }
-        (0..self.tree.nodes.len()).any(|i| {
-            self.allowed(i)
+        // Check handler presence before walking ancestors for modal, exit, unmount, or disabled
+        // state; hosts poll this every frame and almost no node registers a handler.
+        let is_live = |i: usize| {
+            self.tree.node(i)
+                .handlers
+                .get()
+                .is_some_and(|h| h.on_back_gesture.is_some())
+                && self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
                 && !self.node_disabled(i)
-                && self.tree.nodes[i]
-                    .handlers
-                    .get()
-                    .is_some_and(|h| h.on_back_gesture.is_some())
-        })
+        };
+        match self.fresh_back_gesture_nodes() {
+            Some(nodes) => nodes.iter().copied().any(is_live),
+            None => self.tree.walk_present().any(is_live),
+        }
     }
 
     #[cfg(any(target_os = "android", any(test, feature = "test-helpers")))]
     fn has_live_escape_surface(&self) -> bool {
         let is_live = |i: usize| {
-            self.allowed(i)
+            self.tree.node(i)
+                .handlers
+                .get()
+                .is_some_and(|h| h.on_escape.is_some())
+                && self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
-                && self.tree.nodes[i]
-                    .handlers
-                    .get()
-                    .is_some_and(|h| h.on_escape.is_some())
         };
         match self.tree.fresh_input_indices() {
             Some(indices) => indices.escape_nodes.iter().copied().any(is_live),
-            None => (0..self.tree.nodes.len()).any(is_live),
+            None => self.tree.walk_nodes().any(|(i, _)| is_live(i)),
         }
     }
 
@@ -95,17 +101,17 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         ev: crate::BackGestureEvent,
     ) -> bool {
-        let mut candidates: Vec<(usize, i32, usize, crate::el::BackGestureFn)> = Vec::new();
-        {
+        let mut candidates: Vec<(usize, i32, usize, usize, crate::el::BackGestureFn)> = Vec::new();
+        if !self.fresh_back_gesture_nodes().is_some_and(<[_]>::is_empty) {
             let order = self.paint.layer_paint_order();
-            let order_pos = |i: usize| -> usize {
-                if order.is_empty() {
-                    i
-                } else {
-                    order.iter().position(|&idx| idx as usize == i).unwrap_or(i)
-                }
-            };
-            for i in 0..self.tree.nodes.len() {
+            for (ord, i) in self.tree.walk_present().enumerate() {
+                let Some(handler) = self.tree.node(i)
+                    .handlers
+                    .get()
+                    .and_then(|h| h.on_back_gesture.as_ref())
+                else {
+                    continue;
+                };
                 if !self.allowed(i)
                     || self.subtree_exiting(i)
                     || self.subtree_unmounted(i)
@@ -113,24 +119,22 @@ impl RuntimeCore {
                 {
                     continue;
                 }
-                let Some(handler) = self.tree.nodes[i]
-                    .handlers
-                    .get()
-                    .and_then(|h| h.on_back_gesture.clone())
-                else {
-                    continue;
-                };
+                let handler = handler.clone();
                 let rank = crate::runtime::commit::portal::effective_escape_band(&self.tree, i)
                     .unwrap_or(crate::EscapeBand::DEFAULT)
                     .rank();
-                let pos = order_pos(i);
-                candidates.push((i, rank, pos, handler));
+                let pos = if order.is_empty() {
+                    ord
+                } else {
+                    order.iter().position(|&idx| idx as usize == i).unwrap_or(ord)
+                };
+                candidates.push((i, rank, pos, ord, handler));
             }
         }
-        // Descending by `(rank, pos)`, breaking ties by ascending node index `c.0` (matching
+        // Descending by `(rank, pos)`, breaking ties by ascending DFS pre-order `ord` (matching
         // insertion order of a stable sort) without truncating `usize` `pos` on 64-bit targets.
         rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| {
-            (b.1, b.2, a.0) < (a.1, a.2, b.0)
+            (b.1, b.2, a.3) < (a.1, a.2, b.3)
         });
 
         let has_app = app.has_on_back_gesture();
@@ -140,9 +144,9 @@ impl RuntimeCore {
 
         let (mut one, stall) = self.begin_update(app);
         let mut handled = false;
-        for (idx, _, _, handler) in candidates {
+        for (idx, _, _, _, handler) in candidates {
             if Tx::took(handler(app.states(), ev, &mut one), &mut one) {
-                log_event!(self, "back_gesture {}", self.tree.nodes[idx].path);
+                log_event!(self, "back_gesture {}", self.tree.node(idx).path);
                 if self.is_node_local_only(idx) {
                     one.local_only = true;
                 }

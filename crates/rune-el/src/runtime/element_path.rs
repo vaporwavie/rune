@@ -52,8 +52,8 @@ const ESCAPE_PREFIX: &str = "#!";
         digits[i] = b'0' + (n % 10) as u8;
         n /= 10;
     }
-    if let Ok(s) = std::str::from_utf8(&digits[i..]) {
-        buf.push_str(s);
+    for &b in &digits[i..] {
+        buf.push(b as char);
     }
 }
 
@@ -107,14 +107,22 @@ pub fn child_path(parent: &str, key: &str) -> String {
 /// Build the owned path directly, without cloning a key or formatting an index into a temporary
 /// segment first. Measurement and flattening must use the same identity rule.
 #[doc(hidden)] pub fn node_path(parent: &str, key: Option<&str>, index: usize) -> String {
+    let mut path = String::new();
+    write_node_path(&mut path, parent, key, index);
+    path
+}
+
+/// Writes `node_path(parent, key, index)` into `out`, reusing `out`'s existing allocation.
+#[inline]
+#[doc(hidden)] pub fn write_node_path(out: &mut String, parent: &str, key: Option<&str>, index: usize) {
     let extra = match key {
         Some(k) => k.len() + if key_needs_escape(k) { 8 } else { 0 },
         None => 21,
     };
-    let mut path = String::with_capacity(parent.len() + usize::from(!parent.is_empty()) + extra);
-    path.push_str(parent);
-    push_segment(&mut path, key, index);
-    path
+    out.clear();
+    out.reserve(parent.len() + usize::from(!parent.is_empty()) + extra);
+    out.push_str(parent);
+    push_segment(out, key, index);
 }
 
 #[inline]
@@ -237,4 +245,40 @@ fn push_portal_slot(out: &mut String, owner_path: &str, slot: crate::el::PortalS
         out.push_str(&k);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{node_path, push_usize};
+
+    #[test]
+    fn push_usize_matches_decimal_formatting() {
+        let cases = [
+            0usize,
+            1,
+            9,
+            10,
+            11,
+            42,
+            99,
+            100,
+            999,
+            1_000,
+            12_345,
+            1_234_567_890,
+            u32::MAX as usize,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        for n in cases {
+            let mut buf = String::new();
+            push_usize(&mut buf, n);
+            assert_eq!(buf, n.to_string(), "mismatch for {n}");
+
+            let mut prefixed = String::from("grid/#");
+            push_usize(&mut prefixed, n);
+            assert_eq!(prefixed, format!("grid/#{n}"));
+            assert_eq!(node_path("grid", None, n), format!("grid/#{n}"));
+        }
+    }
 }

@@ -25,6 +25,11 @@ mod apply;
 /// Maximum stale offscreen rows reconciled incrementally per non-resize commit.
 #[doc(hidden)] pub const OFFSCREEN_RECONCILE_BUDGET: usize = 64;
 
+/// Shifted leading rows (`by..by + 2`, i.e. former rows `0` and `1`) re-queried alongside a pure
+/// prepend's `0..by` prefix so first-row margin/gap transitions stay exact without bumping
+/// `virtual_row_heights_version` or `virtual_row_estimates_version`.
+pub(crate) const PREPEND_SEAM_ROWS: usize = 2;
+
 /// Explicit approximation policy used for offscreen rows still at an older generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum StaleApprox {
@@ -87,6 +92,9 @@ impl ExactNeed {
     pub anchor_key: Option<&'a str>,
     pub same_keys: bool,
     pub appended_from: Option<usize>,
+    /// Brand-new rows inserted at `0..prepended` by a pure prepend splice (`0` otherwise), with
+    /// existing rows shifted intact from `0..old_len` to `prepended..len`.
+    pub prepended: usize,
     pub allow_unchanged_skip: bool,
     /// Fall back to eager full rebuild (grid, RTL, `scroll_resize_proportion`, or `force_all`).
     pub force_eager: bool,
@@ -320,6 +328,12 @@ impl VirtualList {
         {
             self.heights_cache.last_stats = ReconcileStats::default();
         }
+        let pending_splice = self.heights_cache.pending_splice.take();
+        if pending_splice.is_some()
+            && (ctx.same_keys || ctx.appended_from.is_some() || ctx.prepended > 0)
+        {
+            self.heights_cache.clear_stamp();
+        }
         let rows = self.row_count();
 
         if heights.is_none() && estimates.is_none() {
@@ -341,7 +355,7 @@ impl VirtualList {
 
         let len = self.keys.len();
         let grid_cols = self.grid_cols;
-        if !self.heights_cache.is_pending() && !self.extents.has_stale() {
+        if pending_splice.is_none() && !self.heights_cache.is_pending() && !self.extents.has_stale() {
             let known_ok = match heights {
                 None => self.known.is_empty() && !self.heights_cache.known.has_callback,
                 Some(h) => self.heights_cache.known.try_skip(
@@ -401,28 +415,65 @@ impl VirtualList {
             }
             ReconcileState::Clean => false,
         };
-        let use_lazy = (ctx.same_keys || (ctx.appended_from.is_some() && pending_prefix_matches))
+        let prepended =
+            (ctx.prepended > 0 && ctx.prepended < len && grid_cols == 0).then_some(ctx.prepended);
+        let prepend_clean_match = prepended.is_some_and(|by| {
+            !self.heights_cache.is_pending()
+                && !self.extents.has_stale()
+                && heights
+                    .is_none_or(|_| self.heights_cache.known.would_suffix(len - by, heights_key, 0))
+                && estimates.is_none_or(|_| {
+                    self.heights_cache
+                        .estimates
+                        .would_suffix(len - by, estimates_key, 0)
+                })
+        });
+        let use_lazy = (ctx.same_keys
+            || (ctx.appended_from.is_some() && pending_prefix_matches)
+            || (prepended.is_some() && !prepend_clean_match))
             && !ctx.force_eager
             && grid_cols == 0
             && rows > LAZY_RECONCILE_THRESHOLD
             && has_prior;
 
         if !use_lazy {
+            let eager_prepended = if self.heights_cache.is_pending() || self.extents.has_stale() {
+                0
+            } else {
+                prepended.unwrap_or(0)
+            };
+            let eager_spliced = if self.heights_cache.is_pending()
+                || self.extents.has_stale()
+                || grid_cols != 0
+                || ctx.same_keys
+                || ctx.appended_from.is_some()
+                || eager_prepended > 0
+            {
+                None
+            } else {
+                pending_splice.map(|(prev_len, start, end)| {
+                    (prev_len, start.saturating_sub(1)..end.saturating_add(1).min(len))
+                })
+            };
             self.materialize_pending();
-            let kc = self.sync_known_heights_checked(
+            let kc = self.sync_known_heights_checked_inner(
                 heights,
                 state,
                 heights_key,
                 ctx.same_keys,
                 ctx.appended_from,
+                eager_prepended,
+                eager_spliced.clone(),
                 ctx.allow_unchanged_skip,
             );
-            let ec = self.sync_row_estimates_checked(
+            let ec = self.sync_row_estimates_checked_inner(
                 estimates,
                 state,
                 estimates_key,
                 ctx.same_keys,
                 ctx.appended_from,
+                eager_prepended,
+                eager_spliced,
                 ctx.allow_unchanged_skip,
             );
             debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
@@ -495,12 +546,39 @@ impl VirtualList {
             }));
         }
 
+        if ctx.prepended > 0 && self.heights_cache.is_pending() {
+            let rows = self.row_count();
+            let by = ctx.prepended.min(rows);
+            let seam_end = by.saturating_add(PREPEND_SEAM_ROWS).min(rows);
+            let fresh_seam = if need_new_gen {
+                [false; PREPEND_SEAM_ROWS]
+            } else {
+                std::array::from_fn(|k| {
+                    let r = by + k;
+                    r < seam_end && self.extents.first_stale_in(r..r + 1).is_none()
+                })
+            };
+            let mut pre = self.reconcile_range(0..seam_end, state, usize::MAX);
+            for (k, was_fresh) in fresh_seam.into_iter().enumerate() {
+                if was_fresh {
+                    let r = by + k;
+                    pre.merge(self.refresh_range(r..r + 1, state));
+                }
+            }
+            known_changed |= pre.known_changed;
+            estimates_changed |= pre.estimates_changed;
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                self.heights_cache.last_stats.priority_visited += pre.visited;
+            }
+        }
+
         let prio = self.reconcile_priority_window(state, ctx);
         known_changed |= prio.known_changed;
         estimates_changed |= prio.estimates_changed;
         #[cfg(any(test, feature = "test-helpers"))]
         {
-            self.heights_cache.last_stats.priority_visited = prio.visited;
+            self.heights_cache.last_stats.priority_visited += prio.visited;
         }
 
         let exact = match ctx.exact_need {
@@ -518,6 +596,7 @@ impl VirtualList {
         }
 
         if !need_new_gen
+            && ctx.prepended == 0
             && ctx.allow_offscreen_step
             && ctx.exact_need == ExactNeed::None
             && self.extents.has_stale()
@@ -537,6 +616,7 @@ impl VirtualList {
         }
 
         self.finish_reconcile_if_clean();
+        debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
         (known_changed, estimates_changed)
     }
 

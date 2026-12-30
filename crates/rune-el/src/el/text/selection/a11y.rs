@@ -7,8 +7,27 @@ impl El {
     /// characters Markdown pads inline code with. A double-click's word stops at them.
     pub fn uncopied(mut self, range: std::ops::Range<usize>) -> Self {
         if let Some(t) = &mut self.text && range.start < range.end {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let at = t.cold.uncopied.partition_point(|r| (r.0 as usize) < range.start);
             t.cold.uncopied.insert(at, (range.start as u32, range.end as u32));
+        }
+        self
+    }
+    /// Overrides what counts as a word when double-clicking or word-dragging in
+    /// [`El::selectable`] text.
+    ///
+    /// Called with `(content, at)` where `at` is a UTF-8 character boundary in `content`
+    /// (stepped back from the end of `content` or a trailing line break, matching the built-in
+    /// word rule). Returning `Some(range)` selects `range` (clamped to `content.len()` and
+    /// widened to UTF-8 character boundaries; empty or inverted ranges fall back). Returning
+    /// `None` falls back to Rune's built-in Unicode word boundary rule. Triple-click and
+    /// non-text elements are unchanged.
+    pub fn word_at(
+        mut self,
+        f: impl Fn(&str, usize) -> Option<std::ops::Range<usize>> + 'static,
+    ) -> Self {
+        if let Some(t) = &mut self.text {
+            t.cold.word_at = Some(std::rc::Rc::new(f));
         }
         self
     }
@@ -62,6 +81,7 @@ impl El {
 
     fn a11y_replace_inner(mut self, range: std::ops::Range<usize>, label: String) -> Self {
         if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let content = t.content_str();
             let len = content.len();
             if range.start >= len {

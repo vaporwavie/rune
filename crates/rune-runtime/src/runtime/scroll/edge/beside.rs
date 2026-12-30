@@ -95,15 +95,15 @@ impl RuntimeCore {
             return false;
         }
         let Some(viewport) =
-            std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+            std::iter::successors(self.tree.node(i).parent(), |&a| self.tree.node(a).parent())
                 .find(|&a| {
-                    let nd = &self.tree.nodes[a];
+                    let nd = self.tree.node(a);
                     nd.scroll.is_some() && nd.scroll_axes.x()
                 })
         else {
             return false;
         };
-        let vp_node = &self.tree.nodes[viewport];
+        let vp_node = self.tree.node(viewport);
         let edges = vp_node.scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
             return false;
@@ -147,15 +147,15 @@ impl RuntimeCore {
         let has_top = (mask & 1) != 0;
         let has_bottom = (mask & 2) != 0;
         let Some(viewport) =
-            std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+            std::iter::successors(self.tree.node(i).parent(), |&a| self.tree.node(a).parent())
                 .find(|&a| {
-                    let nd = &self.tree.nodes[a];
+                    let nd = self.tree.node(a);
                     nd.scroll.is_some() && nd.scroll_axes.y()
                 })
         else {
             return false;
         };
-        let vp_node = &self.tree.nodes[viewport];
+        let vp_node = self.tree.node(viewport);
         let edges = vp_node.scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
             return false;
@@ -163,9 +163,7 @@ impl RuntimeCore {
         let Some(st) = self.scroll.scrolls.get(&vp_node.id) else {
             return false;
         };
-        let stuck = self
-            .scene
-            .presented(vp_node.id)
+        let stuck = self.scene_presented_at(viewport, vp_node.id)
             .and_then(|p| self.stuck_offset(viewport, p.rect.edges()[3]));
         let top_hidden = stuck.unwrap_or(st.offset) + f64::from(st.slack.height());
         let bottom_hidden = if stuck.is_some() {
@@ -250,15 +248,15 @@ impl RuntimeCore {
         if cold_in.paint_fade[0] == 0.0 && cold_in.paint_fade[2] == 0.0 {
             return;
         }
-        let Some(viewport) = std::iter::successors(Some(row), |&a| self.tree.nodes[a].parent())
+        let Some(viewport) = std::iter::successors(Some(row), |&a| self.tree.node(a).parent())
             .find(|&a| {
-                let nd = &self.tree.nodes[a];
+                let nd = self.tree.node(a);
                 nd.scroll.is_some() && nd.scroll_axes.x()
             })
         else {
             return;
         };
-        let vp_node = &self.tree.nodes[viewport];
+        let vp_node = self.tree.node(viewport);
         let edges = vp_node.scroll_edges;
         if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
             return;
@@ -275,27 +273,20 @@ impl RuntimeCore {
         };
         let im = *self.paint.inh_mod_of(&inh);
         let cold = *cold_in;
-        let nodes = &self.tree.nodes;
         let mut max_right_px: Option<f32> = None;
         let mut min_left_px: Option<f32> = None;
-        let mut c = row + 1;
-        while c < nodes.len() {
-            let Some(parent) = nodes[c].parent() else {
-                break;
-            };
-            if parent < row {
-                break;
+        let row_present = self.tree.is_present(row);
+        for c in self.tree.children(row) {
+            if row_present && self.tree.is_exiting(c) {
+                continue;
             }
-            if parent == row
-                && !nodes[c].hidden()
-                && nodes[c].above.is_none()
-                && let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, c)
-                && let Some(p) = self.scene.presented(nodes[c].id)
+            let n = self.tree.node(c);
+            if !n.hidden()
+                && n.above.is_none()
+                && let Some((edge, inset)) = self.scroll.sticky_x_of(&self.tree, c)
+                && let Some(p) = self.scene_presented_at(c, n.id)
             {
-                let n = &nodes[c];
-                let own = self
-                    .scene
-                    .get(n.id, prop::OFFSET)
+                let own = self.scene_get_at(c, n.id, prop::OFFSET)
                     .unwrap_or(rune_motion::Vec2::ZERO);
                 let top = p.rect.y - own.y + inh.dy + self.paint.row_dy_at(c);
                 let left = p.rect.x - own.x + inh.dx;
@@ -318,7 +309,7 @@ impl RuntimeCore {
                         && p.transform.rotate == 0.0
                         && !has_presented_3d(&self.scene, n)
                         && !n.vis.has_layer_affine()
-                        && presented_press_scale_xy(&self.scene, n).is_none();
+                        && presented_press_scale_xy(&self.scene, n, self.node_target(c)).is_none();
                     let [snapped_left, _, snapped_right, _] =
                         if snap_base && (im.scale - 1.0).abs() <= 1e-5 {
                             let mut rigid = inh.rigid;
@@ -359,7 +350,6 @@ impl RuntimeCore {
                     }
                 }
             }
-            c += 1;
         }
         if max_right_px.is_none() && min_left_px.is_none() {
             return;
@@ -422,13 +412,13 @@ impl RuntimeCore {
             && viewport != row
             && im.turn == 0
             && first_instance < self.instances.len()
-            && self.scroll.sticky_x_of(&self.tree.nodes, row).is_none()
+            && self.scroll.sticky_x_of(&self.tree, row).is_none()
         {
             let patch_left = band_left.is_some();
             let patch_right = band_right.is_some();
             for (idx, inst) in self.instances[first_instance..].iter_mut().enumerate() {
                 let abs = first_instance + idx;
-                if inst.params[1] == crate::render::KIND_LAYER_END
+                if inst.kind() == Some(crate::render::Kind::LayerEnd)
                     || faded_slot.is_some_and(|at| abs == at || abs == at + 1)
                 {
                     continue;

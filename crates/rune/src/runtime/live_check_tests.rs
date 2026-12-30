@@ -81,13 +81,13 @@ fn a_leave_and_an_enter_in_one_frame_blame_neither_when_the_enter_changes_state(
     rt.frame(1.0 / 60.0);
     assert_eq!((rt.state.copy, rt.state.changes, rt.frame.live_checks() - checks), (Side::Old, 1, 1));
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
-    let fill = |rt: &Runtime<Rows>, key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().vis.fill;
+    let fill = |rt: &Runtime<Rows>, key: &str| rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().vis.fill;
     assert_eq!(fill(&rt, "r3"), Color::BLACK, "the commit built the new copy side");
 
     // The other order: the changing enter first, then a checked live-only leave.
     rt.frame(0.3);
-    let code = |rt: &Runtime<Rows>, row: &str| rt.tree.nodes.iter()
-        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
+    let code = |rt: &Runtime<Rows>, row: &str| rt.tree.iter_nodes()
+        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.node(p).key.as_deref() == Some(row)))
         .unwrap().path.clone();
     let (enter, leave) = (code(&rt, "r4"), code(&rt, "r3"));
     rt.frame.queue.push(Action::HoverChange(enter, true));
@@ -122,9 +122,11 @@ fn dragging_a_text_selection_across_hover_rows_blames_no_hover_handler() {
 
     // 2. Co-queuing a live-only HoverChange alongside a view-mutating selection drag still runs
     //    the debug live_only check and blames no hover handler.
-    let code = |rt: &Runtime<Rows>, row: &str| rt.tree.nodes.iter()
-        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
+    let code = |rt: &Runtime<Rows>, row: &str| rt.tree.iter_nodes()
+        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.node(p).key.as_deref() == Some(row)))
         .unwrap().path.clone();
+    rt.update(|_, tx| tx.clear_text_selection());
+    rt.frame(1.0 / 60.0);
     rt.pointer_move(60.0, row_y(0));
     rt.pointer_down(60.0, row_y(0));
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
@@ -172,7 +174,7 @@ fn case_app(case: u8) -> Runtime<Case> {
 }
 
 fn list_path(rt: &Runtime<Case>) -> String {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().path.to_string()
+    rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().path.to_string()
 }
 
 #[test]
@@ -287,7 +289,9 @@ fn a_grown_viewport_does_not_make_the_overscan_a_view_change() {
 /// live-only handler that changes it is still named after the viewport grows.
 #[test]
 fn a_stale_row_mounted_below_the_viewport_still_warns_after_the_viewport_grows() {
-    let mut rt = long_app(30);
+    // At the initial 300 pt viewport with 0.75 vp default overscan, rows r0..r26 (540 pt) are
+    // mounted; after growing to 360 pt (r0..r17 visible), r22 sits mounted below the viewport.
+    let mut rt = long_app(22);
     rt.set_viewport((400.0, 360.0), 2.0);
     for _ in 0..10 { rt.frame(1.0 / 60.0); }
     rt.frame(0.3);
@@ -295,7 +299,7 @@ fn a_stale_row_mounted_below_the_viewport_still_warns_after_the_viewport_grows()
     for _ in 0..3 { rt.frame(1.0 / 60.0); }
     assert_eq!(rt.frame.live_only_warnings().len(), 1, "{:#?}", rt.frame.live_only_warnings());
     let w = &rt.frame.live_only_warnings()[0];
-    assert!(w.contains("text of") && w.contains("/rows/r30/cell"), "{w}");
+    assert!(w.contains("text of") && w.contains("/rows/r22/cell"), "{w}");
 }
 
 /// A `Tx::live_only` handler that delegates its work to a same-frame follow-up `poll` via
@@ -351,7 +355,7 @@ fn live_only_request_poll_commit_does_not_warn() {
     rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
     assert!(rt.frame.live_checks() > checks, "the live_only key handler was checked");
-    let shown = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
+    let shown = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
     assert_eq!(shown.text().unwrap().content, "1", "follow-up poll committed in the same frame");
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
 
@@ -362,8 +366,8 @@ fn live_only_request_poll_commit_does_not_warn() {
     rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
     assert!(rt.frame.live_checks() > checks, "the second live_only key handler was checked");
-    let shown = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
-    let keys = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("keys")).unwrap();
+    let shown = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
+    let keys = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("keys")).unwrap();
     assert_eq!(shown.text().unwrap().content, "2");
     assert_eq!(keys.text().unwrap().content, "1");
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
@@ -669,7 +673,7 @@ fn non_fit_sibling_anchored_to_clamped_fit_overlay_still_warns() {
         rt.set_wheel_glide(false);
         rt.frame(0.0);
         assert!(!rt.commit.reuse.above_fit_styles.is_empty(), "fit_pop must be clamped");
-        let fit_h = |rt: &Runtime<State>| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fit_pop")).unwrap().local.h;
+        let fit_h = |rt: &Runtime<State>| rt.geom().h(rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("fit_pop")).unwrap());
         assert!((fit_h(&rt) - 187.0).abs() < 0.5, "expected initial clamped height 187, got {}", fit_h(&rt));
         rt.wheel_xy(360.0, 40.0, 0.0, -60.0);
         rt.frame(1.0 / 60.0);

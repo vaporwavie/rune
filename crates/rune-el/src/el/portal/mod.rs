@@ -17,7 +17,7 @@ use rune_motion::Spring;
 
 use crate::el::{El, Flow};
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Per-thread monotonic counter incremented whenever an [`El::portal`] is attached (or a memo
     /// placeholder carrying one is returned), sampled around each view build so commits without
     /// portals skip relocation in `O(1)` even after a transient portal opened and closed earlier.
@@ -60,27 +60,25 @@ thread_local! {
     found
 }
 
-fn scan_portal_flags_into(el: &El, found: &mut (bool, bool)) {
-    if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref()) {
-        if !p.portals.is_empty() {
-            found.0 = true;
+fn scan_portal_flags_into(root: &El, found: &mut (bool, bool)) {
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
+        if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref()) {
+            if !p.portals.is_empty() {
+                found.0 = true;
+            }
+            if p.overlay_target.is_some() {
+                found.1 = true;
+            }
         }
-        if p.overlay_target.is_some() {
-            found.1 = true;
+        if let Some(m) = el.memo_children() {
+            found.0 |= m.has_portal;
+            found.1 |= m.has_overlay_target;
         }
-    }
-    if let Some(m) = el.memo_children() {
-        found.0 |= m.has_portal;
-        found.1 |= m.has_overlay_target;
-    }
-    if found.0 && found.1 {
-        return;
-    }
-    for child in &el.children {
-        scan_portal_flags_into(child, found);
         if found.0 && found.1 {
             return;
         }
+        stack.extend(el.children.iter().rev());
     }
 }
 
@@ -242,6 +240,9 @@ impl PortalFlags {
     pub const OWNER_INSTANT_CHANGES: u16 = 1 << 7;
     #[doc(hidden)] pub const OWNER_INSTANT_ENTRANCES: u16 = 1 << 8;
     pub const OWNER_LANG_SET: u16 = 1 << 9;
+    #[doc(hidden)] pub const OWNER_FONT_SYNTH_SET: u16 = 1 << 10;
+    #[doc(hidden)] pub const OWNER_NO_SYNTH_WEIGHT: u16 = 1 << 11;
+    #[doc(hidden)] pub const OWNER_NO_SYNTH_STYLE: u16 = 1 << 12;
 
     #[inline]
     #[doc(hidden)] pub const fn from_bits(bits: u16) -> Self {
@@ -331,6 +332,18 @@ impl PortalMeta {
     #[doc(hidden)] pub const fn owner_lang_set(&self) -> bool {
         self.flags.has(PortalFlags::OWNER_LANG_SET)
     }
+
+    #[inline]
+    #[doc(hidden)] pub const fn owner_font_synthesis(&self) -> Option<crate::text::FontSynthesis> {
+        if self.flags.has(PortalFlags::OWNER_FONT_SYNTH_SET) {
+            Some(crate::text::FontSynthesis::new(
+                !self.flags.has(PortalFlags::OWNER_NO_SYNTH_WEIGHT),
+                !self.flags.has(PortalFlags::OWNER_NO_SYNTH_STYLE),
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -348,9 +361,30 @@ const _: () = assert!(std::mem::size_of::<PortalMeta>() <= 128);
     /// incremental accessibility caching refreshes its relations when portals open, close, or
     /// become occluded.
     #[doc(hidden)] pub owns_portal: bool,
+    /// Cached `SealFlags::PORTAL_PROPAGATE` bits for `portals` once sealed, gated by
+    /// [`Self::SEALED_VALID`] and cleared to `0` on mutable access. Fits in the existing tail
+    /// padding after `owns_portal` (0 B growth).
+    pub(crate) sealed_flags: u16,
 }
 
 impl ElPortalCold {
+    /// High bit set on [`Self::sealed_flags`] when the lower bits cache the sealed
+    /// `SealFlags::PORTAL_PROPAGATE` union of [`Self::portals`].
+    pub(crate) const SEALED_VALID: u16 = 1 << 15;
+
+    /// Returns the cached `SealFlags::PORTAL_PROPAGATE` bits for `self.portals` when sealed.
+    ///
+    /// An empty `portals` slice always yields `Some(0)` so callers that drain `portals` directly
+    /// (such as commit relocation) cannot observe stale bits.
+    #[inline(always)]
+    pub(crate) fn cached_portal_flags(&self) -> Option<u16> {
+        if self.portals.is_empty() {
+            return Some(0);
+        }
+        (self.sealed_flags & Self::SEALED_VALID != 0)
+            .then_some(self.sealed_flags & !Self::SEALED_VALID)
+    }
+
     #[doc(hidden)] pub fn into_node(self) -> Option<Box<NodePortalCold>> {
         if self.overlay_target.is_none()
             && self.meta.is_none()
@@ -394,11 +428,19 @@ impl ElPortalCold {
     #[doc(hidden)] pub owns_portal: bool,
 }
 
+const _: () = assert!(
+    std::mem::size_of::<ElPortalCold>()
+        == std::mem::size_of::<NodePortalCold>() + std::mem::size_of::<Vec<PortalEntry>>()
+);
+
 impl crate::el::ElCold {
     #[inline]
     #[doc(hidden)] pub fn portal_mut(&mut self) -> &mut ElPortalCold {
-        self.portal
-            .get_or_insert_with(|| Box::new(ElPortalCold::default()))
+        let portal = self
+            .portal
+            .get_or_insert_with(|| Box::new(ElPortalCold::default()));
+        portal.sealed_flags = 0;
+        portal
     }
 }
 
@@ -417,6 +459,7 @@ impl El {
                 && let Some(p) = r.portal.as_deref_mut()
             {
                 p.overlay_target = None;
+                p.sealed_flags = 0;
             }
             return self;
         }

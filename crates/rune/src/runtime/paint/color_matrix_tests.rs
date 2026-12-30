@@ -13,7 +13,7 @@ use std::rc::Rc;
 use crate::color::{Color, srgb_decode, srgb_encode};
 use crate::color_matrix::ColorMatrix;
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{KIND_GRADIENT, KIND_LAYER, KIND_RADIAL, KIND_RECT, KIND_SHADOW, LAYER_DROP_SHADOW_PARAM, pack_u64_f32};
+use crate::render::{LAYER_DROP_SHADOW_PARAM, pack_u64_f32};
 use crate::runtime::commit::memo_reuse::same_visual;
 use crate::runtime::paint::inh::{Inh, InhCold, InhMod, inh_keys};
 use crate::{Cx, El, Env, PaintCommand, Runtime, Shadow, col, el, text};
@@ -28,7 +28,9 @@ fn approx4(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0]);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0])
+        .layer_render_effects(rt.layer_render_effects())
+        .spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -55,7 +57,7 @@ fn struct_sizes_and_cold_allocation_invariants_hold() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 104, "Node must remain <= 104 bytes");
         assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must remain 32 bytes");
         assert!(std::mem::size_of::<crate::Tx>() <= 400, "Tx grew past 400 bytes: {}", std::mem::size_of::<crate::Tx>());
         assert!(std::mem::size_of::<Inh>() <= 96, "Inh grew past 96 bytes: {}", std::mem::size_of::<Inh>());
@@ -148,7 +150,7 @@ fn same_visual_and_runtime_updates_track_color_matrix_toggle() {
     enable_strict_keep(&mut rt);
     rt.set_srgb_blend(true);
     rt.frame(0.0);
-    let r0 = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("rect");
+    let r0 = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("rect");
     assert!(approx4(r0.fill, sample.premul_srgb(1.0), 1e-4));
 
     rt.update(|s, tx| {
@@ -157,7 +159,7 @@ fn same_visual_and_runtime_updates_track_color_matrix_toggle() {
     });
     rt.frame(0.016);
     assert_no_keep_mismatches(&rt);
-    let r1 = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("rect");
+    let r1 = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("rect");
     assert!(approx4(r1.fill, ColorMatrix::invert(1.0).apply(sample).premul_srgb(1.0), 1e-4));
 
     rt.update(|s, tx| {
@@ -166,7 +168,7 @@ fn same_visual_and_runtime_updates_track_color_matrix_toggle() {
     });
     rt.frame(0.032);
     assert_no_keep_mismatches(&rt);
-    let r2 = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("rect");
+    let r2 = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("rect");
     assert!(approx4(r2.fill, sample.premul_srgb(1.0), 1e-4));
 }
 
@@ -246,7 +248,7 @@ fn filters_apply_in_srgb_and_linear_without_layers_and_compose_child_then_parent
         rt.frame(0.0);
 
         assert_eq!(
-            rt.instances.iter().filter(|i| i.params[1] == KIND_LAYER).count(),
+            rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Layer)).count(),
             0,
             "srgb={srgb}: color_matrix stays on zero-layer fast path"
         );
@@ -255,7 +257,7 @@ fn filters_apply_in_srgb_and_linear_without_layers_and_compose_child_then_parent
         let rect_at = |y: f32| {
             rt.instances
                 .iter()
-                .find(|i| i.params[1] == KIND_RECT && (i.rect[1] - y).abs() < 1.0)
+                .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.rect[1] - y).abs() < 1.0)
                 .copied()
                 .unwrap_or_else(|| panic!("missing rect at y={y} (srgb={srgb})"))
         };
@@ -277,19 +279,19 @@ fn filters_apply_in_srgb_and_linear_without_layers_and_compose_child_then_parent
         assert!(approx4(r_bright_inv.fill, premul(inv.apply(pal.child_c.brightness(2.0))), 1e-4));
 
         // 4. Vertical gradient stops transformed (`fill` = top, `uv` = bottom).
-        let g_inst = rt.instances.iter().find(|i| i.params[1] == KIND_GRADIENT).expect("gradient");
+        let g_inst = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Gradient)).expect("gradient");
         let sm = ColorMatrix::sepia(1.0);
         assert!(approx4(g_inst.fill, premul(sm.apply(pal.grad_top)), 1e-4));
         assert!(approx4(g_inst.uv, premul(sm.apply(pal.grad_bot)), 1e-4));
 
         // 5. Radial gradient stops transformed (`fill` = c0, `border` = c1).
-        let rad = rt.instances.iter().find(|i| i.params[1] == KIND_RADIAL).expect("radial");
+        let rad = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Radial)).expect("radial");
         let hm = ColorMatrix::hue_rotate(FRAC_PI_2);
         assert!(approx4(rad.fill, premul(hm.apply(pal.grad_top)), 1e-4));
         assert!(approx4(rad.border, premul(hm.apply(pal.grad_bot)), 1e-4));
 
         // 6. Shadow colour transformed.
-        let sh = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).expect("shadow");
+        let sh = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).expect("shadow");
         assert!(approx4(sh.fill, premul(gm.apply(pal.shadow_c)), 1e-4));
     }
 }
@@ -305,7 +307,7 @@ fn borderless_rect_does_not_materialize_border_on_alpha_offset_matrix() {
     let m = ColorMatrix::from_array(raw);
     let mut rt = Runtime::new(m, view, (60.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let r = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("rect");
+    let r = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("rect");
     assert_eq!(r.border, [0.0; 4], "unused transparent border slot stays clear");
 }
 
@@ -417,7 +419,7 @@ fn scaled_paint_snapshot_and_versioned_shape_preserve_color_matrix() {
     let scaled_swatch = scaled
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && (i.rect[2] - 80.0).abs() < 1.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.rect[2] - 80.0).abs() < 1.0)
         .expect("scaled swatch");
     assert!(approx4(scaled_swatch.fill, expected.premul_srgb(1.0), 1e-4));
 
@@ -428,7 +430,7 @@ fn scaled_paint_snapshot_and_versioned_shape_preserve_color_matrix() {
     let shape_rect = rt
         .instances
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && (i.rect[2] - 20.0).abs() < 1.0)
+        .find(|i| i.kind() == Some(crate::render::Kind::Rect) && (i.rect[2] - 20.0).abs() < 1.0)
         .expect("updated versioned shape rect");
     assert!(approx4(shape_rect.fill, expected.premul_srgb(1.0), 1e-4));
 }
@@ -455,8 +457,8 @@ fn ancestor_color_matrix_invalidates_cached_child_subtree() {
     enable_strict_keep(&mut rt);
     rt.set_srgb_blend(true);
     rt.frame(0.0);
-    let layer_before = rt.instances.iter().find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0).expect("cache layer").uv.map(f32::to_bits);
-    let rect_before = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("rect").fill;
+    let layer_before = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0).expect("cache layer").uv.map(f32::to_bits);
+    let rect_before = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("rect").fill;
     assert!(approx4(rect_before, base.premul_srgb(1.0), 1e-4));
 
     rt.update(|s, tx| {
@@ -465,8 +467,8 @@ fn ancestor_color_matrix_invalidates_cached_child_subtree() {
     });
     rt.frame(0.016);
     assert_no_keep_mismatches(&rt);
-    let layer_after = rt.instances.iter().find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0).expect("cache layer").uv.map(f32::to_bits);
-    let rect_after = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("rect").fill;
+    let layer_after = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[3] == 1.0).expect("cache layer").uv.map(f32::to_bits);
+    let rect_after = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Rect)).expect("rect").fill;
     assert_ne!(layer_before, layer_after, "cached layer hash changes when ancestor color_matrix changes");
     assert!(approx4(rect_after, ColorMatrix::invert(1.0).apply(base).premul_srgb(1.0), 1e-4));
 }
@@ -494,7 +496,7 @@ fn color_matrix_opacity_keeps_offset_shadow_unbanded_while_alpha_preserving_matr
     );
     rt_direct.frame(0.0);
     assert!(
-        rt_direct.instances.iter().all(|i| !(i.params[1] == KIND_RECT && i.uv[2] < 0.0)),
+        rt_direct.instances.iter().all(|i| !(i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0)),
         "ColorMatrix::opacity(0.5) must not band offset shadow under now-translucent caster",
     );
     let px = render_cpu(&rt_direct, 240, 200);
@@ -518,7 +520,7 @@ fn color_matrix_opacity_keeps_offset_shadow_unbanded_while_alpha_preserving_matr
     );
     rt_inherited.frame(0.0);
     assert!(
-        rt_inherited.instances.iter().all(|i| !(i.params[1] == KIND_RECT && i.uv[2] < 0.0)),
+        rt_inherited.instances.iter().all(|i| !(i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0)),
         "inherited ColorMatrix::opacity(0.5) must keep offset shadow unbanded",
     );
 
@@ -539,7 +541,7 @@ fn color_matrix_opacity_keeps_offset_shadow_unbanded_while_alpha_preserving_matr
         Env::new(true, 1.0),
     );
     rt_gray.frame(0.0);
-    let banded = rt_gray.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).count();
+    let banded = rt_gray.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.uv[2] < 0.0).count();
     assert_eq!(banded, 4, "alpha-preserving grayscale matrix must still band offset shadow");
 }
 
@@ -636,7 +638,7 @@ fn drop_shadow_applies_brightness_color_matrix_and_smart_invert() {
             assert_eq!(marker.params[3], LAYER_DROP_SHADOW_PARAM);
             assert_eq!(marker.uv, pack_u64_f32(ds_hash));
             assert_ne!(ds_hash, base_hash, "filtered drop_shadow must update state_hash");
-            let box_fill = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).expect("Kind::Shadow").fill;
+            let box_fill = rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Shadow)).expect("Kind::Shadow").fill;
             assert!(
                 approx4(ds_color, box_fill, 1e-4),
                 "srgb={srgb_blend} inherit={inherit} g={grayscale} b={brightness} inv={invert}: drop_shadow {ds_color:?} != Kind::Shadow {box_fill:?}",
@@ -686,4 +688,191 @@ fn drop_shadow_applies_brightness_color_matrix_and_smart_invert() {
     assert_eq!(rt_inv.instances[on_draws[0].layer_instance as usize].uv, pack_u64_f32(on_draws[0].state_hash));
     assert!(approx4(on_draws[1].shadows[0].color, vivid.premul_srgb(1.0), 1e-4), "ignores_invert_colors(false) cancels Smart Invert");
     assert_eq!(on_draws[1].state_hash, off_draws[1].state_hash);
+}
+
+#[test]
+fn untinted_raster_images_apply_color_matrix_on_cpu_without_software_effects() {
+    use crate::{Pixels, PixelsWrap, SurfaceFit};
+    use crate::render::{Kind, LAYER_RENDER_EFFECT_PARAM, shader_consts};
+
+    // Vivid coral (204, 51, 102, 255) -> Rec. 709 luma ≈ 0.2126*204 + 0.7152*51 + 0.0722*102 ≈ 87.
+    let photo = Pixels::new();
+    photo.set(8, 8, [204, 51, 102, 255].repeat(64));
+    let expected_luma = (0.2126 * 204.0 + 0.7152 * 51.0 + 0.0722 * 102.0_f32).round() as i32;
+
+    // 1. Direct grayscale(1.0), grayscale(0.0) no-op, ancestor saturate(0.0), pixels_wrap + invert,
+    //    and tinted mask staying on the zero-layer path.
+    struct State {
+        photo: Pixels,
+        mask: Pixels,
+        amount: f32,
+        matrix: Option<ColorMatrix>,
+    }
+    let mask = Pixels::new();
+    mask.set(8, 8, [255, 255, 255, 255].repeat(64));
+    let coral = Color {
+        r: srgb_decode(204.0 / 255.0),
+        g: srgb_decode(51.0 / 255.0),
+        b: srgb_decode(102.0 / 255.0),
+        a: 1.0,
+    };
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut first = el()
+            .key("photo-direct")
+            .size(32.0, 32.0)
+            .pixels_fit(&s.photo, SurfaceFit::Fill)
+            .grayscale(s.amount);
+        if let Some(m) = s.matrix {
+            first = first.color_matrix(m);
+        }
+        col()
+            .size(32.0, 160.0)
+            .child(first)
+            .child(
+                el().size(32.0, 32.0)
+                    .pixels_fit(&s.photo, SurfaceFit::Fill)
+                    .grayscale(0.0),
+            )
+            .child(
+                el().key("ancestor-wrap")
+                    .size(32.0, 32.0)
+                    .saturate(0.0)
+                    .child(el().size(32.0, 32.0).pixels(&s.photo)),
+            )
+            .child(
+                el().size(32.0, 32.0)
+                    .pixels_wrap(&s.photo, [0.0, 0.0, 8.0, 8.0], PixelsWrap::Repeat)
+                    .invert(1.0),
+            )
+            .child(
+                el().size(32.0, 32.0)
+                    .pixels(&s.mask)
+                    .pixels_tint(Color {
+                        r: srgb_decode(204.0 / 255.0),
+                        g: srgb_decode(51.0 / 255.0),
+                        b: srgb_decode(102.0 / 255.0),
+                        a: 1.0,
+                    })
+                    .grayscale(1.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State { photo: photo.clone(), mask, amount: 1.0, matrix: None },
+        view,
+        (32.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(true);
+    enable_strict_keep(&mut rt);
+    rt.frame(0.0);
+
+    // Only the 3 filtered untinted images open a LAYER_RENDER_EFFECT_PARAM scope; grayscale(0.0)
+    // and the tinted mask stay on the zero-layer fast path.
+    assert_eq!(rt.layer_render_effects().len(), 3);
+    for draw in rt.layer_render_effects() {
+        let m = rt.instances[draw.layer_instance as usize];
+        assert_eq!(m.kind(), Some(Kind::Layer));
+        assert_eq!(m.params[3], LAYER_RENDER_EFFECT_PARAM);
+        assert_eq!(m.uv, pack_u64_f32(draw.state_hash));
+    }
+
+    let mut painter = cpu_boot::CpuPainter::new(1);
+    let mut buf = vec![0u8; 32 * 160 * 4];
+    let paint_now = |rt: &Runtime<State>, painter: &mut cpu_boot::CpuPainter, buf: &mut [u8]| {
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (32, 160), [0.0, 0.0, 0.0, 1.0])
+            .layer_render_effects(rt.layer_render_effects())
+            .spatial_nodes(rt.spatial_nodes());
+        assert_eq!(scene.needs_gpu(), None, "color-filter-only layer must not escalate to GPU");
+        painter.paint(&scene, &mut Target::new(buf, 32, 160)).expect("cpu_boot paints");
+    };
+    paint_now(&rt, &mut painter, &mut buf);
+
+    let direct = rgba_at(&buf, 32, 16, 16);
+    assert!(direct[0].abs_diff(direct[1]) <= 1 && direct[1].abs_diff(direct[2]) <= 1, "direct={direct:?}");
+    assert!((direct[0] as i32 - expected_luma).abs() <= 2 && direct[3] == 255, "direct={direct:?}");
+
+    let unchanged = rgba_at(&buf, 32, 16, 48);
+    assert_eq!(unchanged, [204, 51, 102, 255], "grayscale(0.0) must leave photo unchanged");
+
+    let inherited = rgba_at(&buf, 32, 16, 80);
+    assert!(inherited[0].abs_diff(inherited[1]) <= 1 && inherited[1].abs_diff(inherited[2]) <= 1, "inherited={inherited:?}");
+    assert!((inherited[0] as i32 - expected_luma).abs() <= 2 && inherited[3] == 255, "inherited={inherited:?}");
+
+    let wrapped_inv = rgba_at(&buf, 32, 16, 112);
+    assert!(
+        (wrapped_inv[0] as i32 - 51).abs() <= 1
+            && (wrapped_inv[1] as i32 - 204).abs() <= 1
+            && (wrapped_inv[2] as i32 - 153).abs() <= 1
+            && wrapped_inv[3] == 255,
+        "wrapped_inv={wrapped_inv:?}",
+    );
+
+    let tinted = rgba_at(&buf, 32, 16, 144);
+    assert!(tinted[0].abs_diff(tinted[1]) <= 1 && tinted[1].abs_diff(tinted[2]) <= 1, "tinted={tinted:?}");
+    assert!((tinted[0] as i32 - expected_luma).abs() <= 2, "tinted={tinted:?}");
+
+    // Scaled paint & subtree capture preserve the filtered image layer.
+    let scaled = rt.paint_at_scale(2.0).expect("paint_at_scale");
+    assert_eq!(scaled.layer_render_effects.len(), 3);
+    let cap = rt.core_mut().prepare_subtree_capture("ancestor-wrap").expect("subtree capture");
+    assert_eq!(cap.layer_render_effects.len(), 1);
+    let cap_px = rt.capture_subtree_pixels("ancestor-wrap").expect("subtree cpu paint");
+    let checked = cap_px.with_rgba(|w, _h, rgba| {
+        let at = ((16 * w + 16) * 4) as usize;
+        let cap_mid = [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]];
+        assert!(cap_mid[0].abs_diff(cap_mid[1]) <= 1 && cap_mid[1].abs_diff(cap_mid[2]) <= 1, "cap_mid={cap_mid:?}");
+        assert!((cap_mid[0] as i32 - expected_luma).abs() <= 2 && cap_mid[3] == 255, "cap_mid={cap_mid:?}");
+    });
+    assert!(checked.is_some());
+
+    // Incremental update: switching grayscale(1.0) -> invert(1.0) -> grayscale(0.0) repaints cleanly.
+    rt.update(|s, _| { s.matrix = Some(ColorMatrix::invert(1.0)); });
+    rt.frame(1.0 / 60.0);
+    paint_now(&rt, &mut painter, &mut buf);
+    let inv_px = rgba_at(&buf, 32, 16, 16);
+    assert!((inv_px[0] as i32 - 51).abs() <= 1 && (inv_px[1] as i32 - 204).abs() <= 1 && (inv_px[2] as i32 - 153).abs() <= 1, "inv_px={inv_px:?}");
+
+    rt.update(|s, _| { s.matrix = None; s.amount = 0.0; });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.layer_render_effects().len(), 2);
+    paint_now(&rt, &mut painter, &mut buf);
+    assert_eq!(rgba_at(&buf, 32, 16, 16), [204, 51, 102, 255]);
+    assert_no_keep_mismatches(&rt);
+
+    // 2. Same-node fill + letterboxed photo under invert(1.0) does not double-invert the fill.
+    let mut rt_both = Runtime::new(
+        (photo.clone(), coral),
+        |(p, c), _: &mut Cx<(Pixels, Color)>| {
+            el().size(64.0, 32.0).fill(*c).pixels_fit(p, SurfaceFit::Fit).invert(1.0)
+        },
+        (64.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt_both.set_srgb_blend(true);
+    rt_both.frame(0.0);
+    let both_px = render_cpu(&rt_both, 64, 32);
+    let bg_px = rgba_at(&both_px, 64, 4, 16);
+    let fg_px = rgba_at(&both_px, 64, 32, 16);
+    assert!((bg_px[0] as i32 - 51).abs() <= 1 && (bg_px[1] as i32 - 204).abs() <= 1 && (bg_px[2] as i32 - 153).abs() <= 1, "bg_px={bg_px:?}");
+    assert!((fg_px[0] as i32 - 51).abs() <= 1 && (fg_px[1] as i32 - 204).abs() <= 1 && (fg_px[2] as i32 - 153).abs() <= 1, "fg_px={fg_px:?}");
+
+    // 3. Smart Invert: a photo inside ignores_invert_colors(true) is NOT double-inverted or wrapped.
+    let mut rt_si = Runtime::new(
+        photo,
+        |p, _: &mut Cx<Pixels>| {
+            el().size(32.0, 32.0).ignores_invert_colors(true).child(el().size(32.0, 32.0).pixels(p))
+        },
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt_si.set_srgb_blend(true);
+    rt_si.set_invert_colors(true);
+    rt_si.frame(0.0);
+    assert!(rt_si.layer_render_effects().is_empty(), "Smart Invert alone must not wrap photo in a layer");
+    let img = rt_si.instances.iter().find(|i| i.kind() == Some(Kind::Image)).expect("image");
+    assert_ne!(((img.params[2].max(0.0) + 0.5) as u32) & shader_consts::IMAGE_FLAG_INVERT, 0);
+    let si_px = rgba_at(&render_cpu(&rt_si, 32, 32), 32, 16, 16);
+    assert!((si_px[0] as i32 - 51).abs() <= 1 && (si_px[1] as i32 - 204).abs() <= 1 && (si_px[2] as i32 - 153).abs() <= 1, "si_px={si_px:?}");
 }

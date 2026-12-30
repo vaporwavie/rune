@@ -12,6 +12,7 @@ use rune_paint::Instance;
 
 impl Painter<'_, '_> {
     /// A `KIND_IMAGE` from its image page.
+    #[inline(never)]
     pub(super) fn image(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let scene = self.scene;
         let Some(page) = scene.images.get(i.params[0] as usize) else {
@@ -20,8 +21,10 @@ impl Painter<'_, '_> {
         let Some(prep) = PreparedImage::new(i, page) else {
             return;
         };
+        let prep = prep.with_linear(scene.linear_target());
         let segs = self.segments(r, prep.interior(), clip);
         if self.depth == 0
+            && !scene.sw_fx.root_additive
             && let Some(d1) = prep.direct_1to1()
         {
             for (y, seg) in row_segments(&segs, r[1]..r[3]) {

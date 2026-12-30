@@ -3,6 +3,8 @@
 //! Every surface creation path returns a typed `Result<VulkanSurface, CreateSurfaceError>` —
 //! Wayland surface creation never `.expect()` panics when `vkCreateWaylandSurfaceKHR` fails.
 
+use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -11,11 +13,12 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use super::{VulkanError, lock_unpoison};
 use super::device::{VulkanDevice, VulkanDeviceShared};
+use super::surface_cache;
 use super::sync::VulkanQueue;
 use super::instance::{VulkanAdapter, VulkanInstance, VulkanInstanceShared};
-use super::swapchain::{AcquireOutcome, VulkanSurfaceTexture, VulkanSwapchain};
+use super::swapchain::{AcquireOutcome, ActiveSwapchainConfig, VulkanSurfaceTexture, VulkanSwapchain, acquire_requires_recreate, present_requires_recreate, uses_pass_through_color_space, vk_color_space_to_flags};
 use crate::types::{
-    CompositeAlphaMode, CreateSurfaceError, PastPresentationTiming, PresentMode, SurfaceCapabilities, SurfaceColorSpaces,
+    CompositeAlphaMode, CreateSurfaceError, PastPresentationTiming, PresentMode, SurfaceCapabilities,
     SurfaceConfiguration, SurfaceFormatCapabilities, SurfaceStatus, TextureFormat, TextureUsages,
 };
 
@@ -36,12 +39,15 @@ enum SurfaceDestroyer {
 pub(crate) struct VulkanSurfaceHandle {
     pub(crate) raw: vk::SurfaceKHR,
     pub(crate) is_wayland: bool,
+    /// Opaque `wl_display` pointer address (never dereferenced) used to key Wayland query caching.
+    pub(crate) wayland_display: Option<NonZeroUsize>,
+    pub(crate) pass_through_color_space: AtomicBool,
     destroy: SurfaceDestroyer,
 }
 
 impl VulkanSurfaceHandle {
-    pub(crate) fn new(instance: Arc<VulkanInstanceShared>, raw: vk::SurfaceKHR, is_wayland: bool) -> Self {
-        Self { raw, is_wayland, destroy: SurfaceDestroyer::Live { instance } }
+    pub(crate) fn new(instance: Arc<VulkanInstanceShared>, raw: vk::SurfaceKHR, wayland_display: Option<NonZeroUsize>) -> Self {
+        Self { raw, is_wayland: wayland_display.is_some(), wayland_display, pass_through_color_space: AtomicBool::new(false), destroy: SurfaceDestroyer::Live { instance } }
     }
 
     #[cfg(test)]
@@ -49,7 +55,7 @@ impl VulkanSurfaceHandle {
         raw: vk::SurfaceKHR,
         on_drop: impl FnOnce(vk::SurfaceKHR) + Send + Sync + 'static,
     ) -> Self {
-        Self { raw, is_wayland: false, destroy: SurfaceDestroyer::Hook(Some(Box::new(on_drop))) }
+        Self { raw, is_wayland: false, wayland_display: None, pass_through_color_space: AtomicBool::new(false), destroy: SurfaceDestroyer::Hook(Some(Box::new(on_drop))) }
     }
 }
 
@@ -80,20 +86,20 @@ enum SurfaceState {
         device: Arc<VulkanDeviceShared>,
         config: SurfaceConfiguration,
     },
-    Active(Arc<VulkanSwapchain>),
+    Active { swapchain: Arc<VulkanSwapchain>, configured: ActiveSwapchainConfig },
 }
 
 impl SurfaceState {
     fn into_active(self) -> Option<Arc<VulkanSwapchain>> {
         match self {
-            Self::Active(sc) => Some(sc),
+            Self::Active { swapchain, .. } => Some(swapchain),
             Self::Unconfigured | Self::Occluded { .. } => None,
         }
     }
 
     fn as_active(&self) -> Option<&Arc<VulkanSwapchain>> {
         match self {
-            Self::Active(sc) => Some(sc),
+            Self::Active { swapchain, .. } => Some(swapchain),
             Self::Unconfigured | Self::Occluded { .. } => None,
         }
     }
@@ -232,11 +238,14 @@ impl VulkanInstance {
             }
         };
 
-        let is_wayland = cfg!(target_os = "linux")
-            && matches!((display, window), (Some(RawDisplayHandle::Wayland(_)), RawWindowHandle::Wayland(_)));
+        let wayland_display = match (display, window) {
+            #[cfg(target_os = "linux")]
+            (Some(RawDisplayHandle::Wayland(d)), RawWindowHandle::Wayland(_)) => Some(d.display.addr()),
+            _ => None,
+        };
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
-            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, is_wayland)),
+            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, wayland_display)),
             config_lock: Mutex::new(()),
             state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
@@ -259,7 +268,7 @@ impl VulkanInstance {
         }
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
-            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, false)),
+            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, None)),
             config_lock: Mutex::new(()),
             state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
@@ -290,18 +299,12 @@ impl VulkanSurface {
     /// Checks whether `adapter`'s graphics queue family supports presenting to this surface.
     #[must_use]
     pub fn is_adapter_supported(&self, adapter: &VulkanAdapter) -> bool {
-        if !self.instance.raw.has_surface() {
-            return false;
-        }
-        let raw = self.surface_handle.raw;
-        // SAFETY: `adapter.physical_device` and `raw` belong to the same `VkInstance`.
-        unsafe {
-            self.instance.raw.get_physical_device_surface_support(
-                adapter.physical_device,
-                adapter.graphics_queue_family,
-                raw,
-            )
-        }
+        surface_cache::query_surface_support(
+            &self.instance,
+            adapter.physical_device,
+            adapter.graphics_queue_family,
+            &self.surface_handle,
+        )
         .unwrap_or(false)
     }
 
@@ -310,29 +313,12 @@ impl VulkanSurface {
         &self,
         adapter: &VulkanAdapter,
     ) -> Result<SurfaceCapabilities, VulkanError> {
-        if !self.instance.raw.has_surface() {
-            return Err(VulkanError::Unsupported("VK_KHR_surface"));
-        }
-        let raw = self.surface_handle.raw;
-        // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
-        let caps = unsafe {
-            self.instance.raw.get_physical_device_surface_capabilities(adapter.physical_device, raw)
-        }
-        .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
-        // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
-        let vk_formats = unsafe {
-            self.instance.raw.get_physical_device_surface_formats(adapter.physical_device, raw)
-        }
-        .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?;
-        // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
-        let vk_modes = unsafe {
-            self.instance.raw.get_physical_device_surface_present_modes(adapter.physical_device, raw)
-        }
-        .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
+        let info = surface_cache::query_surface_info(&self.instance, adapter.physical_device, &self.surface_handle)?;
+        let caps = info.caps;
 
         let mut formats: Vec<TextureFormat> = Vec::new();
         let mut format_capabilities: Vec<SurfaceFormatCapabilities> = Vec::new();
-        for sf in vk_formats {
+        for sf in info.formats.iter().copied() {
             let Some(fmt) = super::vk_format_to_texture_format(sf.format) else {
                 continue;
             };
@@ -351,7 +337,7 @@ impl VulkanSurface {
         }
 
         let mut present_modes: Vec<PresentMode> = Vec::new();
-        for m in vk_modes {
+        for m in info.present_modes.iter().copied() {
             let mapped = match m {
                 vk::PresentModeKHR::IMMEDIATE => Some(PresentMode::Immediate),
                 vk::PresentModeKHR::MAILBOX => Some(PresentMode::Mailbox),
@@ -423,6 +409,15 @@ impl VulkanSurface {
         }
     }
 
+    fn mark_active_dirty(&self, sc: &Arc<VulkanSwapchain>) {
+        if let SurfaceState::Active { swapchain, configured } = &*lock_unpoison(&self.state)
+            && Arc::ptr_eq(swapchain, sc)
+        {
+            configured.mark_dirty();
+        }
+        surface_cache::invalidate_display(&self.instance, &self.surface_handle);
+    }
+
     /// Configures or reconfigures the active `VkSwapchainKHR` on `device`.
     ///
     /// When the surface currently reports a zero extent (minimized or occluded), stores the
@@ -433,9 +428,38 @@ impl VulkanSurface {
         device: &VulkanDevice,
         config: &SurfaceConfiguration,
     ) -> Result<(), VulkanError> {
-        self.configure_with(&device.shared, config, |dev, cfg, old| {
+        let pass_through = self.surface_handle.pass_through_color_space.load(Ordering::Acquire);
+        let next_pt = uses_pass_through_color_space(config.color_space, pass_through);
+        let needs_handoff = {
+            let _cfg = lock_unpoison(&self.config_lock);
+            if let SurfaceState::Active { swapchain, configured } = &*lock_unpoison(&self.state) {
+                if configured.can_reuse(swapchain, &device.shared, config, pass_through) {
+                    return Ok(());
+                }
+                self.surface_handle.is_wayland && configured.needs_wayland_color_handoff(next_pt)
+            } else {
+                false
+            }
+        };
+        if needs_handoff {
+            surface_cache::invalidate_surface(&self.instance, &self.surface_handle, device.shared.physical_device);
+        }
+        let res = self.configure_with(&device.shared, config, |dev, cfg, old| {
             VulkanSwapchain::create(dev, &self.surface_handle, cfg, old)
-        })
+        });
+        // Synchronously drain a driver-tagged Wayland HDR swapchain before returning so WSI
+        // releases its `wp_color_management_surface_v1` before the host claims one.
+        if needs_handoff && res.is_ok() && wait_graphics_queue_idle(&device.shared) {
+            device.shared.sync.poll_completed(&device.shared).ok();
+            device.shared.sync.drain_surface_swapchains(&device.shared, self.surface_handle.raw);
+        }
+        res
+    }
+
+    /// Opts extended-range sRGB swapchains into `VK_COLOR_SPACE_PASS_THROUGH_EXT` on configure.
+    #[inline]
+    pub fn set_pass_through_color_space(&self, enabled: bool) {
+        self.surface_handle.pass_through_color_space.store(enabled, Ordering::Release);
     }
 
     pub(crate) fn configure_with<F>(
@@ -469,7 +493,7 @@ impl VulkanSurface {
             res
         };
         let (result, next) = match create_res {
-            Ok(Some(sc)) => (Ok(()), SurfaceState::Active(Arc::new(sc))),
+            Ok(Some(sc)) => (Ok(()), SurfaceState::Active { swapchain: Arc::new(sc), configured: ActiveSwapchainConfig::new(device.key, config.clone(), self.surface_handle.pass_through_color_space.load(Ordering::Acquire)) }),
             Ok(None) => (
                 Ok(()),
                 SurfaceState::Occluded {
@@ -518,7 +542,7 @@ impl VulkanSurface {
         let active = {
             let state = lock_unpoison(&self.state);
             match &*state {
-                SurfaceState::Active(sc) => Some(Arc::clone(sc)),
+                SurfaceState::Active { swapchain: sc, .. } => Some(Arc::clone(sc)),
                 SurfaceState::Unconfigured => {
                     return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
                 }
@@ -539,7 +563,9 @@ impl VulkanSurface {
                 Err(status) => return Ok(AcquireOutcome::Status(status)),
             },
         };
-        sc.acquire(timeout)
+        let res = sc.acquire(timeout);
+        if acquire_requires_recreate(&res) { self.mark_active_dirty(&sc); }
+        res
     }
 
     pub(crate) fn promote_occluded_with<F>(
@@ -556,7 +582,7 @@ impl VulkanSurface {
         let step = {
             let state = lock_unpoison(&self.state);
             match &*state {
-                SurfaceState::Active(sc) => PromoteStep::Ready(Arc::clone(sc)),
+                SurfaceState::Active { swapchain: sc, .. } => PromoteStep::Ready(Arc::clone(sc)),
                 SurfaceState::Unconfigured => PromoteStep::Status(SurfaceStatus::Lost),
                 SurfaceState::Occluded { device, .. } if device.is_lost() => {
                     PromoteStep::Status(SurfaceStatus::Lost)
@@ -574,7 +600,7 @@ impl VulkanSurface {
                     return Ok(Err(SurfaceStatus::Occluded));
                 };
                 let arc = Arc::new(created);
-                *lock_unpoison(&self.state) = SurfaceState::Active(Arc::clone(&arc));
+                *lock_unpoison(&self.state) = SurfaceState::Active { swapchain: Arc::clone(&arc), configured: ActiveSwapchainConfig::new(device.key, config, self.surface_handle.pass_through_color_space.load(Ordering::Acquire)) };
                 Ok(Ok(arc))
             }
         }
@@ -592,7 +618,9 @@ impl VulkanSurface {
             drop(texture);
             return Ok(SurfaceStatus::Lost);
         };
-        sc.present(queue, texture)
+        let res = sc.present(queue, texture);
+        if present_requires_recreate(&res) { self.mark_active_dirty(&sc); }
+        res
     }
 
     /// Discards an acquired surface texture without presenting and clears staged present rects.
@@ -616,6 +644,12 @@ impl VulkanSurface {
     #[must_use]
     pub fn presents_rects(&self) -> bool {
         lock_unpoison(&self.state).as_active().is_some_and(|sc| sc.presents_rects())
+    }
+
+    /// Returns `true` while this surface holds a live configured swapchain generation.
+    #[must_use]
+    pub(crate) fn has_active_swapchain(&self) -> bool {
+        lock_unpoison(&self.state).as_active().is_some()
     }
 
     /// Sets a one-shot timeout cap on the next `acquire_next_texture` call.
@@ -751,19 +785,9 @@ impl Drop for VulkanSurface {
         // dropping `self.surface_handle` afterward synchronously invokes `vkDestroySurfaceKHR`.
         let raw = self.surface_handle.raw;
         for dev in idle_devices {
+            // Reap completed `ImageView`s before draining any deferred `SwapchainGen`.
+            dev.sync.poll_completed(&dev).ok();
             dev.sync.drain_surface_swapchains(&dev, raw);
         }
-    }
-}
-
-fn vk_color_space_to_flags(cs: vk::ColorSpaceKHR) -> SurfaceColorSpaces {
-    match cs {
-        vk::ColorSpaceKHR::SRGB_NONLINEAR => SurfaceColorSpaces::SRGB,
-        vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT => SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
-        vk::ColorSpaceKHR::EXTENDED_SRGB_NONLINEAR_EXT => SurfaceColorSpaces::EXTENDED_SRGB,
-        vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT => SurfaceColorSpaces::DISPLAY_P3,
-        vk::ColorSpaceKHR::HDR10_ST2084_EXT => SurfaceColorSpaces::BT2100_PQ,
-        vk::ColorSpaceKHR::HDR10_HLG_EXT => SurfaceColorSpaces::BT2100_HLG,
-        _ => SurfaceColorSpaces::empty(),
     }
 }

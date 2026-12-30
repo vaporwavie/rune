@@ -9,10 +9,10 @@
 
 use std::ffi::{CString, c_void};
 use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rune_objc::app_kit::{NSRunningApplication, NSWorkspace};
@@ -34,20 +34,16 @@ pub const STRATEGY_FRESH_INSTALL: &str = "fresh_install";
 pub const FAULT_SWAP_EXCHANGE: &str = "swap_exchange";
 /// Custom fault site name firing before moving `.incoming` into `live_path` in the 3-step path.
 pub const FAULT_SWAP_THREE_STEP_PLACE_NEW: &str = "swap_three_step_place_new";
-/// Custom fault site name firing before restoring the displaced bundle in [`rollback`].
-pub const FAULT_ROLLBACK_RENAME: &str = "rollback_rename";
-
-static SWAP_SEQ: AtomicU64 = AtomicU64::new(1);
+pub use crate::macos_tx_files::{
+    FAULT_ROLLBACK_RENAME, commit_files, is_swap_unsupported, next_swap_seq, renamex_swap,
+    rollback_files, rollback_swap_strict,
+};
+use crate::macos_tx_files::{retry_io_eintr, retry_libc_eintr};
 
 #[link(name = "CoreServices", kind = "framework")]
 #[allow(unsafe_code)]
 unsafe extern "C" {
     fn LSRegisterURL(in_url: *const c_void, in_update: u8) -> i32;
-}
-
-/// Allocates a monotonic process-local sequence number for swap sibling directories.
-pub fn next_swap_seq() -> u64 {
-    SWAP_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Returns current monotonic time in nanoseconds via `clock_gettime(CLOCK_MONOTONIC)`.
@@ -65,29 +61,6 @@ fn monotonic_now_ns() -> u64 {
     } else {
         0
     }
-}
-
-/// Atomically exchanges two filesystem paths on the same volume via `renamex_np(RENAME_SWAP)`.
-#[allow(unsafe_code)]
-pub fn renamex_swap(from: &Path, to: &Path) -> io::Result<()> {
-    let from_c = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
-    let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "destination path contains NUL")
-    })?;
-    // SAFETY: `from_c` and `to_c` are valid NUL-terminated POSIX paths for the syscall duration.
-    if unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_SWAP) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn is_swap_unsupported(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
-    )
 }
 
 /// Moves a `.app` bundle across directories, falling back to `/usr/bin/ditto` when crossing
@@ -113,7 +86,7 @@ pub fn ls_register_url(dest: &Path) -> i32 {
         return -50;
     };
     autoreleasepool(|| {
-        let url = NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), true);
+        let Some(url) = NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), true) else { return -50 };
         // SAFETY: `NSURL` is toll-free bridged to `CFURLRef`; `in_update = 1` forces Launch
         // Services to re-index the swapped bundle immediately.
         unsafe { LSRegisterURL(url.as_ptr().cast_const().cast::<c_void>(), 1) }
@@ -166,42 +139,85 @@ pub fn is_bundle_running(bundle_path: &Path) -> bool {
     !running_bundle_pids(bundle_path).is_empty()
 }
 
-/// Polls `ready_dir` for a `$RUNE_READY_DIR/<bundle_id>.<pid>` readiness receipt written by a
-/// newly launched Rune app within `timeout`.
+#[allow(unsafe_code)]
+fn open_ready_watch(dir: &Path) -> Option<(OwnedFd, OwnedFd)> {
+    let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let oflag = libc::O_EVTONLY | libc::O_CLOEXEC;
+    // SAFETY: `c_path` is NUL-terminated; `O_EVTONLY | O_CLOEXEC` takes no mode argument.
+    let raw_dir = retry_libc_eintr(|| unsafe { libc::open(c_path.as_ptr(), oflag) }).ok()?;
+    // SAFETY: `raw_dir >= 0` is uniquely owned; `kqueue(2)` returns a new fd or `-1`.
+    let (dir_fd, kq) = unsafe {
+        let dir_fd = OwnedFd::from_raw_fd(raw_dir);
+        let raw_kq = libc::kqueue();
+        if raw_kq < 0 { return None; }
+        (dir_fd, OwnedFd::from_raw_fd(raw_kq))
+    };
+    let change = libc::kevent {
+        ident: dir_fd.as_raw_fd() as libc::uintptr_t, filter: libc::EVFILT_VNODE,
+        flags: libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT,
+        fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME
+            | libc::NOTE_ATTRIB | libc::NOTE_DELETE | libc::NOTE_REVOKE,
+        data: 0, udata: std::ptr::null_mut(),
+    };
+    let mut receipt = change;
+    // SAFETY: `kq` is open; `change` and `receipt` are distinct valid `kevent` entries.
+    let n = retry_libc_eintr(|| unsafe {
+        libc::kevent(kq.as_raw_fd(), &raw const change, 1, &raw mut receipt, 1, std::ptr::null())
+    }).ok()?;
+    (n > 0 && ((receipt.flags & libc::EV_ERROR) == 0 || receipt.data == 0)).then_some((kq, dir_fd))
+}
+
+#[allow(unsafe_code)]
+fn wait_ready_watch(kq: &OwnedFd, rem_ns: u64) -> bool {
+    const DROP: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
+    let ts = libc::timespec {
+        tv_sec: (rem_ns / 1_000_000_000).min(libc::time_t::MAX as u64) as libc::time_t,
+        tv_nsec: (rem_ns % 1_000_000_000) as libc::c_long,
+    };
+    // SAFETY: `libc::kevent` is a plain C struct; `kq` is open and `ev`/`ts` are valid.
+    let (n, ev) = unsafe {
+        let mut ev: libc::kevent = std::mem::zeroed();
+        let n = libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &raw mut ev, 1, &raw const ts);
+        (n, ev)
+    };
+    if n < 0 { return io::Error::last_os_error().raw_os_error() == Some(libc::EINTR); }
+    n == 0 || ((ev.flags & libc::EV_ERROR) == 0 && (ev.fflags & DROP) == 0)
+}
+
+/// Waits on `ready_dir` via `kqueue` (`EVFILT_VNODE`) for a `$RUNE_READY_DIR/<bundle_id>.<pid>`
+/// readiness receipt within `timeout`, falling back to 5 ms sleeps on setup/watch failure.
 pub fn poll_ready_receipt(
     ready_dir: &Path,
     bundle_id: &str,
     expected_pid: Option<u32>,
     timeout: Duration,
 ) -> Option<PathBuf> {
-    let safe_id = bundle_id.replace(['/', '\\'], "_");
-    let prefix = format!("{safe_id}.");
+    let prefix = format!("{}.", bundle_id.replace(['/', '\\'], "_"));
     let start_ns = monotonic_now_ns();
     let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-
+    // Arm the watch before scanning so receipts created during registration cannot be missed.
+    let mut watch = if timeout_ns > 0 { open_ready_watch(ready_dir) } else { None };
     loop {
         if let Some(pid) = expected_pid {
             let candidate = ready_dir.join(format!("{prefix}{pid}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+            if candidate.is_file() { return Some(candidate); }
         } else if let Ok(entries) = std::fs::read_dir(ready_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if let Some(name_str) = name.to_str()
                     && let Some(pid_part) = name_str.strip_prefix(&prefix)
-                    && !pid_part.is_empty()
-                    && pid_part.bytes().all(|b| b.is_ascii_digit())
+                    && !pid_part.is_empty() && pid_part.bytes().all(|b| b.is_ascii_digit())
                     && entry.file_type().is_ok_and(|ft| ft.is_file())
-                {
-                    return Some(entry.path());
-                }
+                { return Some(entry.path()); }
             }
         }
-        if monotonic_now_ns().saturating_sub(start_ns) >= timeout_ns {
-            return None;
+        let rem_ns = timeout_ns.saturating_sub(monotonic_now_ns().saturating_sub(start_ns));
+        if rem_ns == 0 { return None; }
+        if let Some((kq, _)) = watch.as_ref() {
+            if !wait_ready_watch(kq, rem_ns) { watch = None; }
+        } else {
+            std::thread::sleep(Duration::from_millis(5).min(Duration::from_nanos(rem_ns)));
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -242,29 +258,6 @@ fn check_three_step_place_fault() -> Option<io::Error> {
 
 #[cfg(not(any(test, feature = "test-hooks")))]
 fn check_three_step_place_fault() -> Option<io::Error> {
-    None
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-fn check_rollback_fault() -> Option<io::Error> {
-    use crate::fault::{FaultAction, FaultSite, check_site};
-
-    if let Some(FaultAction::Fail(msg)) = check_site(&FaultSite::RollbackFail) {
-        return Some(io::Error::other(msg));
-    }
-    if let Some(FaultAction::Fail(msg)) =
-        check_site(&FaultSite::Custom(FAULT_ROLLBACK_RENAME.to_owned()))
-    {
-        if msg.contains("ENOTSUP") {
-            return Some(io::Error::from_raw_os_error(libc::ENOTSUP));
-        }
-        return Some(io::Error::other(msg));
-    }
-    None
-}
-
-#[cfg(not(any(test, feature = "test-hooks")))]
-fn check_rollback_fault() -> Option<io::Error> {
     None
 }
 
@@ -396,16 +389,7 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
 /// Finalizes a verified swap by removing the displaced backup bundle and refreshing Launch
 /// Services registration for [`SwapHandle::live_path`].
 pub fn commit(handle: &SwapHandle) -> Result<(), UpdateError> {
-    if !handle.backup_path.as_os_str().is_empty()
-        && std::fs::symlink_metadata(&handle.backup_path).is_ok()
-    {
-        std::fs::remove_dir_all(&handle.backup_path).map_err(|e| {
-            UpdateError::io(format!(
-                "could not remove displaced bundle {}: {e}",
-                handle.backup_path.display()
-            ))
-        })?;
-    }
+    commit_files(&handle.backup_path)?;
     let _ = ls_register_url(&handle.live_path);
     Ok(())
 }
@@ -414,67 +398,10 @@ pub fn commit(handle: &SwapHandle) -> Result<(), UpdateError> {
 /// [`SwapHandle::live_path`] via `renamex_np(RENAME_SWAP)` (or a 3-step rename fallback), then
 /// removing the failed replacement and refreshing Launch Services.
 pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
-    let fault_err = check_rollback_fault();
-    if let Some(ref err) = fault_err
-        && !is_swap_unsupported(err)
-    {
-        return Err(UpdateError::handoff(format!("rollback swap failed: {err}")));
+    if rollback_files(&handle.live_path, &handle.backup_path, move_bundle)? {
+        let _ = ls_register_url(&handle.live_path);
     }
-
-    if handle.backup_path.as_os_str().is_empty() {
-        if std::fs::symlink_metadata(&handle.live_path).is_ok() {
-            std::fs::remove_dir_all(&handle.live_path).map_err(|e| {
-                UpdateError::handoff(format!("rollback could not remove fresh bundle: {e}"))
-            })?;
-        }
-        return Ok(());
-    }
-
-    let swap_res = match fault_err {
-        Some(err) => Err(err),
-        None => renamex_swap(&handle.backup_path, &handle.live_path),
-    };
-
-    match swap_res {
-        Ok(()) => {
-            std::fs::remove_dir_all(&handle.backup_path).ok();
-            let _ = ls_register_url(&handle.live_path);
-            Ok(())
-        }
-        Err(e) if is_swap_unsupported(&e) => {
-            let parent = handle
-                .live_path
-                .parent()
-                .ok_or_else(|| UpdateError::handoff("app bundle has no parent directory"))?;
-            let name = handle
-                .live_path
-                .file_name()
-                .ok_or_else(|| UpdateError::handoff("app bundle has no file name"))?
-                .to_string_lossy();
-            let seq = next_swap_seq();
-            let failed = parent.join(format!(".{name}.failed-{}-{seq}", std::process::id()));
-            move_bundle(&handle.live_path, &failed).map_err(|err| {
-                UpdateError::handoff(format!(
-                    "rollback could not move failed bundle aside: {err}"
-                ))
-            })?;
-            if let Err(err) = move_bundle(&handle.backup_path, &handle.live_path) {
-                let mut msg = format!("rollback could not restore previous bundle: {err}");
-                if let Err(reput_err) = move_bundle(&failed, &handle.live_path) {
-                    msg.push_str(&format!(
-                        "; failed to put {} back at {}: {reput_err}",
-                        failed.display(),
-                        handle.live_path.display()
-                    ));
-                }
-                return Err(UpdateError::handoff(msg));
-            }
-            std::fs::remove_dir_all(&failed).ok();
-            let _ = ls_register_url(&handle.live_path);
-            Ok(())
-        }
-        Err(e) => Err(UpdateError::handoff(format!("rollback swap failed: {e}"))),
-    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -574,35 +501,59 @@ fn dest_lock_filename(
     parent_id: Option<(u64, u64)>,
     dest_name: &std::ffi::OsStr,
 ) -> String {
-    use rune_sha::Sha256;
+    #[cfg(feature = "sha")]
+    {
+        use rune_sha::Sha256;
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"rune-macos-dest-lock-v1\0");
-    if let Some((dev, ino)) = parent_id {
-        hasher.update(b"id\0");
-        hasher.update(dev.to_le_bytes());
-        hasher.update(ino.to_le_bytes());
-    } else {
-        hasher.update(b"path\0");
-        hasher.update(canon_parent.as_os_str().as_bytes());
+        let mut hasher = Sha256::new();
+        hasher.update(b"rune-macos-dest-lock-v1\0");
+        if let Some((dev, ino)) = parent_id {
+            hasher.update(b"id\0");
+            hasher.update(dev.to_le_bytes());
+            hasher.update(ino.to_le_bytes());
+        } else {
+            hasher.update(b"path\0");
+            hasher.update(canon_parent.as_os_str().as_bytes());
+        }
+        hasher.update(b"\0");
+        hasher.update(dest_name.as_bytes());
+        let digest = hasher.finalize();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut hex16 = String::with_capacity(16);
+        for &b in &digest[..8] {
+            hex16.push(HEX[(b >> 4) as usize] as char);
+            hex16.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        format!("rune-install-{hex16}.lock")
     }
-    hasher.update(b"\0");
-    hasher.update(dest_name.as_bytes());
-    let digest = hasher.finalize();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex16 = String::with_capacity(16);
-    for &b in &digest[..8] {
-        hex16.push(HEX[(b >> 4) as usize] as char);
-        hex16.push(HEX[(b & 0x0f) as usize] as char);
+    #[cfg(not(feature = "sha"))]
+    {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut hash, b"rune-macos-dest-lock-v1\0");
+        if let Some((dev, ino)) = parent_id {
+            mix(&mut hash, b"id\0");
+            mix(&mut hash, &dev.to_le_bytes());
+            mix(&mut hash, &ino.to_le_bytes());
+        } else {
+            mix(&mut hash, b"path\0");
+            mix(&mut hash, canon_parent.as_os_str().as_bytes());
+        }
+        mix(&mut hash, b"\0");
+        mix(&mut hash, dest_name.as_bytes());
+        format!("rune-install-{hash:016x}.lock")
     }
-    format!("rune-install-{hex16}.lock")
 }
 
 #[allow(unsafe_code)]
 fn open_verified_parent_dir(
     dest: &Path,
 ) -> Result<(PathBuf, std::fs::File, (u64, u64)), UpdateError> {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::os::unix::fs::MetadataExt as _;
 
     let parent = dest
@@ -680,8 +631,6 @@ fn flock_file(
     blocking: bool,
     path: &Path,
 ) -> Result<(), UpdateError> {
-    use std::os::fd::AsRawFd as _;
-
     let mode = if exclusive {
         libc::LOCK_EX
     } else {
@@ -700,8 +649,6 @@ fn flock_file(
 
 #[allow(unsafe_code)]
 fn unlock_file(file: &std::fs::File, path: &Path) -> Result<(), UpdateError> {
-    use std::os::fd::AsRawFd as _;
-
     // SAFETY: `file` owns the live directory descriptor passed to `flock(LOCK_UN)`.
     retry_libc_eintr(|| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) }).map_err(|e| {
         UpdateError::io(format!(
@@ -710,26 +657,4 @@ fn unlock_file(file: &std::fs::File, path: &Path) -> Result<(), UpdateError> {
         ))
     })?;
     Ok(())
-}
-fn retry_io_eintr<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    loop {
-        match op() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => return other,
-        }
-    }
-}
-
-fn retry_libc_eintr(mut op: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
-    loop {
-        let rc = op();
-        if rc >= 0 {
-            return Ok(rc);
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        return Err(err);
-    }
 }

@@ -2,7 +2,8 @@
 //!
 //! `Renderer::start_pinned` compiles specialized per-kind fragment pipelines (`rune-pinned-pipelines`)
 //! on a background thread (shipped DXBC on Windows; `wgpu::PipelineCache`-backed WGSL on hardware
-//! Vulkan on Linux/Android) while the general uber pipeline draws immediately.
+//! Vulkan on Linux/Android; precompiled `builtin_native.metallib` `rect_fast` on macOS Metal) while
+//! the general uber pipeline draws immediately.
 //!
 //! [`PinnedState`] retains every worker's `JoinHandle` and shared cancellation flag so dropping a
 //! [`Renderer`] or `WarmRenderer` cancels remaining slots and joins every worker before GPU
@@ -19,7 +20,7 @@ use std::sync::{
 use std::thread::JoinHandle;
 
 use super::super::Renderer;
-#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
 use super::super::Blend;
 #[cfg(target_os = "windows")]
 use super::super::dxbc;
@@ -27,23 +28,25 @@ use super::super::dxbc;
 use super::super::Kind;
 #[cfg(not(target_arch = "wasm32"))]
 use super::coord::{PinnedCoordinator, SharedJob};
-#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
 use super::coord::{PinnedKey, PinnedWork, PublishOutcome, SubmitOutcome};
 #[cfg(any(target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 use super::DXBC_PINNED;
-#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 use super::PINNED_SLOTS;
 #[cfg(target_os = "windows")]
 use super::Source;
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
+use super::{PINNED_SLOT_RECT_FAST, Uber, compile_flat, rect_fast_wgsl};
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
 use super::{
-    PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE, Uber, compile,
-    compile_flat, image_fast_wgsl, rect_fast_wgsl, rect_opaque_wgsl,
+    PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_LAYER, PINNED_SLOT_LAYER_OPAQUE, PINNED_SLOT_RECT_OPAQUE,
+    compile, image_fast_wgsl, rect_opaque_wgsl,
 };
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::{
-    PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_LAYER,
-    PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, pinned_classic_wgsl, pinned_wgsl,
+    PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_GRADIENT, PINNED_SLOT_IMAGE, PINNED_SLOT_RECT,
+    PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, pinned_classic_wgsl, pinned_wgsl,
     should_build_vulkan_pinned,
 };
 
@@ -53,6 +56,7 @@ use super::{
         target_os = "windows",
         target_os = "android",
         target_os = "linux",
+        target_os = "macos",
         test,
         feature = "test-hooks"
     )),
@@ -74,6 +78,7 @@ enum ActivePinned {
             target_os = "windows",
             target_os = "android",
             target_os = "linux",
+            target_os = "macos",
             test,
             feature = "test-hooks"
         )),
@@ -86,6 +91,7 @@ enum ActivePinned {
             target_os = "windows",
             target_os = "android",
             target_os = "linux",
+            target_os = "macos",
             test
         )),
         allow(dead_code)
@@ -113,6 +119,8 @@ pub struct PinnedState {
     /// `wait_pinned` joins any retired shared worker before GPU teardown.
     #[cfg(not(target_arch = "wasm32"))]
     shared_draining: Vec<Arc<PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>>,
+    #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
+    pub(crate) warp: super::lcd::warp_spatial::WarpSpatialState,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -123,6 +131,15 @@ impl Drop for PinnedState {
 }
 
 impl PinnedState {
+    /// Marks whether this renderer's adapter is Windows DX12 WARP.
+    #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
+    #[inline]
+    pub(crate) fn for_warp(is_dx12_warp: bool) -> Self {
+        let mut s = Self::default();
+        s.warp = super::lcd::warp_spatial::WarpSpatialState::for_warp(is_dx12_warp);
+        s
+    }
+
     /// Whether a pinned-pipeline background worker is currently active.
     pub fn is_building(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -211,6 +228,7 @@ impl PinnedState {
         target_os = "windows",
         target_os = "android",
         target_os = "linux",
+        target_os = "macos",
         all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))
     ))]
     pub fn spawn(
@@ -236,6 +254,7 @@ impl PinnedState {
         target_os = "windows",
         target_os = "android",
         target_os = "linux",
+        target_os = "macos",
         all(test, not(target_arch = "wasm32"))
     ))]
     pub(crate) fn attach_shared(
@@ -256,6 +275,7 @@ impl PinnedState {
     target_os = "windows",
     target_os = "android",
     target_os = "linux",
+    target_os = "macos",
     all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))
 ))]
 pub fn compile_slots<T>(
@@ -277,14 +297,107 @@ pub fn compile_slots<T>(
 }
 
 impl Renderer {
+    /// Submits (or attaches to) a background pinned-pipeline build for `key`, returning `true`
+    /// once `self.pinned` was populated from cache, deferred (`defer_bg`), or scheduled onto a
+    /// background worker.
+    #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
+    fn start_pinned_with(
+        &mut self,
+        device: &rune_gpu::Device,
+        key: PinnedKey,
+        defer_bg: bool,
+        flush_cache: bool,
+        make: fn(
+            &rune_gpu::Device,
+            &rune_gpu::PipelineLayout,
+            rune_gpu::TextureFormat,
+            &AtomicBool,
+        ) -> Option<Vec<Option<rune_gpu::RenderPipeline>>>,
+    ) -> bool {
+        let PinnedKey { format, precompiled, windfoil } = key;
+        if let Some(cache) = super::super::pipelines::cache::for_device(device) {
+            if let Some(cached) = cache.get_pinned(format, precompiled, windfoil) {
+                self.pinned = Some(cached);
+                return true;
+            }
+            if defer_bg {
+                return true;
+            }
+            let coord = cache.pinned_coordinator();
+            let cache_check = Arc::clone(&cache);
+            let weak_cache = Arc::downgrade(&cache);
+            let layout = &self.layout;
+            match coord.submit(
+                key,
+                || cache_check.get_pinned(format, precompiled, windfoil),
+                || {
+                    let (device_w, device_flush, layout_w) =
+                        (device.clone(), flush_cache.then(|| device.clone()), layout.clone());
+                    PinnedWork {
+                        build: Box::new(move |cancel| make(&device_w, &layout_w, format, cancel)),
+                        publish: Box::new(move |pinned| match weak_cache.upgrade() {
+                            Some(c) if pinned.is_empty() => {
+                                if c.is_evicted() {
+                                    PublishOutcome::Rejected(pinned)
+                                } else {
+                                    PublishOutcome::Published(None)
+                                }
+                            }
+                            Some(c) => {
+                                c.put_pinned_returning_displaced(format, precompiled, windfoil, pinned)
+                            }
+                            None => PublishOutcome::Rejected(pinned),
+                        }),
+                        post_publish: Box::new(move || {
+                            if let Some(device_flush) = device_flush {
+                                super::super::pipelines::cache::flush_pipeline_cache_async(
+                                    &device_flush,
+                                );
+                            }
+                        }),
+                    }
+                },
+            ) {
+                SubmitOutcome::Hit(cached) => {
+                    self.pinned = Some(cached);
+                    true
+                }
+                SubmitOutcome::InFlight(job) => {
+                    self.pinned_building.attach_shared(format, coord, job);
+                    true
+                }
+                SubmitOutcome::Unavailable => false,
+            }
+        } else {
+            if defer_bg {
+                return true;
+            }
+            let (device, layout) = (device.clone(), self.layout.clone());
+            self.pinned_building.spawn(format, move |cancel, sent| {
+                let Some(pinned) = make(&device, &layout, format, &cancel) else { return; };
+                if flush_cache {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    super::super::pipelines::cache::flush_pipeline_cache_async(&device);
+                }
+                sent.send(pinned).ok();
+            })
+        }
+    }
+
     /// Spawns background compilation of per-kind pinned pipelines (shipped DXBC on Windows;
-    /// `wgpu::PipelineCache`-backed WGSL on hardware Vulkan). General shader draws until ready.
+    /// `wgpu::PipelineCache`-backed WGSL on hardware Vulkan; precompiled `builtin_native.metallib`
+    /// `rect_fast` on macOS Metal). General shader draws until ready.
     ///
     /// When `device` has a registered [`super::super::pipelines::cache::DevicePipelineCache`],
-    /// concurrent renderers requesting the same `(format, precompiled)` share one in-flight build
-    /// and distinct keys serialize onto one on-demand `rune-pinned-pipelines` worker thread.
-    #[cfg_attr(target_os = "windows", allow(unsafe_code))]
-    #[cfg_attr(not(any(target_os = "windows", target_os = "android", target_os = "linux")), allow(unused_variables))]
+    /// concurrent renderers requesting the same `(format, precompiled, windfoil)` share one
+    /// in-flight build and distinct keys serialize onto one on-demand `rune-pinned-pipelines`
+    /// worker thread.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
     pub fn start_pinned(&mut self, device: &rune_gpu::Device) {
         self.pinned = None;
         self.pinned_building.cancel_active();
@@ -292,162 +405,51 @@ impl Renderer {
         // contends on `wgpu::Device`'s compiler mutex while Frame 1 is encoding/submitting.
         // Cached hits still attach in O(1); direct calls before any `prepare()` (`prepare_seq == 0`)
         // still start immediately.
-        let defer_bg = !self.first_frame_submitted() && self.uploads.prepare_seq > 0;
+        let defer_bg = !(self.avoid_warp_uber_for_spatial() && self.warp_frame_has_spatial())
+            && !self.first_frame_submitted()
+            && self.uploads.prepare_seq > 0;
         #[cfg(not(any(target_os = "windows", target_os = "android", target_os = "linux")))]
         let _ = defer_bg;
+        #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
+        let format = self.format;
         #[cfg(target_os = "windows")]
-        if matches!(self.uber, Uber::Windfoil { source: Source::Precompiled, .. }) && self.vertex_entry == "vs" {
-            let format = self.format;
-            if let Some(cache) = super::super::pipelines::cache::for_device(device) {
-                if let Some(cached) = cache.get_pinned(format, true) {
-                    self.pinned = Some(cached);
-                    return;
-                }
-                if defer_bg {
-                    return;
-                }
-                let coord = cache.pinned_coordinator();
-                let key = PinnedKey { format, precompiled: true };
-                let cache_check = Arc::clone(&cache);
-                let weak_cache = Arc::downgrade(&cache);
-                let layout = &self.layout;
-                match coord.submit(
-                    key,
-                    || cache_check.get_pinned(format, true),
-                    || {
-                        let (device_w, layout_w) = (device.clone(), layout.clone());
-                        PinnedWork {
-                            build: Box::new(move |cancel| {
-                                // Below normal, as the CPU frame's helpers are: on a two-core machine a cold driver cache makes this a
-                                // 150 ms compile, which mustn't compete with the first input.
-                                // SAFETY: this thread's pseudo-handle.
-                                unsafe {
-                                    rune_win32::Win32::System::Threading::SetThreadPriority(
-                                        rune_win32::Win32::System::Threading::GetCurrentThread(),
-                                        rune_win32::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                                    )
-                                };
-                                make_pinned(&device_w, &layout_w, format, cancel)
-                            }),
-                            publish: Box::new(move |pinned| match weak_cache.upgrade() {
-                                Some(c) if pinned.is_empty() => {
-                                    if c.is_evicted() {
-                                        PublishOutcome::Rejected(pinned)
-                                    } else {
-                                        PublishOutcome::Published(None)
-                                    }
-                                }
-                                Some(c) => c.put_pinned_returning_displaced(format, true, pinned),
-                                None => PublishOutcome::Rejected(pinned),
-                            }),
-                            post_publish: Box::new(|| {}),
-                        }
-                    },
-                ) {
-                    SubmitOutcome::Hit(cached) => {
-                        self.pinned = Some(cached);
-                        return;
-                    }
-                    SubmitOutcome::InFlight(job) => {
-                        self.pinned_building.attach_shared(format, coord, job);
-                        return;
-                    }
-                    SubmitOutcome::Unavailable => {}
-                }
-            } else {
-                if defer_bg {
-                    return;
-                }
-                let (device, layout) = (device.clone(), self.layout.clone());
-                if self.pinned_building.spawn(format, move |cancel, sent| {
-                    // Below normal, as the CPU frame's helpers are: on a two-core machine a cold driver cache makes this a
-                    // 150 ms compile, which mustn't compete with the first input.
-                    // SAFETY: this thread's pseudo-handle.
-                    unsafe {
-                        rune_win32::Win32::System::Threading::SetThreadPriority(
-                            rune_win32::Win32::System::Threading::GetCurrentThread(),
-                            rune_win32::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                        )
-                    };
-                    let Some(pinned) = make_pinned(&device, &layout, format, &cancel) else { return; };
-                    sent.send(pinned).ok();
-                }) {
-                    return;
-                }
+        if (matches!(self.uber, Uber::Windfoil { source: Source::Precompiled, .. })
+            || (matches!(self.uber, Uber::Windfoil { .. })
+                && dxbc::enabled()
+                && dxbc::skips_precompiled_uber(device)))
+            && self.vertex_entry == "vs"
+        {
+            let key = PinnedKey { format, precompiled: true, windfoil: true };
+            if self.start_pinned_with(device, key, defer_bg, true, make_pinned_windows) {
+                return;
             }
         }
         #[cfg(any(target_os = "android", target_os = "linux"))]
-        if matches!(self.uber, Uber::Windfoil { .. }) && self.vertex_entry == "vs"
+        if matches!(self.uber, Uber::Windfoil { .. })
+            && self.vertex_entry == "vs"
             && builds_vulkan_pinned(device)
         {
-            let format = self.format;
-            if let Some(cache) = super::super::pipelines::cache::for_device(device) {
-                if let Some(cached) = cache.get_pinned(format, false) {
-                    self.pinned = Some(cached);
-                    return;
-                }
-                if defer_bg {
-                    return;
-                }
-                let coord = cache.pinned_coordinator();
-                let key = PinnedKey { format, precompiled: false };
-                let cache_check = Arc::clone(&cache);
-                let weak_cache = Arc::downgrade(&cache);
-                let layout = &self.layout;
-                match coord.submit(
-                    key,
-                    || cache_check.get_pinned(format, false),
-                    || {
-                        let (device_w, device_flush, layout_w) =
-                            (device.clone(), device.clone(), layout.clone());
-                        PinnedWork {
-                            build: Box::new(move |cancel| {
-                                make_pinned_vulkan(&device_w, &layout_w, format, cancel)
-                            }),
-                            publish: Box::new(move |pinned| match weak_cache.upgrade() {
-                                Some(c) if pinned.is_empty() => {
-                                    if c.is_evicted() {
-                                        PublishOutcome::Rejected(pinned)
-                                    } else {
-                                        PublishOutcome::Published(None)
-                                    }
-                                }
-                                Some(c) => c.put_pinned_returning_displaced(format, false, pinned),
-                                None => PublishOutcome::Rejected(pinned),
-                            }),
-                            post_publish: Box::new(move || {
-                                super::super::pipelines::cache::flush_pipeline_cache_async(
-                                    &device_flush,
-                                );
-                            }),
-                        }
-                    },
-                ) {
-                    SubmitOutcome::Hit(cached) => {
-                        self.pinned = Some(cached);
-                        return;
-                    }
-                    SubmitOutcome::InFlight(job) => {
-                        self.pinned_building.attach_shared(format, coord, job);
-                        return;
-                    }
-                    SubmitOutcome::Unavailable => {}
-                }
-            } else {
-                if defer_bg {
-                    return;
-                }
-                let (device, layout) = (device.clone(), self.layout.clone());
-                if self.pinned_building.spawn(format, move |cancel, sent| {
-                    let Some(pinned) = make_pinned_vulkan(&device, &layout, format, &cancel) else { return; };
-                    if cancel.load(Ordering::Acquire) {
-                        return;
-                    }
-                    super::super::pipelines::cache::flush_pipeline_cache_async(&device);
-                    sent.send(pinned).ok();
-                }) {
-                    return;
-                }
+            let key = PinnedKey { format, precompiled: false, windfoil: true };
+            if self.start_pinned_with(device, key, defer_bg, true, make_pinned_vulkan) {
+                return;
+            }
+        }
+        // macOS builds a single precompiled `builtin_native.metallib` PSO (`rect_fast`) on direct
+        // `MTLDevice` (no `wgpu::Device` compiler mutex), so do not defer past Frame 1: starting on
+        // Frame 1 keeps `self.pinned` settled when `warm_effects` drops startup shader modules.
+        #[cfg(target_os = "macos")]
+        if matches!(self.uber, Uber::Classic | Uber::Unavailable | Uber::Windfoil { .. })
+            && self.vertex_entry == "vs"
+            && super::super::metallib::metallib_enabled()
+            && super::super::metallib::native(device)
+        {
+            let key = PinnedKey {
+                format,
+                precompiled: true,
+                windfoil: matches!(self.uber, Uber::Windfoil { .. }),
+            };
+            if self.start_pinned_with(device, key, false, true, make_pinned_macos) {
+                return;
             }
         }
         self.pinned = Some(Vec::new());
@@ -589,6 +591,34 @@ pub fn scatter_dxbc_slots<T>(built: Vec<Option<T>>) -> Vec<Option<T>> {
     slots
 }
 
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn make_pinned_windows(
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
+    cancel: &AtomicBool,
+) -> Option<Vec<Option<rune_gpu::RenderPipeline>>> {
+    // Below normal, as the CPU frame's helpers are: on a two-core machine a cold driver cache makes this a
+    // 150 ms compile, which mustn't compete with the first input.
+    // SAFETY: this thread's pseudo-handle.
+    unsafe {
+        rune_win32::Win32::System::Threading::SetThreadPriority(
+            rune_win32::Win32::System::Threading::GetCurrentThread(),
+            rune_win32::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        )
+    };
+    // Let any in-flight Windfoil atlas fill-pipeline warmup finish before this below-normal
+    // thread contends on `DX12_PSO_LOCK` for the optional pinned PSOs.
+    if let Some(c) = super::super::pipelines::cache::for_device(device) {
+        let key = super::super::pipelines::cache::UberKey::Windfoil {
+            precompiled: super::super::pipelines::cache::windfoil_precompiled(),
+        };
+        let _ = c.join_fill_pipeline(key);
+    }
+    make_pinned(device, layout, format, cancel)
+}
+
 /// The pinned pipelines for `format` (`Renderer::start_pinned`'s thread): none taken (refused, or
 /// every fragment stale) is none at all, so nothing is split. Aborts early when `cancel` is set.
 /// Results are placed by explicit runtime slot (`DXBC_PINNED[i].slot`), including outline-free
@@ -606,7 +636,7 @@ fn make_pinned(
     let built = compile_slots(DXBC_PINNED.len(), cancel, |i| {
         let spec = DXBC_PINNED[i];
         dxbc::uber_pinned_slot(device, spec.slot, |shader| {
-            Renderer::pipeline(device, layout, shader, format, "vs", Blend::SourceOver)
+            Renderer::pipeline_with_aux_blend(device, layout, shader, format, "vs", "uber", Some(super::super::blend_state(Blend::SourceOver)))
         })
         .map(|(_, p)| p)
     })?;
@@ -615,7 +645,7 @@ fn make_pinned(
         return None;
     }
     let make_opaque = |shader: &dxbc::Shaders| {
-        Renderer::pipeline_with_blend(device, layout, shader, format, "vs", "uber pinned rect opaque", None)
+        Renderer::pipeline_with_aux_blend(device, layout, shader, format, "vs", "uber pinned rect opaque", None)
     };
     pinned[PINNED_SLOT_RECT_OPAQUE] = dxbc::rect_opaque(device, rect_opaque_wgsl(), &make_opaque)
         .map(|(_, p)| p)
@@ -623,16 +653,9 @@ fn make_pinned(
     if cancel.load(Ordering::Acquire) {
         return None;
     }
+    let src_over = Some(super::super::blend_state(Blend::SourceOver));
     let make_fast = |shader: &dxbc::Shaders| {
-        Renderer::pipeline_with(
-            device,
-            layout,
-            shader,
-            format,
-            "vs",
-            "uber pinned rect fast",
-            super::super::blend_state(Blend::SourceOver),
-        )
+        Renderer::pipeline_with_aux_blend(device, layout, shader, format, "vs", "uber pinned rect fast", src_over)
     };
     pinned[PINNED_SLOT_RECT_FAST] = dxbc::rect_fast(device, rect_fast_wgsl(), &make_fast)
         .map(|(_, p)| p)
@@ -641,19 +664,18 @@ fn make_pinned(
         return None;
     }
     let make_image_fast = |shader: &dxbc::Shaders| {
-        Renderer::pipeline_with(
-            device,
-            layout,
-            shader,
-            format,
-            "vs",
-            "uber pinned image fast",
-            super::super::blend_state(Blend::SourceOver),
-        )
+        Renderer::pipeline_with_aux_blend(device, layout, shader, format, "vs", "uber pinned image fast", src_over)
     };
     pinned[PINNED_SLOT_IMAGE_FAST] = dxbc::image_fast(device, image_fast_wgsl(), &make_image_fast)
         .map(|(_, p)| p)
         .or_else(|| compile(device, image_fast_wgsl(), &make_image_fast).ok().map(|(_, p)| p));
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    pinned[PINNED_SLOT_LAYER_OPAQUE] = dxbc::uber_pinned_slot(device, PINNED_SLOT_LAYER, |shader| {
+        Renderer::pipeline_with_aux_blend(device, layout, shader, format, "vs", "uber pinned layer opaque", None)
+    })
+    .map(|(_, p)| p);
     if cancel.load(Ordering::Acquire) {
         return None;
     }
@@ -664,11 +686,11 @@ fn make_pinned(
         let made = started.elapsed();
         let checked = rune_core::time::now();
         let old: usize = DXBC_PINNED.iter().filter_map(|&spec| super::pinned_spec_wgsl_blake3(spec)).map(|h| h.len()).sum();
-        eprintln!(
+        rune_core::eprintln_lossy!(
             "rune-warm pinned pipelines: {:.0} us to make {} of {} on their thread (the run-time check they replace: {:.0} us, {old} hex)",
             made.as_secs_f64() * 1e6,
             pinned.iter().filter(|p| p.is_some()).count(),
-            DXBC_PINNED.len() + 3,
+            PINNED_SLOTS,
             checked.elapsed().as_secs_f64() * 1e6,
         );
     }
@@ -681,10 +703,11 @@ fn make_pinned(
 fn builds_vulkan_pinned(device: &rune_gpu::Device) -> bool {
     let info = device.adapter_info();
     should_build_vulkan_pinned(info.backend, info.device_type)
+        && !crate::pipelines::vulkan_cache::is_slow_embedded_vulkan_adapter(info.backend, &info.name)
 }
 
 /// Builds Vulkan pinned pipelines (`Rect`, `Shadow`, Windfoil `Glyph`, `Image`, `image_fast`,
-/// outline-free `GlyphAtlas`, outline-free `Layer`) on a background thread using
+/// outline-free `GlyphAtlas`, outline-free `Layer`, Windfoil `Triangle`) on a background thread using
 /// `wgpu::PipelineCache`, aborting immediately between slots if `cancel` is set.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn make_pinned_vulkan(
@@ -693,13 +716,12 @@ fn make_pinned_vulkan(
     format: rune_gpu::TextureFormat,
     cancel: &AtomicBool,
 ) -> Option<Vec<Option<rune_gpu::RenderPipeline>>> {
-    let slot = |wgsl: &str, label: &str| {
-        compile(device, wgsl, |s| {
-            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", label, Some(super::super::blend_state(Blend::SourceOver)))
-        })
-        .ok()
-        .map(|(_, p)| p)
+    let slot_blend = |wgsl: &str, label: &str, blend: Option<rune_gpu::BlendState>| {
+        compile(device, wgsl, |s| Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", label, blend))
+            .ok()
+            .map(|(_, p)| p)
     };
+    let slot = |wgsl: &str, label: &str| slot_blend(wgsl, label, Some(super::super::blend_state(Blend::SourceOver)));
     let pinned = compile_slots(PINNED_SLOTS, cancel, |index| match index {
         PINNED_SLOT_RECT => pinned_classic_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
         PINNED_SLOT_SHADOW => pinned_classic_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
@@ -708,13 +730,44 @@ fn make_pinned_vulkan(
         PINNED_SLOT_IMAGE_FAST => slot(image_fast_wgsl(), "uber pinned image fast"),
         PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
         PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
-        PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
-            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
+        PINNED_SLOT_TRIANGLE => pinned_wgsl(Kind::Triangle.as_u32()).and_then(|w| slot(&w, "uber pinned triangle")),
+        PINNED_SLOT_RECT_OPAQUE => slot_blend(rect_opaque_wgsl(), "uber pinned rect opaque", None),
+        PINNED_SLOT_RECT_FAST => compile_flat(device, rect_fast_wgsl(), |s| {
+            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect fast", Some(super::super::blend_state(Blend::SourceOver)))
         })
         .ok()
         .map(|(_, p)| p),
+        PINNED_SLOT_LAYER_OPAQUE => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot_blend(&w, "uber pinned layer opaque", None)),
+        PINNED_SLOT_GRADIENT => pinned_classic_wgsl(Kind::Gradient.as_u32()).and_then(|w| slot(&w, "uber pinned gradient")),
+        _ => None,
+    })?;
+    Some(if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() })
+}
+
+/// Builds the precompiled macOS Metal pinned pipeline set (`PINNED_SLOT_RECT_FAST` from
+/// `builtin_native.metallib`) on a background thread, aborting if `cancel` is set.
+///
+/// `PINNED_SLOT_RECT_OPAQUE` (`blend: None`) and `PINNED_SLOT_IMAGE_FAST` remain `None` until
+/// `rect_opaque.wgsl` and `image_fast.wgsl` are precompiled into `builtin_native*.metallib` via
+/// `scripts/precompile-metal-shaders.sh` and exposed on non-test macOS in `uber_wgsl_gen.rs.inc`.
+#[cfg(target_os = "macos")]
+fn make_pinned_macos(
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
+    cancel: &AtomicBool,
+) -> Option<Vec<Option<rune_gpu::RenderPipeline>>> {
+    let pinned = compile_slots(PINNED_SLOTS, cancel, |index| match index {
         PINNED_SLOT_RECT_FAST => compile_flat(device, rect_fast_wgsl(), |s| {
-            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect fast", Some(super::super::blend_state(Blend::SourceOver)))
+            Renderer::pipeline_with(
+                device,
+                layout,
+                s,
+                format,
+                "vs",
+                "uber pinned rect fast",
+                super::super::blend_state(Blend::SourceOver),
+            )
         })
         .ok()
         .map(|(_, p)| p),

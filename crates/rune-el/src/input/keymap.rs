@@ -13,6 +13,7 @@ mod analysis;
 mod binding;
 mod bindings;
 #[doc(hidden)] pub mod machine;
+mod modal;
 mod predicate;
 mod sequence;
 
@@ -22,6 +23,11 @@ pub use bindings::{KeyBindings, fold_ctrl_char, fold_ctrl_char_on, types_charact
 pub use machine::{
     BufferedKey, ChordEffect, ChordEvent, ChordMachine, ChordState, MAX_PENDING_STROKES,
     PendingScope,
+};
+pub use modal::{
+    CaptureClass, CaptureSpec, ChordTimeoutPolicy, CountConfig, DEFAULT_AMBIGUOUS_TIMEOUT_SECS,
+    DEFAULT_MAX_COUNT, KeymapOutcome, KeymapStep, MatchOptions, MatchedAction, MatchedCandidate,
+    PendingCapture, PendingState, ResolvedMatch, ime_cancels_pending,
 };
 pub use predicate::{KeyContext, KeyPredicate};
 pub use sequence::KeySequence;
@@ -189,6 +195,8 @@ pub struct Keymap {
     bindings: Vec<KeyBinding>,
     chord_timeout: Duration,
     platform: Option<KeyPlatform>,
+    timeout_policy: Option<ChordTimeoutPolicy>,
+    leader: Option<KeySequence>,
 }
 
 impl Default for Keymap {
@@ -204,51 +212,63 @@ impl Keymap {
             bindings: Vec::new(),
             chord_timeout: Duration::from_secs_f64(DEFAULT_CHORD_TIMEOUT_SECS),
             platform: None,
+            timeout_policy: None,
+            leader: None,
         }
     }
 
     /// Appends an unconditional binding. Panics if `sequence` fails to parse.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind(mut self, sequence: &str, action: impl Into<String>) -> Self {
-        self.bindings
-            .push(KeyBinding::new(KeySequence::new(sequence), action));
+        let seq = match self.parse_sequence(sequence) {
+            Ok(seq) => seq,
+            Err(e) => sequence::invalid_literal(&e),
+        };
+        self.bindings.push(KeyBinding::new(seq, action));
         self
     }
 
     /// Appends a context-guarded binding. Panics if `sequence` or `when` fails to parse.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_when(mut self, sequence: &str, when: &str, action: impl Into<String>) -> Self {
-        self.bindings.push(
-            KeyBinding::new(KeySequence::new(sequence), action).when(KeyPredicate::new(when)),
-        );
+        let seq = match self.parse_sequence(sequence) {
+            Ok(seq) => seq,
+            Err(e) => sequence::invalid_literal(&e),
+        };
+        self.bindings
+            .push(KeyBinding::new(seq, action).when(KeyPredicate::new(when)));
         self
     }
 
     /// Appends unconditional bindings parsed via [`KeyBindings::parse_alternatives`] (comma
     /// separates alternatives, whitespace separates chord strokes; `"none"` / `""` adds nothing).
     /// Panics if `spec` fails to parse.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_alternatives(mut self, spec: &str, action: impl Into<String>) -> Self {
-        self.push_alternatives(KeyBindings::new(spec), action);
+        let parsed = match self.parse_alternatives(spec) {
+            Ok(parsed) => parsed,
+            Err(e) => sequence::invalid_literal(&e),
+        };
+        self.push_alternatives(parsed, action);
         self
     }
 
     /// Appends context-guarded bindings parsed via [`KeyBindings::parse_alternatives`]. Panics if
     /// `spec` or `when` fails to parse.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_alternatives_when(self, spec: &str, when: &str, action: impl Into<String>) -> Self {
         self.try_bind_alternatives_when(spec, when, action)
             .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Appends an unconditional binding for typed action `A`. Panics if `sequence` is invalid.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_action<A: Action>(self, sequence: &str) -> Self {
         self.bind(sequence, A::ID)
     }
 
     /// Appends a context-guarded binding for typed action `A`.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_action_when<A: Action>(self, sequence: &str, when: &str) -> Self {
         self.bind_when(sequence, when, A::ID)
     }
@@ -259,8 +279,8 @@ impl Keymap {
         sequence: &str,
         action: impl Into<String>,
     ) -> Result<Self, KeymapError> {
-        self.bindings
-            .push(KeyBinding::new(KeySequence::parse(sequence)?, action));
+        let seq = self.parse_sequence(sequence)?;
+        self.bindings.push(KeyBinding::new(seq, action));
         Ok(self)
     }
 
@@ -271,9 +291,9 @@ impl Keymap {
         when: &str,
         action: impl Into<String>,
     ) -> Result<Self, KeymapError> {
-        self.bindings.push(
-            KeyBinding::new(KeySequence::parse(sequence)?, action).when(KeyPredicate::parse(when)?),
-        );
+        let seq = self.parse_sequence(sequence)?;
+        self.bindings
+            .push(KeyBinding::new(seq, action).when(KeyPredicate::parse(when)?));
         Ok(self)
     }
 
@@ -283,7 +303,7 @@ impl Keymap {
         spec: &str,
         action: impl Into<String>,
     ) -> Result<Self, KeymapError> {
-        let parsed = KeyBindings::parse_alternatives(spec)?;
+        let parsed = self.parse_alternatives(spec)?;
         self.push_alternatives(parsed, action);
         Ok(self)
     }
@@ -295,7 +315,7 @@ impl Keymap {
         when: &str,
         action: impl Into<String>,
     ) -> Result<Self, KeymapError> {
-        let parsed = KeyBindings::parse_alternatives(spec)?;
+        let parsed = self.parse_alternatives(spec)?;
         let predicate = KeyPredicate::parse(when)?;
         if parsed.is_empty() {
             return Ok(self);
@@ -316,18 +336,25 @@ impl Keymap {
     }
 
     /// Appends an unconditional unbind entry suppressing lower-precedence bindings for `sequence`.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn unbind(mut self, sequence: &str) -> Self {
-        self.bindings
-            .push(KeyBinding::unbind(KeySequence::new(sequence)));
+        let seq = match self.parse_sequence(sequence) {
+            Ok(seq) => seq,
+            Err(e) => sequence::invalid_literal(&e),
+        };
+        self.bindings.push(KeyBinding::unbind(seq));
         self
     }
 
     /// Appends a context-guarded unbind entry for `sequence`.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn unbind_when(mut self, sequence: &str, when: &str) -> Self {
+        let seq = match self.parse_sequence(sequence) {
+            Ok(seq) => seq,
+            Err(e) => sequence::invalid_literal(&e),
+        };
         self.bindings
-            .push(KeyBinding::unbind(KeySequence::new(sequence)).when(KeyPredicate::new(when)));
+            .push(KeyBinding::unbind(seq).when(KeyPredicate::new(when)));
         self
     }
 
@@ -361,10 +388,10 @@ impl Keymap {
     /// Replaces all existing bindings targeting `action` with `bindings` in place (reclaiming
     /// replaced entries without leaking memory).
     ///
-    /// Preserves `when`, `platform`, `priority`, and `scope` from the first existing entry
-    /// targeting `action` that is active on [`Self::effective_platform`] (falling back to the
-    /// first entry for `action`, or unconditional focus-local priority `0` when `action` was not
-    /// previously bound) so rebinding a scoped command preserves its isolation and fallback
+    /// Preserves `when`, `platform`, `priority`, `scope`, and `capture` from the first existing
+    /// entry targeting `action` that is active on [`Self::effective_platform`] (falling back to
+    /// the first entry for `action`, or unconditional focus-local priority `0` when `action` was
+    /// not previously bound) so rebinding a scoped command preserves its isolation and fallback
     /// metadata. Passing an empty [`KeyBindings`] removes every entry targeting `action`. Use
     /// [`Self::replace_action_bindings_with`] to supply explicit metadata.
     pub fn replace_action_bindings(&mut self, action: &str, bindings: KeyBindings) -> &mut Self {
@@ -378,9 +405,15 @@ impl Keymap {
                     .iter()
                     .find(|b| b.action.as_deref() == Some(action))
             })
-            .map(|b| (b.when.clone(), b.platform, b.priority, b.scope));
-        let (when, target_platform, priority, scope) =
-            template.unwrap_or((None, None, 0, ActionScope::FocusLocal));
+            .map(|b| (
+                b.when.clone(),
+                b.platform,
+                b.priority,
+                b.scope,
+                b.capture_spec().cloned(),
+            ));
+        let (when, target_platform, priority, scope, capture) =
+            template.unwrap_or((None, None, 0, ActionScope::FocusLocal, None));
         self.replace_action_bindings_with(action, bindings, |mut entry| {
             entry = entry.priority(priority).scope(scope);
             if let Some(pred) = &when {
@@ -388,6 +421,9 @@ impl Keymap {
             }
             if let Some(p) = target_platform {
                 entry = entry.platform(p);
+            }
+            if let Some(spec) = &capture {
+                entry = entry.capture(spec.clone());
             }
             entry
         })
@@ -439,6 +475,7 @@ impl Keymap {
         } else {
             Duration::from_secs_f64(DEFAULT_CHORD_TIMEOUT_SECS)
         };
+        self.timeout_policy = None;
         self
     }
 
@@ -532,37 +569,40 @@ impl Keymap {
     ) -> Option<String> {
         type LabelPrecedence = (i32, Option<usize>, bool, usize, usize, Reverse<u32>);
         let platform = self.platform.unwrap_or(fallback_platform);
-        let mut active: Vec<(Precedence, &KeyBinding)> = self
-            .bindings
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| {
-                b.active_on(platform) && b.when.as_ref().is_none_or(|p| p.matches(resolved))
-            })
-            .map(|(idx, b)| (precedence_of(b, idx, root_to_leaf), b))
-            .collect();
-        rune_core::sort::small_sort_unstable_by(&mut active, |a, b| b.0 < a.0);
         let mut best: Option<(LabelPrecedence, &KeySequence)> = None;
-        for (prec, binding) in &active {
-            if binding.action.as_deref() != Some(action) {
+        for (idx, binding) in self.bindings.iter().enumerate() {
+            if binding.action.as_deref() != Some(action)
+                || !binding.active_on(platform)
+                || best.is_some_and(|(bp, _)| binding.priority < bp.0)
+                || !binding.when.as_ref().is_none_or(|p| p.matches(resolved))
+            {
                 continue;
             }
-            let shadowed = active.iter().any(|(other_prec, other)| {
-                other_prec > prec
-                    && other.sequence.same_keys(&binding.sequence, platform)
-                    && other.action.as_deref() != Some(action)
-            });
+            let prec = precedence_of(binding, idx, root_to_leaf);
             let rank = usize::try_from(binding.alt_rank).unwrap_or(usize::MAX);
-            let group_start = prec.4.saturating_sub(rank);
             let label_prec = (
                 prec.0,
                 prec.1,
                 prec.2,
                 prec.3,
-                group_start,
+                prec.4.saturating_sub(rank),
                 Reverse(binding.alt_rank),
             );
-            if !shadowed && best.is_none_or(|(bp, _)| label_prec > bp) {
+            // `idx` is strictly increasing, so an equal `label_prec` (only possible when
+            // `saturating_sub` clamps `group_start` to 0) has strictly higher `prec` than `best`,
+            // matching the prior descending-`prec` scan's first-winner rule.
+            if best.is_some_and(|(bp, _)| label_prec < bp) {
+                continue;
+            }
+            let shadowed = self.bindings.iter().enumerate().any(|(other_idx, other)| {
+                other.action.as_deref() != Some(action)
+                    && other.active_on(platform)
+                    && other.priority >= binding.priority
+                    && other.sequence.same_keys(&binding.sequence, platform)
+                    && other.when.as_ref().is_none_or(|p| p.matches(resolved))
+                    && precedence_of(other, other_idx, root_to_leaf) > prec
+            });
+            if !shadowed {
                 best = Some((label_prec, &binding.sequence));
             }
         }
@@ -696,7 +736,207 @@ impl Keymap {
 
 
 #[cfg(test)]
+mod layout_mode_tests;
+
+#[cfg(test)]
 mod machine_tests;
 
 #[cfg(test)]
+mod modal_tests;
+
+#[cfg(test)]
 mod parity_tests;
+
+#[cfg(test)]
+mod fast_lookup_tests {
+    use super::*;
+
+    fn ref_shortcut_label_in_on(
+        keymap: &Keymap,
+        action: &str,
+        resolved: &KeyContext,
+        root_to_leaf: &[&KeyContext],
+        fallback_platform: KeyPlatform,
+    ) -> Option<String> {
+        type LabelPrecedence = (i32, Option<usize>, bool, usize, usize, Reverse<u32>);
+        let platform = keymap.platform.unwrap_or(fallback_platform);
+        let mut active: Vec<(Precedence, &KeyBinding)> = keymap
+            .bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.active_on(platform) && b.when.as_ref().is_none_or(|p| p.matches(resolved))
+            })
+            .map(|(idx, b)| (precedence_of(b, idx, root_to_leaf), b))
+            .collect();
+        rune_core::sort::small_sort_unstable_by(&mut active, |a, b| b.0 < a.0);
+        let mut best: Option<(LabelPrecedence, &KeySequence)> = None;
+        for (prec, binding) in &active {
+            if binding.action.as_deref() != Some(action) {
+                continue;
+            }
+            let shadowed = active.iter().any(|(other_prec, other)| {
+                other_prec > prec
+                    && other.sequence.same_keys(&binding.sequence, platform)
+                    && other.action.as_deref() != Some(action)
+            });
+            let rank = usize::try_from(binding.alt_rank).unwrap_or(usize::MAX);
+            let group_start = prec.4.saturating_sub(rank);
+            let label_prec = (
+                prec.0,
+                prec.1,
+                prec.2,
+                prec.3,
+                group_start,
+                Reverse(binding.alt_rank),
+            );
+            if !shadowed && best.is_none_or(|(bp, _)| label_prec > bp) {
+                best = Some((label_prec, &binding.sequence));
+            }
+        }
+        best.map(|(_, seq)| seq.label_on(platform))
+    }
+
+    #[test]
+    fn shortcut_label_shadowing_unbinds_and_non_shadowing() {
+        let empty = KeyContext::new();
+        let editor = KeyContext::new().with_tag("Editor");
+        assert_eq!(Keymap::new().shortcut_label("save", &empty), None);
+
+        // Inactive platform, lower priority, false `when`, prefix, and earlier unbind do not shadow.
+        let km = Keymap::new()
+            .platform(KeyPlatform::Mac)
+            .unbind("mod+s")
+            .bind("mod+s", "save")
+            .with_binding(
+                KeyBinding::new(KeySequence::new("cmd+s"), "win_save")
+                    .platform(KeyPlatform::Windows)
+                    .priority(99),
+            )
+            .with_binding(KeyBinding::new(KeySequence::new("cmd+s"), "low_save").priority(-1))
+            .with_binding(
+                KeyBinding::new(KeySequence::new("cmd+s"), "modal_save")
+                    .when(KeyPredicate::new("Modal"))
+                    .priority(50),
+            )
+            .bind("mod+s mod+a", "save_all");
+        assert_eq!(km.shortcut_label("save", &empty).as_deref(), Some("⌘S"));
+
+        // Higher-precedence `cmd+s` shadows `mod+s` on Mac; `ctrl+s` does not.
+        let ctrl_other = km.clone().bind("ctrl+s", "other");
+        assert_eq!(ctrl_other.shortcut_label("save", &empty).as_deref(), Some("⌘S"));
+        let cmd_other = km.bind("cmd+s", "other");
+        assert_eq!(cmd_other.shortcut_label("save", &empty), None);
+
+        // On Linux, `ctrl+s` shadows `mod+s` while `cmd+s` does not.
+        let linux = Keymap::new()
+            .platform(KeyPlatform::Linux)
+            .bind("mod+s", "save")
+            .bind("cmd+s", "super_other");
+        assert_eq!(linux.shortcut_label("save", &empty).as_deref(), Some("Ctrl+S"));
+        assert_eq!(linux.bind("ctrl+s", "ctrl_other").shortcut_label("save", &empty), None);
+
+        // Unbind: unconditional same-priority does not shadow conditional; higher-priority does;
+        // lower-priority later unbind does not shadow.
+        let unbind_km = Keymap::new()
+            .platform(KeyPlatform::Linux)
+            .with_binding(KeyBinding::unbind(KeySequence::new("ctrl+u")).priority(10))
+            .with_binding(
+                KeyBinding::new(KeySequence::new("ctrl+u"), "u_act")
+                    .when(KeyPredicate::new("Editor"))
+                    .priority(5),
+            )
+            .bind_when("ctrl+k", "Editor", "k_act")
+            .unbind("ctrl+k")
+            .with_binding(KeyBinding::new(KeySequence::new("ctrl+l"), "l_act").priority(5))
+            .with_binding(KeyBinding::unbind(KeySequence::new("ctrl+l")).priority(1));
+        assert_eq!(unbind_km.shortcut_label("u_act", &editor), None);
+        assert_eq!(unbind_km.shortcut_label("k_act", &editor).as_deref(), Some("Ctrl+K"));
+        assert_eq!(unbind_km.shortcut_label("l_act", &empty).as_deref(), Some("Ctrl+L"));
+    }
+
+    #[test]
+    fn shortcut_label_tie_breaks_and_same_action_multi_bindings() {
+        let root = KeyContext::new().with_tag("Root");
+        let leaf = KeyContext::new().with_tag("Leaf").with_kv("mode", "normal");
+        let resolved = KeyContext::resolve([&leaf, &root]);
+        let chain = [&root, &leaf];
+
+        // Priority, depth, specificity, and fallback when higher-precedence candidate is shadowed.
+        let km = Keymap::new()
+            .platform(KeyPlatform::Linux)
+            .bind("ctrl+1", "act")
+            .bind_when("ctrl+2", "Root", "act")
+            .bind_when("ctrl+3", "Leaf", "act")
+            .bind_when("ctrl+4", "Leaf && mode == normal", "act")
+            .with_binding(KeyBinding::new(KeySequence::new("ctrl+5"), "act").priority(2));
+        assert_eq!(km.shortcut_label_in("act", &resolved, &chain).as_deref(), Some("Ctrl+5"));
+        let km = km.with_binding(KeyBinding::new(KeySequence::new("ctrl+5"), "other").priority(3));
+        assert_eq!(km.shortcut_label_in("act", &resolved, &chain).as_deref(), Some("Ctrl+4"));
+        let km = km.unbind_when("ctrl+4", "Leaf && mode == normal");
+        assert_eq!(km.shortcut_label_in("act", &resolved, &chain).as_deref(), Some("Ctrl+3"));
+        let km = km.unbind_when("ctrl+3", "Leaf");
+        assert_eq!(km.shortcut_label_in("act", &resolved, &chain).as_deref(), Some("Ctrl+2"));
+        let km = km.unbind_when("ctrl+2", "Root");
+        assert_eq!(km.shortcut_label_in("act", &resolved, &chain).as_deref(), Some("Ctrl+1"));
+
+        // Same-action binding on the same key never shadows its own action.
+        let same = Keymap::new()
+            .platform(KeyPlatform::Linux)
+            .bind_alternatives("ctrl+a, ctrl+a, ctrl+b", "dup");
+        assert_eq!(same.shortcut_label("dup", &resolved).as_deref(), Some("Ctrl+A"));
+
+        // Clamped `group_start` (0.saturating_sub(5) == 1.saturating_sub(5) == 0) picks higher idx.
+        let clamped = Keymap::new()
+            .platform(KeyPlatform::Linux)
+            .with_binding(KeyBinding::new(KeySequence::new("ctrl+a"), "clamp").with_alt_rank(5))
+            .with_binding(KeyBinding::new(KeySequence::new("ctrl+b"), "clamp").with_alt_rank(5));
+        assert_eq!(clamped.shortcut_label("clamp", &resolved).as_deref(), Some("Ctrl+B"));
+    }
+
+    #[test]
+    fn shortcut_label_matches_reference_matrix() {
+        let km = Keymap::new()
+            .bind_alternatives("mod+a, ctrl+b", "a1")
+            .with_binding(KeyBinding::new(KeySequence::new("ctrl+a"), "a1").with_alt_rank(9))
+            .with_binding(KeyBinding::new(KeySequence::new("alt+a"), "a1").with_alt_rank(9))
+            .bind_when("mod+a", "Editor", "a2")
+            .unbind_when("ctrl+a", "Editor")
+            .with_binding(KeyBinding::unbind(KeySequence::new("cmd+a")).priority(1))
+            .with_binding(
+                KeyBinding::new(KeySequence::new("mod+a"), "a1")
+                    .platform(KeyPlatform::Mac)
+                    .when(KeyPredicate::new("Editor && mode == vim"))
+                    .priority(2),
+            )
+            .bind_when("ctrl+b", "Leaf", "a3")
+            .with_binding(
+                KeyBinding::unbind(KeySequence::new("ctrl+b")).when(KeyPredicate::new("Leaf")),
+            )
+            .bind("mod+x", "a1");
+
+        let empty = KeyContext::new();
+        let root = KeyContext::new().with_tag("Editor");
+        let leaf = KeyContext::new().with_tag("Leaf").with_kv("mode", "vim");
+        let unset = KeyContext::new().with_unset_tag("Editor");
+        let res_el = KeyContext::resolve([&leaf, &root]);
+        let res_eu = KeyContext::resolve([&unset, &root]);
+        let cases: &[(&KeyContext, &[&KeyContext])] = &[
+            (&empty, &[]),
+            (&root, &[&root]),
+            (&res_el, &[&root, &leaf]),
+            (&res_eu, &[&root, &unset]),
+        ];
+        for fallback in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
+            for &(resolved, chain) in cases {
+                for action in ["a1", "a2", "a3", "missing"] {
+                    assert_eq!(
+                        km.shortcut_label_in_on(action, resolved, chain, fallback),
+                        ref_shortcut_label_in_on(&km, action, resolved, chain, fallback),
+                        "mismatch for action={action} fallback={fallback:?}"
+                    );
+                }
+            }
+        }
+    }
+}

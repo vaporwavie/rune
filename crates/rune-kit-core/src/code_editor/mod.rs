@@ -41,6 +41,9 @@ mod highlight_large_tests;
 mod hover_offset_tests;
 #[cfg(test)]
 mod multi_caret_tests;
+mod rooms;
+#[cfg(test)]
+mod rooms_tests;
 mod source;
 #[cfg(test)]
 mod parity_and_layout_tests;
@@ -54,7 +57,7 @@ mod view;
 use std::panic::Location;
 
 use rune::{
-    BoolHandler, CaretStyle, ClipboardContent, Color, EditLens, FieldMenuBuildHandler, FieldMenuContext,
+    BoolHandler, CaretStyle, ClipboardContent, Color, EditLens, El, FieldMenuBuildHandler, FieldMenuContext,
     FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPress, InputPressHandler, KeyEvent, KeyHandler,
     MultiCaretClick, PointerHandler, PointerPress, PopupMenu, TextEdit, Tx, TxHandler,
 };
@@ -120,6 +123,8 @@ pub struct CodeEditor {
     pub(super) auto_close_pairs: bool,
     pub(super) line_home_end: bool,
     pub(super) reveal_caret_on_focus: bool,
+    pub(super) drag_selection: bool,
+    pub(super) accepts_text_drop: bool,
     pub(super) spellcheck: bool,
     pub(super) trailing_space_on_double_click: bool,
     pub(super) multi_caret_click: MultiCaretClick,
@@ -142,6 +147,7 @@ pub struct CodeEditor {
     pub(super) field_menu_disabled: bool,
     pub(super) on_blur: Option<TxHandler>,
     pub(super) on_focus_change: Option<BoolHandler>,
+    pub(super) rooms: self::rooms::LineOverlays,
 }
 
 impl CodeEditor {
@@ -150,7 +156,7 @@ impl CodeEditor {
     #[track_caller]
     pub fn new(edit: &TextEdit) -> CodeEditor {
         CodeEditor {
-            spec: rune::el::InputSpec::acquire_snapshot(edit),
+            spec: rune::el::InputSpec::acquire_snapshot_certified(edit),
             surface: CodeSurfaceOpts::new(Location::caller(), Some(8)),
             language: None,
             highlighter: None,
@@ -169,6 +175,8 @@ impl CodeEditor {
             auto_close_pairs: false,
             line_home_end: true,
             reveal_caret_on_focus: false,
+            drag_selection: true,
+            accepts_text_drop: true,
             spellcheck: false,
             trailing_space_on_double_click: false,
             multi_caret_click: MultiCaretClick::Primary,
@@ -191,10 +199,41 @@ impl CodeEditor {
             field_menu_disabled: false,
             on_blur: None,
             on_focus_change: None,
+            rooms: self::rooms::LineOverlays::default(),
         }
     }
 
     impl_code_surface_builders!();
+
+    /// Leaves `height` logical points under a 0-based source line and shows `child` there.
+    ///
+    /// Multiple rooms under the same line stack top-to-bottom in call order. Rooms with a
+    /// non-positive or non-finite `height`, on a secure buffer, past the last source line, or
+    /// under a line hidden inside a collapsed fold are omitted.
+    pub fn line_room(mut self, line: usize, height: f32, child: El) -> Self {
+        self.rooms.rooms.push(self::rooms::LineRoom { line, height, child });
+        self
+    }
+
+    /// Shows `child` at the first visual row of a 0-based source line, pinned over the trailing
+    /// end of its line number without widening the gutter.
+    ///
+    /// Omitted when line numbers are hidden, on a secure buffer, past the last source line, or on
+    /// a line hidden inside a collapsed fold.
+    pub fn line_button(mut self, line: usize, child: El) -> Self {
+        self.rooms.buttons.push(self::rooms::LineButton { line, child });
+        self
+    }
+
+    /// Reports the 0-based source line under the pointer across line numbers, text, and trailing
+    /// blank space, or `None` when the pointer leaves the editor's lines.
+    ///
+    /// A pointer beside or over a [`Self::line_room`] counts as the line above it. Consecutive
+    /// moves on the same line are deduplicated. Skipped when disabled.
+    pub fn on_line_hover<S: 'static>(mut self, f: impl Fn(&mut S, Option<usize>, &mut Tx) + 'static) -> Self {
+        self.rooms.on_hover = Some(self::rooms::erase_line_hover(f));
+        self
+    }
 
     /// Selects full logical lines on primary gutter press and drag (`true` by default).
     ///
@@ -286,6 +325,20 @@ impl CodeEditor {
     /// Brings the caret into view when the editor gains focus (`false` by default).
     pub fn reveal_caret_on_focus(mut self, on: bool) -> Self {
         self.reveal_caret_on_focus = on;
+        self
+    }
+
+    /// Whether dragging inside a non-empty selection starts a built-in text drag
+    /// ([`El::drag_selection`](rune::El::drag_selection)). On by default (`true`).
+    pub fn drag_selection(mut self, on: bool) -> Self {
+        self.drag_selection = on;
+        self
+    }
+
+    /// Whether dropping plain text inserts it into this editor
+    /// ([`El::accepts_text_drop`](rune::El::accepts_text_drop)). On by default (`true`).
+    pub fn accepts_text_drop(mut self, on: bool) -> Self {
+        self.accepts_text_drop = on;
         self
     }
 

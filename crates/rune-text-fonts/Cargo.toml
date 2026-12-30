@@ -17,46 +17,47 @@ default = ["embedded-fonts", "web-browser"]
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`.
 embedded-fonts = ["embedded-sans", "embedded-mono"]
 # Bundle Inter (Regular, Medium, SemiBold). On native and WASI targets, Inter faces are pre-packed
-# as raw RFC 1951 DEFLATE streams (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on
-# first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
-# demand.
+# as raw RFC 1951 DEFLATE streams (~0.58 MiB on macOS with `post` v2 glyph names; ~0.42 MiB unhinted
+# on other native/WASI targets) and inflated lazily on first use; on browser `wasm32`, cut-Inter
+# faces are embedded and full Inter faces are fetched on demand.
 embedded-sans = ["dep:rune-deflate"]
 # Alias for `embedded-sans`.
 embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
 # No effect on native or WASI targets (which discover installed monospace fonts on demand).
 embedded-mono = []
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli`.
-# Off by default on native targets so minimal windows omit `rune-brotli` (and its
-# 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
-# enables WOFF2 decoding for fetched web fonts.
+# Opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` across all targets (native,
+# WASI, and browser `wasm32`). Off by default so minimal native and web builds serving SFNT
+# (`.ttf`/`.otf`/`.ttc`) omit `rune-brotli` (and its 122,784-byte static RFC 7932 dictionary) and
+# WOFF2 table reconstruction.
 woff2 = ["dep:rune-brotli"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js` and
 # `fonts/collate/web.js`). Off (for example with `default-features = false`), `rune-text-fonts`
 # emits no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`. No effect on native or WASI.
 web-browser = ["dep:wasm-bindgen"]
+# Web (`wasm32-unknown-unknown`): opt-in browser-only text mode that resolves every family to the
+# browser's Canvas 2D platform face (`"Rune Platform"`), omits bundled web font bytes, and avoids
+# calling into `rune-font` so the linker drops it from the final `.wasm`. No effect on native or WASI.
+web-platform-text = ["web-browser"]
 # Internal test hooks consumed by `rune-text`'s `[dev-dependencies]` integration tests.
 test-hooks = []
 
 [dependencies]
 procwatch = { workspace = true }
+# Optional across all targets (enabled by the opt-in `woff2` feature).
+rune-brotli = { workspace = true, default-features = false, optional = true }
 rune-core = { workspace = true }
 rune-font = { workspace = true }
 rune-text-types = { workspace = true }
-# Unified Unicode 17.0.0 properties and script metadata.
+# Unified Unicode 18.0.0 properties and script metadata.
 rune-unicode = { workspace = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-# Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
-# links it unconditionally below for fetched WOFF2 web fonts.
-rune-brotli = { workspace = true, default-features = false, optional = true }
 # Optional on native and WASI targets (enabled by `embedded-sans`) for lazy inflation of bundled
 # Inter `.ttf.deflate` faces; browser `wasm32` embeds uncompressed cut-Inter faces instead.
 rune-deflate = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-# Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).
-rune-brotli = { workspace = true, default-features = false }
 wasm-bindgen = { workspace = true, optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -67,7 +68,7 @@ rune-objc = { workspace = true, features = ["core-text"] }
 rune-win32 = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

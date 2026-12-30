@@ -1,4 +1,6 @@
-use rune_runtime::native_view::{NativeViewDraw, NativeViewId, NativeViewPlacement};
+use rune_runtime::native_view::{
+    NativeViewDraw, NativeViewId, NativeViewPlacement, NativeViewRoundedClip,
+};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::compose::Compositor;
@@ -141,14 +143,11 @@ fn same_element_shader(
         && !rt.has_pending_subtree_captures()
         && !rt.has_pending_after_presented()
         && !rt.has_dirty_versioned_shape()
-        && !rt.has_active_retained_layers()
-        && !rt.has_busy_retained_layers()
-        && !rt.has_uncomposited_retained_frame()
-        && !rt.paint.has_presenter()
         && !rt.has_pull_video_surface()
         && rt.system_materials().is_empty()
         && rt.native_views().is_empty()
         && rt.paint.host_dot_cycles().is_empty()
+        && rt.paint.host_carets().is_empty()
         && rt.paint.wayland_material_blurs().is_empty()
         && !rt.paint.videos_active()
         && !rt.paint.animated_icons()
@@ -157,6 +156,7 @@ fn same_element_shader(
         && rt.layer_masks().is_empty()
         && rt.layer_motion_blurs().is_empty()
         && rt.layer_drop_shadows().is_empty()
+        && rt.layer_render_effects().is_empty()
         && rt.backdrop_filters().is_empty()
         && rt.effect_backdrops().is_empty()
         && rt.images.pages.iter().all(|p| p.dirty.is_none())
@@ -174,6 +174,7 @@ fn same_element_shader(
     view_id: NativeViewId,
     #[doc(hidden)] pub rect: [f32; 4],
     #[doc(hidden)] pub clip: Option<[f32; 4]>,
+    #[doc(hidden)] pub rounded_clip: Option<NativeViewRoundedClip>,
     #[doc(hidden)] pub radius: f32,
     #[doc(hidden)] pub continuous: bool,
     #[doc(hidden)] pub opacity: f32,
@@ -191,6 +192,7 @@ impl NativeViewStamp {
             view_id: draw.view_id,
             rect: draw.rect,
             clip: draw.clip,
+            rounded_clip: draw.rounded_clip,
             radius: draw.radius,
             continuous: draw.continuous,
             opacity: draw.opacity,
@@ -207,6 +209,7 @@ impl NativeViewStamp {
             && self.view_id == draw.view_id
             && self.rect == draw.rect
             && self.clip == draw.clip
+            && self.rounded_clip == draw.rounded_clip
             && self.radius == draw.radius
             && self.continuous == draw.continuous
             && self.opacity == draw.opacity
@@ -241,10 +244,12 @@ impl NativeViewStamp {
     #[doc(hidden)] pub materials: Vec<rune_el::runtime_pods::system_material::MaterialDraw>,
     #[doc(hidden)] pub native_views: Vec<NativeViewStamp>,
     #[doc(hidden)] pub host_dot_cycles: Vec<crate::runtime::HostDotCycleDraw>,
+    #[doc(hidden)] pub host_carets: Vec<crate::runtime::HostCaretDraw>,
     #[doc(hidden)] pub element_shaders: Vec<crate::render::ElementShaderDraw>,
     #[doc(hidden)] pub layer_masks: Vec<crate::render::LayerMaskDraw>,
     #[doc(hidden)] pub layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
+    #[doc(hidden)] pub layer_render_effects: Vec<crate::render::LayerRenderEffectDraw>,
     #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
     #[doc(hidden)] pub meta: PresentedMeta,
@@ -268,7 +273,7 @@ impl NativeViewStamp {
     #[doc(hidden)] pub has_compositor_markers: bool,
     atlas_rasterized: u64,
     atlas_resets: u64,
-    outlines_gen: u64,
+    outlines_gen: u64, spatial_hash: u64,
 }
 
 impl PresentedMeta {
@@ -296,7 +301,7 @@ impl PresentedMeta {
             has_compositor_markers: rt.paint.has_compositor_markers(),
             atlas_rasterized: rt.text.atlas.rasterized(),
             atlas_resets: rt.text.atlas.resets(),
-            outlines_gen: rt.text.atlas.outlines.generation(),
+            outlines_gen: rt.text.atlas.outlines.generation(), spatial_hash: rt.paint.spatial.content_hash(),
         }
     }
 }
@@ -338,29 +343,18 @@ impl Presented {
     /// Whether `rt` has no active motion, pending dirty/input/live/async-fallback/capture/host-frame
     /// work, active video/icon/shader clocks, or display-rate timer demanding another frame.
     #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    #[doc(hidden)] pub fn runtime_idle(
-        rt: &RuntimeCore,
-        moving: bool,
-        next_tick: Option<crate::time::Instant>,
-    ) -> bool {
-        !(moving
-            || rt.stale()
-            || rt.has_pending_input()
-            || rt.keys_queued()
-            || rt.drag_ends_pending()
-            || rt.live_pending()
-            || rt.text.async_fallbacks_ready()
-            || rt.host.window_frame.is_some()
-            || rt.host.window_opacity.is_some()
-            || rt.has_pending_frame_captures()
-            || rt.has_pending_subtree_captures()
-            || rt.has_pending_after_presented()
-            || rt.paint.shader_clocks_active()
-            || rt.paint.videos_active()
-            || rt.paint.animated_icons()
-            || rt.tooltip_fading()
-            || super::pacing::timer_wants_frame_core(rt, next_tick))
+    #[inline] #[doc(hidden)] pub fn runtime_idle(rt: &RuntimeCore, moving: bool, next_tick: Option<crate::time::Instant>) -> bool {
+        Self::runtime_idle_with_opacity(rt, moving, next_tick, true)
+    }
+    /// Like [`Self::runtime_idle`], optionally ignoring `rt.host.window_opacity`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline] #[doc(hidden)] pub fn runtime_idle_with_opacity(rt: &RuntimeCore, moving: bool, next_tick: Option<crate::time::Instant>, include_opacity: bool) -> bool {
+        !(moving || rt.stale() || rt.has_pending_input() || rt.keys_queued() || rt.drag_ends_pending()
+            || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some()
+            || (include_opacity && rt.host.window_opacity.is_some()) || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures() || rt.has_pending_after_presented()
+            || rt.paint.shader_clocks_active() || rt.paint.videos_active() || rt.paint.animated_icons()
+            || rt.tooltip_fading() || super::pacing::timer_wants_frame_core(rt, next_tick))
     }
 
     #[inline]
@@ -370,10 +364,12 @@ impl Presented {
         self.materials.clear();
         self.native_views.clear();
         self.host_dot_cycles.clear();
+        self.host_carets.clear();
         self.element_shaders.clear();
         self.layer_masks.clear();
         self.layer_motion_blurs.clear();
         self.layer_drop_shadows.clear();
+        self.layer_render_effects.clear();
         self.backdrop_filters.clear();
         self.effect_backdrops.clear();
     }
@@ -625,10 +621,12 @@ impl Presented {
             materials: Vec::new(),
             native_views: Vec::new(),
             host_dot_cycles: Vec::new(),
+            host_carets: Vec::new(),
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
             layer_drop_shadows: Vec::new(),
+            layer_render_effects: Vec::new(),
             backdrop_filters: Vec::new(),
             effect_backdrops: Vec::new(),
             meta,
@@ -654,12 +652,16 @@ impl Presented {
                 .extend(rt.native_views().iter().map(NativeViewStamp::from_draw));
             p.host_dot_cycles
                 .extend_from_slice(rt.paint.host_dot_cycles());
+            p.host_carets
+                .extend_from_slice(rt.paint.host_carets());
             p.element_shaders.extend_from_slice(rt.element_shaders());
             p.layer_masks.extend_from_slice(rt.layer_masks());
             p.layer_motion_blurs
                 .extend_from_slice(rt.layer_motion_blurs());
             p.layer_drop_shadows
                 .extend_from_slice(rt.layer_drop_shadows());
+            p.layer_render_effects
+                .extend_from_slice(rt.layer_render_effects());
             p.backdrop_filters.extend_from_slice(rt.backdrop_filters());
             p.effect_backdrops.extend_from_slice(rt.effect_backdrops());
         }
@@ -718,7 +720,6 @@ impl Presented {
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
-            && !rt.wants_pending_pose_arm()
             && !super::pacing::timer_wants_frame_core(rt, next_tick)
             && self.same_surface(rt, config, surface)
     }
@@ -762,7 +763,6 @@ impl Presented {
         allow_sole_virtual_fill: bool,
     ) -> bool {
         self.shown
-            && !rt.wants_pending_pose_arm()
             && !rt.has_pending_input()
             && !rt.keys_queued()
             && !rt.drag_ends_pending()
@@ -824,6 +824,7 @@ impl Presented {
             && !rt.paint.shader_clocks_active() && !rt.paint.videos_active() && !rt.paint.animated_icons()
             && self.materials.as_slice() == rt.system_materials()
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
+            && self.host_carets.as_slice() == rt.paint.host_carets()
             && self.native_views.len() == rt.native_views().len()
             && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| shown.matches(draw))
             && {
@@ -837,6 +838,7 @@ impl Presented {
             && self.layer_masks.as_slice() == rt.layer_masks()
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
             && self.layer_drop_shadows.as_slice() == rt.layer_drop_shadows()
+            && self.layer_render_effects.as_slice() == rt.layer_render_effects()
             && self.backdrop_filters.as_slice() == rt.backdrop_filters()
             && self.effect_backdrops.as_slice() == rt.effect_backdrops()
             && glyph_uploads_clean

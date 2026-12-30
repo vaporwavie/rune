@@ -9,6 +9,11 @@
 #[doc(hidden)] pub mod unix;
 #[cfg(all(feature = "accessibility", target_os = "windows"))]
 #[doc(hidden)] pub mod windows;
+#[cfg(any(
+    all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")),
+    all(not(target_arch = "wasm32"), feature = "test-hooks"),
+))]
+#[doc(hidden)] pub mod worker;
 
 #[cfg_attr(
     any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
@@ -54,27 +59,28 @@ static WINDOWS_SCREEN_READER: std::sync::OnceLock<fn() -> bool> = std::sync::Onc
     WINDOWS_SCREEN_READER.get_or_init(|| probe);
 }
 
-/// Whether the OS reports an active screen reader (VoiceOver / Switch Control /
-/// `AXEnhancedUserInterface` on macOS, `SPI_GETSCREENREADER` on Windows, or AT-SPI
-/// `ScreenReaderEnabled` on Linux); `AXManualAccessibility`-only tools return `false`.
+/// Whether the OS reports an active screen reader (VoiceOver on macOS, `SPI_GETSCREENREADER` on
+/// Windows, AT-SPI `ScreenReaderEnabled` on Linux, or `AccessibilityManager.isTouchExplorationEnabled`
+/// on Android); Switch Control and `AXEnhancedUserInterface` / `AXManualAccessibility`-only tools
+/// return `false`.
 #[cfg_attr(
     not(all(
         feature = "accessibility",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
+        any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")
     )),
     allow(dead_code)
 )]
 #[doc(hidden)] pub fn system_screen_reader_active() -> bool {
     #[cfg(not(all(
         feature = "accessibility",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
+        any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")
     )))]
     {
         false
     }
     #[cfg(all(
         feature = "accessibility",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
+        any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")
     ))]
     {
         if crate::a11y::env_a11y_disabled() {
@@ -91,6 +97,10 @@ static WINDOWS_SCREEN_READER: std::sync::OnceLock<fn() -> bool> = std::sync::Onc
         #[cfg(target_os = "linux")]
         {
             unix::screen_reader_active()
+        }
+        #[cfg(target_os = "android")]
+        {
+            crate::platform::preferences::read_android_screen_reader()
         }
     }
 }

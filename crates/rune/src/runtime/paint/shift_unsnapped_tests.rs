@@ -11,17 +11,18 @@ fn assert_drawn_and_instances_match<S: 'static>(copied: &Runtime<S>, fresh: &Run
     assert_eq!(copied.paint.drawn_scale, fresh.paint.drawn_scale, "{label}: drawn_scale differs");
     assert_eq!(copied.paint.drawn.len(), fresh.paint.drawn.len(), "{label}: drawn len differs");
     for (idx, (&d1, &d2)) in copied.paint.drawn.iter().zip(&fresh.paint.drawn).enumerate() {
-        let path = &copied.tree.nodes[idx].path;
+        let path = &copied.tree.node(idx).path;
         assert_eq!(d1, d2, "{label}: drawn[{idx}] ({path}) differs: {d1:?} vs {d2:?}");
     }
 }
 
 fn dot_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree.nodes.iter().position(|n| n.named(key)).expect("named node exists")
+    rt.tree.find_slot(|n| n.named(key)).expect("named node exists")
 }
 
 #[test]
 fn offscreen_pixel_snap_false_scroll_at_4_3_scale_matches_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         col()
             .key("scroll")
@@ -75,6 +76,7 @@ fn offscreen_pixel_snap_false_scroll_at_4_3_scale_matches_fresh() {
 
 #[test]
 fn offscreen_pixel_snap_false_non_dyadic_multi_step_scroll_matches_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         col()
             .key("scroll")
@@ -133,6 +135,7 @@ fn offscreen_pixel_snap_false_non_dyadic_multi_step_scroll_matches_fresh() {
 
 #[test]
 fn offscreen_mixed_snapped_and_unsnapped_subtree_and_clip_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         col()
             .key("scroll")
@@ -204,6 +207,7 @@ fn offscreen_mixed_snapped_and_unsnapped_subtree_and_clip_match_fresh() {
 
 #[test]
 fn onscreen_pixel_snap_false_and_snapped_companions_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         col()
             .key("scroll")

@@ -7,7 +7,7 @@ use crate::render::{Instance, Kind};
 
 use super::super::diff::{area_u64, bounds, hash, intersect_rect, join};
 use super::flat::{
-    hash_scroll_flat_style, is_scroll_opaque_rect, same_scroll_opaque_rect_style,
+    MIN_FLAT_PAIR_AREA, can_match_resized, hash_scroll_flat_style, same_scroll_opaque_rect_style,
     scroll_shared_opaque_interior, scroll_shared_shifted_opaque_interior,
 };
 use super::geom::{
@@ -87,6 +87,9 @@ fn keep_monotonic_pairs(s: &mut ScrollScratch) {
 const RESYNC_INITIAL: usize = 512;
 const RESYNC_MID: usize = 64;
 const RESYNC_DIAG: usize = 64;
+/// Cumulative lookahead probe cap across `match_middle_instances` (mirroring `hint::MAX_HINT_RESYNC_PROBES`)
+/// so degenerate interleaved mismatches stop probing instead of scanning `192` pairs per mismatch.
+const MAX_MATCH_RESYNC_PROBES: usize = 1024;
 
 #[inline]
 fn try_monotonic_pair(
@@ -138,7 +141,7 @@ fn match_gap_sorted(
         }
         s.by_key.push((hash_noclip(inst), i as u32));
         s.by_exact.push((hash(inst), i as u32));
-        if is_scroll_opaque_rect(inst) {
+        if can_match_resized(inst, size) {
             s.by_flat.push((hash_scroll_flat_style(inst), i as u32));
         }
     }
@@ -177,7 +180,7 @@ fn match_gap_sorted(
             find_stat().or_else(find_shift)
         }
         .or_else(|| {
-            if !is_scroll_opaque_rect(inst) || s.by_flat.is_empty() {
+            if s.by_flat.is_empty() || !can_match_resized(inst, size) {
                 return None;
             }
             let fk = hash_scroll_flat_style(inst);
@@ -196,7 +199,7 @@ fn match_gap_sorted(
                         .or_else(|| scroll_shared_opaque_interior(&old[i], inst, size))
                 {
                     let a = area_u64(inter);
-                    if a >= 1024 && best.is_none_or(|b| a > b.1) {
+                    if a >= MIN_FLAT_PAIR_AREA && best.is_none_or(|b| a > b.1) {
                         best = Some((i, a));
                     }
                 }
@@ -235,6 +238,7 @@ fn match_gap_sorted(
         }
     };
     let mut full_fallback = false;
+    let mut remaining_probes = MAX_MATCH_RESYNC_PROBES;
     while oi < old_end && nj < new_end {
         if old[oi].kind() == Some(Kind::LayerEnd) {
             oi += 1;
@@ -253,25 +257,36 @@ fn match_gap_sorted(
         let win = if s.pairs.is_empty() { RESYNC_INITIAL } else { RESYNC_MID };
         let mut resync = None;
         for d in 1..=win {
-            if d <= RESYNC_DIAG
-                && oi + d < old_end
-                && nj + d < new_end
-                && try_monotonic_pair(&old[oi + d], &new[nj + d], dx, dy, init_dst, size).is_some()
-            {
-                resync = Some((oi + d, nj + d));
+            if remaining_probes == 0 {
                 break;
             }
-            if oi + d < old_end
-                && try_monotonic_pair(&old[oi + d], &new[nj], dx, dy, init_dst, size).is_some()
-            {
-                resync = Some((oi + d, nj));
-                break;
+            if d <= RESYNC_DIAG && oi + d < old_end && nj + d < new_end {
+                remaining_probes -= 1;
+                if try_monotonic_pair(&old[oi + d], &new[nj + d], dx, dy, init_dst, size).is_some()
+                {
+                    resync = Some((oi + d, nj + d));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
             }
-            if nj + d < new_end
-                && try_monotonic_pair(&old[oi], &new[nj + d], dx, dy, init_dst, size).is_some()
-            {
-                resync = Some((oi, nj + d));
-                break;
+            if oi + d < old_end {
+                remaining_probes -= 1;
+                if try_monotonic_pair(&old[oi + d], &new[nj], dx, dy, init_dst, size).is_some() {
+                    resync = Some((oi + d, nj));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
+            }
+            if nj + d < new_end {
+                remaining_probes -= 1;
+                if try_monotonic_pair(&old[oi], &new[nj + d], dx, dy, init_dst, size).is_some() {
+                    resync = Some((oi, nj + d));
+                    break;
+                }
             }
         }
         if let Some((next_oi, next_nj)) = resync {

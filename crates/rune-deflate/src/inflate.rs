@@ -1,6 +1,15 @@
 //! RFC 1951 raw DEFLATE decompressor with two-level canonical Huffman tables and strict output caps.
 
+mod fast;
+
 use alloc::vec::Vec;
+
+#[cfg(test)]
+use fast::{FAST_LIT_SIZE, build_fast_lit, inflate_huffman_fast_slice};
+use fast::{
+    DirectOutcome, FAST_IN_MARGIN, FAST_OUT_MARGIN, inflate_huffman_fast_direct,
+    inflate_huffman_promoted,
+};
 
 use crate::error::DeflateError;
 use crate::huffman::{
@@ -86,6 +95,32 @@ pub fn inflate_raw_stream_with_scratch(
     inflate_raw_stream_with_limits(src, start_pos, out, InflateLimits::new(max_output_bytes), scratch)
 }
 
+/// Periodic callback invoked roughly every `step` emitted bytes with `&mut out[out_base..]`.
+///
+/// Callers may read the entire slice (e.g. for incremental Adler-32) and may mutate only bytes
+/// strictly older than `limits.max_window_bytes` behind the slice end.
+pub(crate) struct InflateProgressHook<'a> {
+    step: usize,
+    next_flush: usize,
+    cb: &'a mut dyn FnMut(&mut [u8]),
+}
+
+impl<'a> InflateProgressHook<'a> {
+    #[inline]
+    pub(crate) fn new(out_base: usize, step: usize, cb: &'a mut dyn FnMut(&mut [u8])) -> Self {
+        let step = step.max(1);
+        Self { step, next_flush: out_base.saturating_add(step), cb }
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self, out: &mut [u8], out_base: usize) {
+        if out.len() >= self.next_flush {
+            (self.cb)(&mut out[out_base..]);
+            self.next_flush = out.len().saturating_add(self.step);
+        }
+    }
+}
+
 /// Same as [`inflate_raw_stream_with_scratch`], enforcing custom [`InflateLimits`] (including
 /// optional total/consecutive-empty block caps and LZ77 window size).
 pub fn inflate_raw_stream_with_limits(
@@ -94,6 +129,17 @@ pub fn inflate_raw_stream_with_limits(
     out: &mut Vec<u8>,
     limits: InflateLimits,
     scratch: &mut InflateScratch,
+) -> Result<usize, DeflateError> {
+    inflate_raw_stream_with_progress(src, start_pos, out, limits, scratch, None)
+}
+
+pub(crate) fn inflate_raw_stream_with_progress(
+    src: &[u8],
+    start_pos: usize,
+    out: &mut Vec<u8>,
+    limits: InflateLimits,
+    scratch: &mut InflateScratch,
+    mut progress: Option<&mut InflateProgressHook<'_>>,
 ) -> Result<usize, DeflateError> {
     if start_pos > src.len() {
         return Err(DeflateError::UnexpectedEof);
@@ -116,13 +162,23 @@ pub fn inflate_raw_stream_with_limits(
         let before_len = out.len();
 
         match btype {
-            0 => inflate_stored(&mut bits, out, limits.max_output_bytes)?,
-            1 => inflate_huffman(&mut bits, FIXED_LITLEN_VIEW, FIXED_DIST_VIEW, out, out_base, limits)?,
+            0 => {
+                inflate_stored(&mut bits, out, limits.max_output_bytes)?;
+                if let Some(hook) = progress.as_deref_mut() {
+                    hook.maybe_flush(out, out_base);
+                }
+            }
+            1 => inflate_huffman_inner(
+                &mut bits, FIXED_LITLEN_VIEW, FIXED_DIST_VIEW, out, out_base, limits,
+                progress.as_deref_mut(),
+            )?,
             2 => {
                 read_dynamic_tables(&mut bits, scratch)?;
                 let lit = scratch.litlen.as_view();
                 let dist = scratch.dist.as_view();
-                inflate_huffman(&mut bits, lit, dist, out, out_base, limits)?;
+                inflate_huffman_inner(
+                    &mut bits, lit, dist, out, out_base, limits, progress.as_deref_mut(),
+                )?;
             }
             _ => return Err(DeflateError::InvalidBlockType),
         }
@@ -250,7 +306,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_bits(&mut self, n: u32) -> Result<u32, DeflateError> {
         if n == 0 {
             return Ok(0);
@@ -487,6 +543,55 @@ fn inflate_stored(
     Ok(())
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize) {
+    let start = out.len() - dist;
+    if dist >= len {
+        out.extend_from_within(start..start + len);
+    } else if dist == 1 {
+        let byte = out[start];
+        out.resize(out.len() + len, byte);
+    } else {
+        // Overlapping match (`1 < dist < len`): exponential doubling turns it into `O(log len)` copies.
+        let mut avail = dist;
+        let mut remaining = len;
+        while remaining > avail {
+            out.extend_from_within(start..start + avail);
+            remaining -= avail;
+            avail <<= 1;
+        }
+        out.extend_from_within(start..start + remaining);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn inflate_huffman_fast(
+    bits: &mut BitReader<'_>,
+    lit: HuffmanView<'_>,
+    dist_table: HuffmanView<'_>,
+    out: &mut Vec<u8>,
+    out_base: usize,
+    max_window_bytes: usize,
+    fast_in_end: usize,
+    fast_out_end: usize,
+) -> Result<bool, DeflateError> {
+    let mut fast_lit = [0u32; FAST_LIT_SIZE];
+    if !build_fast_lit(lit, &mut fast_lit) {
+        return Ok(false);
+    }
+    let chunk_end = fast_out_end + FAST_OUT_MARGIN;
+    let mut op = out.len();
+    out.resize(chunk_end, 0);
+    let res = inflate_huffman_fast_slice(
+        bits, lit, dist_table, &fast_lit, &mut out[..chunk_end], &mut op,
+        out_base, max_window_bytes, fast_in_end, fast_out_end,
+    );
+    out.truncate(op);
+    res
+}
+
+#[cfg(test)]
 fn inflate_huffman(
     bits: &mut BitReader<'_>,
     lit: HuffmanView<'_>,
@@ -495,9 +600,73 @@ fn inflate_huffman(
     out_base: usize,
     limits: InflateLimits,
 ) -> Result<(), DeflateError> {
+    inflate_huffman_inner(bits, lit, dist_table, out, out_base, limits, None)
+}
+
+fn inflate_huffman_inner(
+    bits: &mut BitReader<'_>,
+    lit: HuffmanView<'_>,
+    dist_table: HuffmanView<'_>,
+    out: &mut Vec<u8>,
+    out_base: usize,
+    limits: InflateLimits,
+    mut progress: Option<&mut InflateProgressHook<'_>>,
+) -> Result<(), DeflateError> {
     let max_output_bytes = limits.max_output_bytes;
     let mut fast_limit = out.capacity().min(max_output_bytes);
+    let fast_in_end = bits.data.len().checked_sub(FAST_IN_MARGIN);
+    let block_start = out.len();
+    let mut short_tokens = 0usize;
+    let mut allow_fast = true;
     loop {
+        let step_limit = if let Some(hook) = progress.as_deref_mut() {
+            hook.maybe_flush(out, out_base);
+            fast_limit.min(hook.next_flush.saturating_add(FAST_OUT_MARGIN))
+        } else {
+            fast_limit
+        };
+        if allow_fast
+            && let (Some(in_end), Some(out_end)) =
+                (fast_in_end, step_limit.checked_sub(FAST_OUT_MARGIN))
+            && bits.pos <= in_end
+            && out.len() <= out_end
+        {
+            match inflate_huffman_fast_direct(
+                bits,
+                lit,
+                dist_table,
+                out,
+                out_base,
+                block_start,
+                &mut short_tokens,
+                limits.max_window_bytes,
+                in_end,
+                out_end,
+            )? {
+                DirectOutcome::EndOfBlock => return Ok(()),
+                DirectOutcome::Promote => {
+                    if inflate_huffman_promoted(
+                        bits,
+                        lit,
+                        dist_table,
+                        out,
+                        out_base,
+                        limits,
+                        fast_limit,
+                        in_end,
+                        progress.as_deref_mut(),
+                    )? {
+                        return Ok(());
+                    }
+                    allow_fast = false;
+                }
+                DirectOutcome::Yield => {
+                    if progress.as_ref().is_some_and(|hook| out.len() >= hook.next_flush) {
+                        continue;
+                    }
+                }
+            }
+        }
         if bits.len < 48 {
             bits.refill();
         }
@@ -505,6 +674,7 @@ fn inflate_huffman(
         if sym < END_OF_BLOCK {
             if out.len() == fast_limit {
                 fast_limit = grow_capped(out, 1, max_output_bytes)?;
+                allow_fast = true;
             }
             out.push(sym as u8);
             continue;
@@ -532,23 +702,15 @@ fn inflate_huffman(
             return Err(DeflateError::InvalidDistance);
         }
 
+        let prev_limit = fast_limit;
         ensure_space(out, len, max_output_bytes, &mut fast_limit)?;
-        let start = out.len() - dist;
-        if dist >= len {
-            out.extend_from_within(start..start + len);
-        } else if dist == 1 {
-            let byte = out[start];
-            out.resize(out.len() + len, byte);
-        } else {
-            // Overlapping match (`1 < dist < len`): exponential doubling turns it into `O(log len)` copies.
-            let mut avail = dist;
-            let mut remaining = len;
-            while remaining > avail {
-                out.extend_from_within(start..start + avail);
-                remaining -= avail;
-                avail <<= 1;
-            }
-            out.extend_from_within(start..start + remaining);
+        if fast_limit > prev_limit {
+            allow_fast = true;
         }
+        copy_match(out, dist, len);
     }
 }
+
+#[cfg(test)]
+#[path = "inflate_fast_tests.rs"]
+mod inflate_fast_tests;

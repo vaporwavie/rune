@@ -13,12 +13,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rune_sha::Sha256;
-
+use crate::crypto::{DigestProvider, ShaDigestProvider, hash_reader_sha256};
 use crate::model::{PatchFormat, encode_hex};
+use crate::path_confinement::{fold_rel_path, fold_rel_path_into, fold_segment_into};
 
 #[cold]
 #[inline(never)]
@@ -34,6 +34,8 @@ pub const OC_FORMAT_NAME: &str = "ocpatch-v1";
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 16_384;
 pub const MAX_DIRS: usize = 4_096;
+pub const MAX_REL_PATH_BYTES: usize = crate::path_confinement::MAX_REL_PATH_BYTES;
+pub const MAX_REL_PATH_DEPTH: usize = crate::path_confinement::MAX_REL_PATH_DEPTH;
 pub const MAX_TOTAL_OUTPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_TOTAL_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_SYMLINK_HOPS: usize = 16;
@@ -140,6 +142,11 @@ pub fn validate_rel_path(path: &str, field: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err(fail(format_args!("{field} must not be empty")));
     }
+    if path.len() > MAX_REL_PATH_BYTES {
+        return Err(fail(format_args!(
+            "{field} exceeds max path length ({MAX_REL_PATH_BYTES} bytes)"
+        )));
+    }
     if path.starts_with('/') || path.ends_with('/') {
         return Err(fail(format_args!(
             "{field} must be a normalized relative path: {path}"
@@ -150,7 +157,12 @@ pub fn validate_rel_path(path: &str, field: &str) -> Result<(), String> {
             "{field} contains forbidden characters: {path}"
         )));
     }
-    for segment in path.split('/') {
+    for (depth, segment) in path.split('/').enumerate() {
+        if depth >= MAX_REL_PATH_DEPTH {
+            return Err(fail(format_args!(
+                "{field} exceeds max path depth ({MAX_REL_PATH_DEPTH})"
+            )));
+        }
         if !safe_name(segment) {
             return Err(fail(format_args!(
                 "{field} contains unsafe path segment: {path}"
@@ -224,9 +236,8 @@ fn resolve_symlink_within_root(
                     if i > 0 {
                         joined_ci.push('/');
                     }
-                    joined_ci.push_str(part);
+                    fold_segment_into(part, &mut joined_ci);
                 }
-                joined_ci.make_ascii_lowercase();
                 if let Some(next_target) = symlinks_ci.get(&joined_ci) {
                     hops += 1;
                     if hops > MAX_SYMLINK_HOPS {
@@ -245,13 +256,14 @@ fn resolve_symlink_within_root(
     Ok(())
 }
 
-fn record_ancestors_ci(path: &str, ancestors_ci: &mut HashSet<String>) {
-    let lower = path.to_ascii_lowercase();
-    let mut idx = 0;
-    while let Some(slash) = lower[idx..].find('/') {
-        let end = idx + slash;
-        ancestors_ci.insert(lower[..end].to_owned());
-        idx = end + 1;
+fn record_ancestors_ci(lower: &str, ancestors_ci: &mut HashSet<String>) {
+    let mut cur = lower;
+    while let Some(slash) = cur.rfind('/') {
+        cur = &cur[..slash];
+        if ancestors_ci.contains(cur) {
+            break;
+        }
+        ancestors_ci.insert(cur.to_owned());
     }
 }
 
@@ -304,10 +316,12 @@ pub fn validate_manifest_for(
     let mut ancestors_ci = HashSet::new();
     for dir in &manifest.dirs {
         validate_rel_path(dir, "dir")?;
-        if !seen_dirs_ci.insert(dir.to_ascii_lowercase()) {
+        let lower = fold_rel_path(dir);
+        if seen_dirs_ci.contains(&lower) {
             return Err(fail(format_args!("duplicate dir in patch manifest: {dir}")));
         }
-        record_ancestors_ci(dir, &mut ancestors_ci);
+        record_ancestors_ci(&lower, &mut ancestors_ci);
+        seen_dirs_ci.insert(lower);
     }
 
     let mut seen_paths_ci = HashSet::with_capacity(manifest.entries.len());
@@ -318,7 +332,7 @@ pub fn validate_manifest_for(
     for entry in &manifest.entries {
         let path = entry.path();
         validate_rel_path(path, "entry.path")?;
-        let lower = path.to_ascii_lowercase();
+        let lower = fold_rel_path(path);
         if !seen_paths_ci.insert(lower.clone()) {
             return Err(fail(format_args!(
                 "duplicate entry path in patch manifest: {path}"
@@ -329,7 +343,7 @@ pub fn validate_manifest_for(
                 "entry path collides with directory: {path}"
             )));
         }
-        record_ancestors_ci(path, &mut ancestors_ci);
+        record_ancestors_ci(&lower, &mut ancestors_ci);
 
         match entry {
             Entry::Copy {
@@ -400,9 +414,7 @@ pub fn validate_manifest_for(
 
     let mut lower = String::new();
     for entry in &manifest.entries {
-        lower.clear();
-        lower.push_str(entry.path());
-        lower.make_ascii_lowercase();
+        fold_rel_path_into(entry.path(), &mut lower);
         if ancestors_ci.contains(&lower) {
             return Err(fail(format_args!(
                 "entry path {} cannot be an ancestor of another entry or directory",
@@ -480,6 +492,15 @@ pub fn hex_encode(digest: &[u8]) -> String {
 
 /// Computes `(byte_len, lowercase_hex_sha256)` for `path` using a caller-owned `scratch` buffer.
 pub fn sha256_file_with_buf(path: &Path, scratch: &mut [u8]) -> Result<(u64, String), String> {
+    sha256_file_with_buf_and_digest(path, scratch, &ShaDigestProvider)
+}
+
+/// Like [`sha256_file_with_buf`], hashing `path` through `digest`.
+pub fn sha256_file_with_buf_and_digest(
+    path: &Path,
+    scratch: &mut [u8],
+    digest: &dyn DigestProvider,
+) -> Result<(u64, String), String> {
     let mut file = File::open(path)
         .map_err(|e| fail(format_args!("could not open {}: {e}", path.display())))?;
     let mut fallback = [0u8; 8 * 1024];
@@ -488,21 +509,9 @@ pub fn sha256_file_with_buf(path: &Path, scratch: &mut [u8]) -> Result<(u64, Str
     } else {
         scratch
     };
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    loop {
-        let n = match file.read(buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(fail(format_args!("could not read {}: {e}", path.display()))),
-        };
-        hasher.update(&buf[..n]);
-        total = total
-            .checked_add(n as u64)
-            .ok_or_else(|| fail(format_args!("size overflow reading {}", path.display())))?;
-    }
-    Ok((total, hex_encode(&hasher.finalize())))
+    let (total, sum) = hash_reader_sha256(&mut file, digest, buf)
+        .map_err(|e| fail(format_args!("could not read {}: {e}", path.display())))?;
+    Ok((total, hex_encode(&sum)))
 }
 
 pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {

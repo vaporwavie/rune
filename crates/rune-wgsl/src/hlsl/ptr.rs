@@ -8,8 +8,11 @@ use std::fmt::Write as _;
 
 use super::bindings::Reachability;
 use super::helpers::{entry_stage, hlsl_type_from_resolved};
-use super::storage::{IndexCache, RawStoragePlace, raw_load_expr, raw_store_stmt, unwrap_addr_of};
-use super::{HlslOptions, HlslWriter, IoKind};
+use super::storage::{
+    IndexCache, RawStoragePlace, raw_load_expr, raw_store_stmt, type_contains_atomic,
+    unwrap_addr_of,
+};
+use super::{HlslOptions, HlslWriter, Indent, IoKind};
 use crate::{WgslError, WgslStage};
 use crate::ast::{AccessMode, AddressSpace, BinOp, Expr, Literal, TemplateArg, TypeExpr, UnOp};
 use crate::check::{ConstValue, GlobalBindingInfo, Scalar, Type, ValidatedModule};
@@ -50,7 +53,8 @@ pub(super) fn global_register_class(g: &GlobalBindingInfo) -> Option<RegisterCla
         | Type::Texture3d(_)
         | Type::Texture2dArray(_)
         | Type::TextureCube(_)
-        | Type::TextureDepth2d => Some(RegisterClass::Srv),
+        | Type::TextureDepth2d
+        | Type::BindingArray { .. } => Some(RegisterClass::Srv),
         Type::TextureStorage2d { .. } => Some(RegisterClass::Uav),
         _ if g.space == AddressSpace::Uniform => Some(RegisterClass::Cbv),
         _ if g.space == AddressSpace::Storage => Some(if g.access != Some(AccessMode::ReadWrite) {
@@ -196,13 +200,30 @@ pub(super) enum PtrTarget {
     RawStorage(RawStoragePlace),
 }
 
-pub(super) struct LocalScope {
-    locals: HashMap<String, String>,
-    arrays: HashMap<String, String>,
-    renames: HashMap<String, String>,
-    ptrs: HashMap<String, PtrTarget>,
-    consts: HashMap<String, ConstValue>,
+pub(super) enum ScopeUndo {
+    Local(String, Option<String>),
+    Array(String, Option<String>),
+    Rename(String, Option<String>),
+    Ptr(String, Option<PtrTarget>),
+    Const(String, Option<ConstValue>),
 }
+
+#[derive(Default)]
+pub(super) struct ScopeLog { undo: Vec<ScopeUndo>, depth: usize }
+
+impl ScopeLog {
+    pub(super) fn clear(&mut self) { self.undo.clear(); self.depth = 0; }
+    pub(super) fn set<V>(&mut self, map: &mut HashMap<String, V>, key: &str, val: Option<V>, wrap: fn(String, Option<V>) -> ScopeUndo) {
+        if let Some(v) = val {
+            let prev = map.insert(key.to_owned(), v);
+            if self.depth > 0 { self.undo.push(wrap(key.to_owned(), prev)); }
+        } else if let Some((k, prev)) = map.remove_entry(key) && self.depth > 0 {
+            self.undo.push(wrap(k, Some(prev)));
+        }
+    }
+}
+
+fn restore_entry<V>(map: &mut HashMap<String, V>, key: String, prev: Option<V>) { if let Some(v) = prev { map.insert(key, v); } else { map.remove(&key); } }
 
 fn format_resolved_param_type(ty: &Type) -> (String, String, Option<String>) {
     let mut cur = ty;
@@ -217,22 +238,20 @@ fn format_resolved_param_type(ty: &Type) -> (String, String, Option<String>) {
 }
 
 impl HlslWriter<'_> {
-    pub(super) fn save_local_scope(&self) -> LocalScope {
-        LocalScope {
-            locals: self.locals.clone(),
-            arrays: self.local_array_elems.clone(),
-            renames: self.local_renames.clone(),
-            ptrs: self.ptr_lets.clone(),
-            consts: self.local_consts.clone(),
-        }
-    }
+    pub(super) fn enter_local_scope(&mut self) -> usize { self.scope.depth += 1; self.scope.undo.len() }
 
-    pub(super) fn restore_local_scope(&mut self, scope: LocalScope) {
-        self.locals = scope.locals;
-        self.local_array_elems = scope.arrays;
-        self.local_renames = scope.renames;
-        self.ptr_lets = scope.ptrs;
-        self.local_consts = scope.consts;
+    pub(super) fn leave_local_scope(&mut self, mark: usize) {
+        self.scope.depth -= 1;
+        while self.scope.undo.len() > mark {
+            let Some(entry) = self.scope.undo.pop() else { break };
+            match entry {
+                ScopeUndo::Local(k, v) => restore_entry(&mut self.locals, k, v),
+                ScopeUndo::Array(k, v) => restore_entry(&mut self.local_array_elems, k, v),
+                ScopeUndo::Rename(k, v) => restore_entry(&mut self.local_renames, k, v),
+                ScopeUndo::Ptr(k, v) => restore_entry(&mut self.ptr_lets, k, v),
+                ScopeUndo::Const(k, v) => restore_entry(&mut self.local_consts, k, v),
+            }
+        }
     }
 
     /// Maps an emitted HLSL struct type name back to its unescaped WGSL struct name, returning
@@ -306,26 +325,19 @@ impl HlslWriter<'_> {
     }
 
     fn contains_atomic(&self, ty: &Type) -> bool {
-        match ty {
-            Type::Atomic(_) => true,
-            Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } => self.contains_atomic(elem),
-            Type::Struct(sn) => self
-                .module
-                .struct_layout_for(sn, false)
-                .is_some_and(|sl| sl.fields.iter().any(|fl| self.contains_atomic(&fl.ty))),
-            _ => false,
-        }
+        let mut cache = self.struct_has_atomic.borrow_mut();
+        type_contains_atomic(self.module, ty, &mut cache)
     }
 
-    fn is_raw_storage_value_type(&self, ty: &Type) -> bool {
+    /// Returns whether a non-atomic raw storage type can be copy-in/copy-out lowered via a
+    /// temporary value. Callers must reject atomics via `contains_atomic` first.
+    fn is_non_atomic_raw_storage_value_type(&self, ty: &Type) -> bool {
         match ty {
             Type::Scalar(Scalar::U32 | Scalar::I32 | Scalar::F32)
             | Type::Vec(_, Scalar::U32 | Scalar::I32 | Scalar::F32)
             | Type::Mat(_, _, Scalar::F32) => true,
             Type::Struct(sn) => self.module.struct_layout_for(sn, false).is_some_and(|sl| {
-                !sl.fields.iter().any(|fl| {
-                    matches!(fl.ty, Type::Array { len: None, .. }) || self.contains_atomic(&fl.ty)
-                })
+                !sl.fields.iter().any(|fl| matches!(fl.ty, Type::Array { len: None, .. }))
             }),
             _ => false,
         }
@@ -401,7 +413,7 @@ impl HlslWriter<'_> {
                     emitted_args.push("0".to_owned());
                     continue;
                 }
-                if !place.is_rw || !self.is_raw_storage_value_type(&place.ty) {
+                if !place.is_rw || !self.is_non_atomic_raw_storage_value_type(&place.ty) {
                     self.record_emit_error(WgslError::msg(format!(
                         "HLSL: cannot pass raw storage place to mutable pointer parameter '{}' of '{}'",
                         param.name, callee
@@ -467,8 +479,8 @@ impl HlslWriter<'_> {
         &mut self,
         name: &str,
         init: &Expr,
-        pre_pad: &str,
-        body_pad: &str,
+        pre_pad: Indent,
+        body_pad: Indent,
         pre_decls: &mut Vec<String>,
     ) -> bool {
         let prev = self.ptr_idx_pre_decls.replace(Some(Vec::new()));
@@ -522,15 +534,15 @@ impl HlslWriter<'_> {
             _ => return false,
         };
         if let Some(elem) = arr_elem {
-            self.locals.remove(name);
-            self.local_array_elems.insert(name.to_owned(), elem);
+            self.scope.set(&mut self.locals, name, None, ScopeUndo::Local);
+            self.scope.set(&mut self.local_array_elems, name, Some(elem), ScopeUndo::Array);
         } else if let Some(ty) = scalar_ty {
-            self.local_array_elems.remove(name);
-            self.locals.insert(name.to_owned(), ty);
+            self.scope.set(&mut self.local_array_elems, name, None, ScopeUndo::Array);
+            self.scope.set(&mut self.locals, name, Some(ty), ScopeUndo::Local);
         }
-        self.local_renames.remove(name);
-        self.local_consts.remove(name);
-        self.ptr_lets.insert(name.to_owned(), target);
+        self.scope.set(&mut self.local_renames, name, None, ScopeUndo::Rename);
+        self.scope.set(&mut self.local_consts, name, None, ScopeUndo::Const);
+        self.scope.set(&mut self.ptr_lets, name, Some(target), ScopeUndo::Ptr);
         true
     }
 

@@ -5,12 +5,18 @@
 
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 import { measureBrotliSize, parseWasm } from './wasm-size-report.mjs';
+import {
+    MAIN_IMPORT_MODULE,
+    SHARED_IMPORT_MODULE,
+    formatSyncLoadReport,
+    readSlotFunctionNameFromBytes,
+} from './web-chunk-loader.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -24,6 +30,7 @@ export const DEFAULT_BUDGETS = Object.freeze({
 const SPLIT_SUBMODULE_RE = /\bweb_split::(settings|dashboard|shared)::/;
 const CALLER_STUB_RE = /\bweb_split::(?:settings::load_settings|dashboard::load_dashboard)\b/g;
 const UNTAGGED_CHUNK_FILE_RE = /^[a-z0-9][a-z0-9_-]*\.[0-9a-f]{12}\.wasm$/;
+const GENERIC_WRAPPER_NAME_RE = /^(?:_w[0-9A-Za-z]+|__rune_gen_\d+)(?:_[1-9]\d*)?$/;
 
 function chunkFileMatches(file, expectedName, expectedChunkTag) {
     if (typeof file !== 'string') return false;
@@ -138,16 +145,16 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
     if (sharedArt) {
         try {
             const sharedMod = new WebAssembly.Module(sharedArt.bytes);
-            sharedInst = new WebAssembly.Instance(sharedMod, { __rune_main: mainInst.exports });
+            sharedInst = new WebAssembly.Instance(sharedMod, { [MAIN_IMPORT_MODULE]: mainInst.exports });
             linkedModules.push(sharedMod);
         } catch (err) {
             errors.push(`shared (${sharedFile}) failed WebAssembly.Instance link check: ${err.message}`);
         }
     }
 
-    const chunkImports = { __rune_main: mainInst.exports };
+    const chunkImports = { [MAIN_IMPORT_MODULE]: mainInst.exports };
     if (sharedInst) {
-        chunkImports.__rune_shared = sharedInst.exports;
+        chunkImports[SHARED_IMPORT_MODULE] = sharedInst.exports;
     }
     for (const { name, file, art } of chunkArts) {
         try {
@@ -162,16 +169,16 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
     if (requireGenericWrapper) {
         const mainGenExports = new Set(
             WebAssembly.Module.exports(mainMod)
-                .filter((exp) => exp.kind === 'function' && exp.name.startsWith('__rune_gen_'))
+                .filter((exp) => exp.kind === 'function' && GENERIC_WRAPPER_NAME_RE.test(exp.name))
                 .map((exp) => exp.name),
         );
         const matched = new Set();
         for (const mod of linkedModules) {
             for (const imp of WebAssembly.Module.imports(mod)) {
                 if (
-                    imp.module === '__rune_main'
+                    imp.module === MAIN_IMPORT_MODULE
                     && imp.kind === 'function'
-                    && imp.name.startsWith('__rune_gen_')
+                    && GENERIC_WRAPPER_NAME_RE.test(imp.name)
                     && mainGenExports.has(imp.name)
                 ) {
                     matched.add(imp.name);
@@ -180,7 +187,7 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
         }
         if (matched.size === 0) {
             errors.push(
-                `${mainLabel} matched 0 __rune_gen_* wrapper export/import pair(s) across shared/chunks (expected >= 1; main exported ${mainGenExports.size})`,
+                `${mainLabel} matched 0 _w* / __rune_gen_* wrapper export/import pair(s) across shared/chunks (expected >= 1; main exported ${mainGenExports.size})`,
             );
         }
     }
@@ -525,6 +532,134 @@ export function verifyDeterminism(dirA, dirB, options = {}) {
     return { ok: errors.length === 0, errors };
 }
 
+/**
+ * Verifies that every chunk expected to stay unchanged between two split build directories keeps
+ * the exact same content-addressed filename, manifest hash, and on-disk `.wasm` bytes.
+ */
+export function verifyChunkStability(dirA, dirB, options = {}) {
+    const manifestFile = options.manifestFile ?? 'split-manifest.json';
+    const changedSet = new Set(options.changedChunks ?? []);
+    const requireChanged = options.requireChanged ?? false;
+    const errors = [];
+    const manA = JSON.parse(readFileSync(join(dirA, manifestFile), 'utf8'));
+    const manB = JSON.parse(readFileSync(join(dirB, manifestFile), 'utf8'));
+
+    const indexChunks = (man) => {
+        const map = new Map();
+        if (man.shared?.name) map.set(man.shared.name, man.shared);
+        for (const c of man.chunks ?? []) {
+            if (c?.name) map.set(c.name, c);
+        }
+        return map;
+    };
+    const byNameA = indexChunks(manA);
+    const byNameB = indexChunks(manB);
+    const targets = Array.isArray(options.unchangedChunks)
+        ? options.unchangedChunks
+        : [...byNameA.keys()].filter((name) => !changedSet.has(name));
+
+    for (const name of targets) {
+        const a = byNameA.get(name);
+        const b = byNameB.get(name);
+        if (!a) {
+            errors.push(`expected unchanged chunk "${name}" is missing from build A`);
+            continue;
+        }
+        if (!b) {
+            errors.push(`expected unchanged chunk "${name}" is missing from build B`);
+            continue;
+        }
+        if (a.file !== b.file) {
+            errors.push(`unchanged chunk "${name}" filename changed: ${a.file} !== ${b.file}`);
+        }
+        if (a.hash !== b.hash) {
+            errors.push(`unchanged chunk "${name}" hash changed: ${a.hash} !== ${b.hash}`);
+        }
+        const pathA = join(dirA, a.file);
+        const pathB = join(dirB, b.file);
+        if (!existsSync(pathA) || !existsSync(pathB)) {
+            errors.push(`unchanged chunk "${name}" artifact missing on disk (${a.file} / ${b.file})`);
+            continue;
+        }
+        const bytesA = readFileSync(pathA);
+        const bytesB = readFileSync(pathB);
+        if (!bytesA.equals(bytesB)) {
+            errors.push(
+                `unchanged chunk "${name}" bytes changed (${sha256Hex(bytesA)} !== ${sha256Hex(bytesB)})`,
+            );
+        }
+    }
+
+    if (requireChanged) {
+        for (const name of changedSet) {
+            const a = byNameA.get(name);
+            const b = byNameB.get(name);
+            if (a && b && a.file === b.file && a.hash === b.hash) {
+                errors.push(`expected changed chunk "${name}" kept identical file and hash (${a.file})`);
+            }
+        }
+    }
+
+    return { ok: errors.length === 0, errors, checked: targets };
+}
+
+/**
+ * Verifies that a recorded `window.__runeSplitSyncLoads()` array contains at most `maxSyncLoads`
+ * entries (default `0`). When `namesDir` is provided, fills in missing `function` names for
+ * stripped builds from the matching chunk's active element segment and `name` section.
+ */
+export function verifyNoSyncLoads(records, options = {}) {
+    const maxSyncLoads = Number.isInteger(options.maxSyncLoads) && options.maxSyncLoads >= 0
+        ? options.maxSyncLoads
+        : 0;
+    const manifestFile = options.manifestFile ?? 'split-manifest.json';
+    const namesDir = options.namesDir ?? null;
+    const list = Array.isArray(records) ? records : [];
+    let chunkFiles = null;
+    const byteCache = new Map();
+
+    if (namesDir) {
+        const manPath = join(namesDir, manifestFile);
+        if (existsSync(manPath)) {
+            const man = JSON.parse(readFileSync(manPath, 'utf8'));
+            chunkFiles = new Map();
+            if (man.shared?.name && man.shared?.file) chunkFiles.set(man.shared.name, man.shared.file);
+            for (const c of man.chunks ?? []) {
+                if (c?.name && c?.file) chunkFiles.set(c.name, c.file);
+            }
+        }
+    }
+
+    const resolved = list.map((rec) => {
+        if (!rec || rec.function || typeof rec.slot !== 'number' || !chunkFiles) {
+            return rec;
+        }
+        const file = chunkFiles.get(rec.chunk);
+        if (!file) return rec;
+        let bytes = byteCache.get(file);
+        if (bytes === undefined) {
+            const full = join(namesDir, file);
+            bytes = existsSync(full) ? new Uint8Array(readFileSync(full)) : null;
+            byteCache.set(file, bytes);
+        }
+        if (!bytes) return rec;
+        const fnName = readSlotFunctionNameFromBytes(bytes, rec.slot);
+        return fnName ? { ...rec, function: fnName } : rec;
+    });
+
+    if (resolved.length > maxSyncLoads) {
+        return {
+            ok: false,
+            records: resolved,
+            errors: [
+                `${formatSyncLoadReport(resolved)} (allowed: ${maxSyncLoads}). `
+                + 'Re-record the startup profile or add a --keep rule for the listed function(s).',
+            ],
+        };
+    }
+    return { ok: true, records: resolved, errors: [] };
+}
+
 function runWebBuild(pkg, extraArgs, outDir) {
     execFileSync('bash', [WEB_BUILD, pkg, '--split', '--no-html', ...extraArgs, '--out', outDir], {
         cwd: REPO_ROOT,
@@ -537,10 +672,16 @@ function parseCliArgs(argv) {
         pkg: 'web-split',
         outRoot: null,
         dualGpu: false,
+        skipFast: false,
         skipRegression: false,
         keepTmp: false,
         maxMainRawBytes: DEFAULT_BUDGETS.maxMainRawBytes,
         maxMainBrotliBytes: DEFAULT_BUDGETS.maxMainBrotliBytes,
+        checkSyncLoads: null,
+        namesDir: null,
+        maxSyncLoads: 0,
+        checkStability: null,
+        changedChunks: [],
         help: false,
     };
     for (let i = 0; i < argv.length; i++) {
@@ -549,10 +690,16 @@ function parseCliArgs(argv) {
         else if (a === '--package') opts.pkg = argv[++i];
         else if (a === '--out-root') opts.outRoot = argv[++i];
         else if (a === '--dual-gpu') opts.dualGpu = true;
+        else if (a === '--skip-fast') opts.skipFast = true;
         else if (a === '--skip-regression') opts.skipRegression = true;
         else if (a === '--keep-tmp') opts.keepTmp = true;
         else if (a === '--max-main-raw') opts.maxMainRawBytes = Number(argv[++i]);
         else if (a === '--max-main-brotli') opts.maxMainBrotliBytes = Number(argv[++i]);
+        else if (a === '--check-sync-loads') opts.checkSyncLoads = argv[++i];
+        else if (a === '--names-dir') opts.namesDir = argv[++i];
+        else if (a === '--max-sync-loads') opts.maxSyncLoads = Number(argv[++i]);
+        else if (a === '--check-stability') opts.checkStability = [argv[++i], argv[++i]];
+        else if (a === '--changed') opts.changedChunks.push(argv[++i]);
         else throw new Error(`unknown argument: ${a}`);
     }
     return opts;
@@ -561,7 +708,29 @@ function parseCliArgs(argv) {
 function runCli() {
     const opts = parseCliArgs(process.argv.slice(2));
     if (opts.help) {
-        console.log('Usage: node scripts/check-web-split.mjs [--package web-split] [--dual-gpu] [--out-root DIR] [--skip-regression] [--keep-tmp] [--max-main-raw BYTES] [--max-main-brotli BYTES]');
+        console.log('Usage: node scripts/check-web-split.mjs [--package web-split] [--dual-gpu] [--out-root DIR] [--skip-fast] [--skip-regression] [--keep-tmp] [--max-main-raw BYTES] [--max-main-brotli BYTES]');
+        console.log('       node scripts/check-web-split.mjs --check-sync-loads <sync-loads.json> [--names-dir DIR] [--max-sync-loads N]');
+        console.log('       node scripts/check-web-split.mjs --check-stability <dirA> <dirB> [--changed CHUNK...]');
+        return;
+    }
+    if (opts.checkSyncLoads) {
+        const records = JSON.parse(readFileSync(resolve(opts.checkSyncLoads), 'utf8'));
+        const res = verifyNoSyncLoads(records, {
+            namesDir: opts.namesDir ? resolve(opts.namesDir) : null,
+            maxSyncLoads: opts.maxSyncLoads,
+        });
+        if (!res.ok) throw new Error(`sync-load check failed:\n${res.errors.join('\n')}`);
+        console.log(`[check-web-split] PASS sync_loads=${res.records.length} (allowed<=${opts.maxSyncLoads})`);
+        return;
+    }
+    if (opts.checkStability) {
+        const [dirA, dirB] = opts.checkStability;
+        if (!dirA || !dirB) throw new Error('--check-stability requires <dirA> <dirB>');
+        const res = verifyChunkStability(resolve(dirA), resolve(dirB), {
+            changedChunks: opts.changedChunks,
+        });
+        if (!res.ok) throw new Error(`chunk-stability check failed:\n- ${res.errors.join('\n- ')}`);
+        console.log(`[check-web-split] PASS unchanged_chunks=${res.checked.join(',') || '(none)'}`);
         return;
     }
 
@@ -611,6 +780,19 @@ function runCli() {
         });
         if (!named.ok) throw new Error(`named symbol-ownership check failed:\n- ${named.errors.join('\n- ')}`);
 
+        if (!opts.skipFast) {
+            const fastDir = join(workRoot, 'fast');
+            console.log(`[check-web-split] fast split preset build (${opts.pkg} --fast)...`);
+            runWebBuild(opts.pkg, ['--fast'], fastDir);
+            const fast = verifySplitBuild(fastDir, {
+                expectNames: false,
+                requireLoader: true,
+                requireUnstampedLoader: true,
+                checkBudgets: false,
+            });
+            if (!fast.ok) throw new Error(`fast split preset check failed:\n- ${fast.errors.join('\n- ')}`);
+        }
+
         if (!opts.skipRegression) {
             console.log(`[check-web-split] 3/3 planted-regression self-check (${opts.pkg} --features planted-regression)...`);
             runWebBuild(opts.pkg, ['--names', '--features', 'planted-regression'], regDir);
@@ -642,6 +824,24 @@ function runCli() {
     }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+function resolveRealPath(filePath) {
+    const resolved = resolve(filePath);
+    try {
+        return realpathSync(resolved);
+    } catch {
+        return resolved;
+    }
+}
+
+function isMain(metaUrl) {
+    if (!process.argv[1]) return false;
+    const invoked = resolveRealPath(process.argv[1]);
+    const current = resolveRealPath(fileURLToPath(metaUrl));
+    return process.platform === 'win32'
+        ? invoked.toLowerCase() === current.toLowerCase()
+        : invoked === current;
+}
+
+if (isMain(import.meta.url)) {
     runCli();
 }

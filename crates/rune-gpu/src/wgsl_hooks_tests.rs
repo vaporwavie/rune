@@ -4,11 +4,12 @@
 
 use crate::wgsl_hooks::{
     HlslEmitRequest, HlslEmitResponse, HookShaderStage, MslEmitRequest, MslEmitResponse,
-    ParsedWgsl, SpvEmitRequest, SpvEmitResponse, WgslHookTable, install_wgsl_hooks,
+    ParsedWgsl, SpvEmitRequest, SpvEmitResponse, SpvStageEmitRequest, SpvStageEmitResponse,
+    WgslHookTable, install_wgsl_hooks,
 };
 use rune_wgsl::{
     HlslOptions, MslBindTarget, MslOptions, SpvOptions, ValidatedModule, WgslCapabilities,
-    WgslStage, compile_to_hlsl, compile_to_spv, msl, parse_and_validate_with_caps,
+    WgslStage, hlsl, msl, parse_and_validate_with_caps, spv,
 };
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -83,37 +84,74 @@ fn emit_msl_hook(parsed: &ParsedWgsl, req: &MslEmitRequest<'_>) -> Result<MslEmi
 }
 
 fn emit_hlsl_hook(req: &HlslEmitRequest<'_>) -> Result<HlslEmitResponse, String> {
-    let mut opts = HlslOptions {
+    let parse = |s| parse_and_validate_with_caps(s, WgslCapabilities::all()).map_err(|e| e.to_string());
+    let module = parse(req.source)?;
+    let vertex_outputs = match req.paired_vertex {
+        Some((vs, ep)) if vs == req.source => hlsl::vertex_output_signature(&module, ep),
+        Some((vs, ep)) => hlsl::vertex_output_signature(&parse(vs)?, ep),
+        None => None,
+    };
+    let opts = HlslOptions {
         entry_point: req.entry_point.map(str::to_owned),
         immediates_register: req.immediates_register,
         special_constants_register: req.special_constants_register,
-        ..Default::default()
+        vertex_outputs,
+        overrides: req.constants.iter().map(|&(k, v)| (k.to_owned(), v)).collect(),
+        resource_map: req.resource_map.iter().copied().collect(),
+        sampler_index_buffers: req.sampler_index_buffers.iter().copied().collect(),
     };
-    for &(k, v) in req.constants {
-        opts.overrides.insert(k.to_owned(), v);
-    }
-    for &(gb, sr) in req.resource_map {
-        opts.resource_map.insert(gb, sr);
-    }
-    for &(g, sr) in req.sampler_index_buffers {
-        opts.sampler_index_buffers.insert(g, sr);
-    }
-    compile_to_hlsl(req.source, &opts)
-        .map(|out| HlslEmitResponse { source: out.source })
-        .map_err(|e| e.to_string())
+    hlsl::emit_hlsl(&module, &opts).map(|out| HlslEmitResponse { source: out.source }).map_err(|e| e.to_string())
 }
 
 fn emit_spv_hook(req: &SpvEmitRequest<'_>) -> Result<SpvEmitResponse, String> {
+    let module = parse_and_validate_with_caps(req.source, WgslCapabilities::all())
+        .map_err(|e| e.to_string())?;
+    if !req.shader_f16 && module.enables_f16() {
+        return Err(
+            "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the device"
+                .to_owned(),
+        );
+    }
     let mut opts = SpvOptions {
         entry_point: req.entry_point.map(str::to_owned),
+        shader_f16: req.shader_f16,
         ..Default::default()
     };
     for &(k, v) in req.constants {
         opts.overrides.insert(k.to_owned(), v);
     }
-    compile_to_spv(req.source, &opts)
+    spv::emit_spv(&module, &opts)
         .map(|words| SpvEmitResponse { words })
         .map_err(|e| e.to_string())
+}
+
+fn parse_spv_hook(label: &str, source: &str, shader_f16: bool) -> Result<ParsedWgsl, String> {
+    let module = parse_and_validate_with_caps(source, WgslCapabilities::all())
+        .map_err(|e| if label.is_empty() { e.to_string() } else { format!("{label}: {e}") })?;
+    if !shader_f16 && module.enables_f16() {
+        return Err("shader uses `enable f16;`, which requires `Features::SHADER_F16` on the device".to_owned());
+    }
+    Ok(Box::new(module))
+}
+
+fn emit_spv_stage_hook(parsed: &ParsedWgsl, req: &SpvStageEmitRequest<'_>) -> Result<SpvStageEmitResponse, String> {
+    let m = parsed.downcast_ref::<ValidatedModule>().ok_or_else(|| "unexpected SPIR-V IR".to_owned())?;
+    if !req.shader_f16 && m.enables_f16() { return Err("shader requires SHADER_F16".to_owned()); }
+    let stage = match req.stage { HookShaderStage::Vertex => WgslStage::Vertex, HookShaderStage::Fragment => WgslStage::Fragment, HookShaderStage::Compute => WgslStage::Compute };
+    let entry_point = match req.entry_point {
+        Some(n) => match m.entry_points().iter().find(|e| e.name == n) {
+            Some(ep) if ep.stage == stage => n.to_owned(),
+            Some(ep) => return Err(format!("entry '{n}' is {:?}, expected {:?}", ep.stage, req.stage)),
+            None => return Err(format!("SPIR-V: entry point '{n}' not found")),
+        },
+        None => {
+            let mut eps = m.entry_points().iter().filter(|e| e.stage == stage);
+            match (eps.next(), eps.next()) { (Some(ep), None) => ep.name.clone(), _ => return Err(format!("no single {:?} entry point", req.stage)) }
+        }
+    };
+    let mut opts = SpvOptions { entry_point: Some(entry_point.clone()), shader_f16: req.shader_f16, ..Default::default() };
+    opts.overrides.extend(req.constants.iter().map(|&(k, v)| (k.to_owned(), v)));
+    Ok(SpvStageEmitResponse { words: spv::emit_spv(m, &opts).map_err(|e| format!("{entry_point}: {e}"))?, entry_point })
 }
 
 pub(crate) fn install_test_wgsl_hooks() -> bool {
@@ -122,6 +160,8 @@ pub(crate) fn install_test_wgsl_hooks() -> bool {
         emit_msl: emit_msl_hook,
         emit_hlsl: emit_hlsl_hook,
         emit_spv: emit_spv_hook,
+        parse_spv: parse_spv_hook,
+        emit_spv_stage: emit_spv_stage_hook,
     })
 }
 
@@ -159,6 +199,7 @@ fn runtime_hooks_register_idempotently() {
         immediates_register: None,
         special_constants_register: None,
         constants: &[],
+        paired_vertex: None,
     };
     assert!(!(table.emit_hlsl)(&hlsl_req).expect("hook emit_hlsl").source.is_empty());
 
@@ -166,6 +207,7 @@ fn runtime_hooks_register_idempotently() {
         source: DOUBLE_COMPUTE_SHADER,
         constants: &[],
         entry_point: None,
+        shader_f16: false,
     };
     let hook_spv = (table.emit_spv)(&spv_req).expect("hook emit_spv");
     assert_eq!(hook_spv.words[0], SPIRV_MAGIC);
@@ -187,12 +229,13 @@ fn vulkan_custom_hook_compiles_non_builtin_wgsl_with_overrides() {
         source: custom,
         constants: &[("SCALE", 2.0)],
         entry_point: None,
+        shader_f16: false,
     })
     .expect("custom WGSL must compile to SPIR-V");
     assert_eq!(resp.words.first().copied(), Some(SPIRV_MAGIC));
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn compile_to_hlsl_with_bindings_seeds_options() {
     use crate::dx12::shader::RootSignatureBindings;
@@ -221,6 +264,7 @@ fn fs() -> @location(0) vec4<f32> {
         immediates_register: bindings.immediates.map(|(sp, reg, _)| (sp, reg)),
         special_constants_register: bindings.special_constants,
         constants: &[("GAIN", 2.5)],
+        paired_vertex: None,
     };
     let out = (table.emit_hlsl)(&req).expect("emit_hlsl");
     assert!(out.source.contains("register(b3, space2)"), "HLSL:\n{}", out.source);
@@ -230,7 +274,7 @@ fn fs() -> @location(0) vec4<f32> {
     assert_eq!(&bytes[..4], b"DXBC");
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn dx12_warp_matrix_execution_matches_cpu_reference() {
     use crate::dx12::{
@@ -598,7 +642,7 @@ fn cs_main() {
         assert!((g - e).abs() < 1e-5, "arr slot {idx}: got {g}, expected {e}");
     }
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn dx12_warp_draw_first_vertex_and_first_instance_offsets() {
     use std::borrow::Cow;

@@ -76,6 +76,28 @@ impl Gpu {
         self.backend
     }
 
+    /// Folds a trailing `PRESENT` transition for a DX12 backbuffer onto `encoder` so
+    /// `SurfaceTexture::present` can call `Present1` without a second submission.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    #[doc(hidden)]
+    pub fn transition_for_dx12_present(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        texture: &rune_gpu::Texture,
+    ) {
+        if self.backend == rune_gpu::Backend::Dx12 {
+            encoder.transition_resources(
+                core::iter::empty(),
+                core::iter::once(rune_gpu::TextureTransition {
+                    texture,
+                    selector: None,
+                    state: rune_gpu::TextureUses::PRESENT,
+                }),
+            );
+        }
+    }
+
     /// Cached adapter PCI vendor ID for this device (avoids `adapter.get_info()` allocations).
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
@@ -92,6 +114,16 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn install_surface_error_policy(&self) {
         self.callbacks.install_surface_error_policy(&self.device);
+    }
+
+    /// Restores the headless uncaptured-error policy on a device created for surfaces (such as a
+    /// prewarmed or parked GPU adopted by `HeadlessGpu::try_new_with_policy`), clearing the
+    /// surface-error-policy flag so `Frame::restore_device_callbacks` does not reinstall the
+    /// surface logger and replacing the active logger callback when `should_log_uncaptured()` is
+    /// enabled. Repeat calls and devices with an attached `Terminal` latch are no-ops.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn install_headless_error_policy(&self) {
+        self.callbacks.install_headless_error_policy(&self.device, self.backend);
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

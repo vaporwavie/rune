@@ -175,6 +175,126 @@ fn strip_extent_and_bucket_reject_zero_nonfinite_and_overflow() {
     assert!(huge.strips.iter().flatten().all(|s| s.vis_rect.iter().all(|v| v.is_finite())));
 }
 
+#[test]
+fn packed_strip_uniform_stride_and_bytes_align_without_overlap() {
+    use crate::layer_blur::{MIN_UNIFORM_ALIGN, packed_uniform_stride, uniform_slot_offset};
+
+    let u_size = std::mem::size_of::<ScrollFadeBlurUniforms>() as u64;
+    assert_eq!(STRIP_UNIFORM_SLOTS, 2);
+    assert_eq!(u_size, 64);
+
+    for (min_align, want) in [
+        (0u32, 256u64),
+        (16, 256),
+        (256, 256),
+        (300, 512),
+        (512, 512),
+        (1024, 1024),
+        (u32::MAX, 1u64 << 32),
+    ] {
+        let stride = strip_uniform_stride(min_align);
+        assert_eq!(stride, want, "min_align={min_align}");
+        let Some(total) = stride.checked_mul(STRIP_UNIFORM_SLOTS as u64) else { panic!("uniform stride overflow"); };
+        let off0 = uniform_slot_offset(0, stride);
+        let off1 = uniform_slot_offset(1, stride);
+        assert_eq!(off0, 0);
+        assert_eq!(off1, stride);
+        assert_eq!(off1 % u64::from(MIN_UNIFORM_ALIGN), 0);
+        assert!(off0 + u_size <= off1);
+        assert!(off1 + u_size <= total);
+    }
+
+    for (size, min_align, want) in [
+        (48u64, 256u32, 256u64),
+        (80, 256, 256),
+        (257, 256, 512),
+        (300, 512, 512),
+        (513, 512, 1024),
+    ] {
+        assert_eq!(packed_uniform_stride(size, min_align), want);
+    }
+
+    let p1 = ScrollFadeBlurUniforms {
+        edge_dir: [1.0, 2.0, 3.0, 4.0],
+        curve_origin: [5.0, 6.0, 7.0, 8.0],
+        valid_bounds: [9.0, 10.0, 11.0, 12.0],
+        pass_axis: [13.0, 14.0, 15.0, 16.0],
+    };
+    let p2 = ScrollFadeBlurUniforms {
+        edge_dir: [21.0, 22.0, 23.0, 24.0],
+        curve_origin: [25.0, 26.0, 27.0, 28.0],
+        valid_bounds: [29.0, 30.0, 31.0, 32.0],
+        pass_axis: [33.0, 34.0, 35.0, 36.0],
+    };
+    let packed = pack_strip_uniforms(&p1, &p2);
+    assert_eq!(packed.len(), PACKED_STRIP_UNIFORM_BYTES);
+    assert_eq!(&packed[..64], bytemuck::bytes_of(&p1));
+    assert!(packed[64..256].iter().all(|&b| b == 0));
+    assert_eq!(&packed[256..320], bytemuck::bytes_of(&p2));
+}
+
+#[test]
+fn quad_slot_pool_grows_defers_busy_slots_invalidates_and_resets() {
+    use std::sync::Arc;
+    use super::super::descriptor::{DescriptorCommit, DescriptorCtx, DescriptorSlot, QUAD_BYTES};
+    use super::super::encode::TargetEncodeSync;
+
+    let counts = |p: &QuadSlotPool| (p.capacity(), p.free.len(), p.pending.len());
+    let mut pool = QuadSlotPool::default();
+    assert_eq!(counts(&pool), (0, 0, 0));
+
+    for i in 0..INITIAL_QUAD_SLAB_CAP {
+        assert_eq!(pool.alloc(), Some(i));
+        assert_eq!(quad_slot_offset(i), (i as u64) * (QUAD_BYTES as u64));
+    }
+    assert_eq!(counts(&pool), (INITIAL_QUAD_SLAB_CAP, 0, 0));
+
+    let idle = Arc::new(TargetEncodeSync::default());
+    pool.release(5, &idle, false);
+    assert_eq!(counts(&pool), (INITIAL_QUAD_SLAB_CAP, 1, 0));
+    assert_eq!(pool.alloc(), Some(5));
+    assert_eq!(counts(&pool), (INITIAL_QUAD_SLAB_CAP, 0, 0));
+
+    let busy_reader = Arc::new(TargetEncodeSync::default());
+    busy_reader.on_read();
+    pool.release(3, &busy_reader, false);
+    pool.reclaim();
+    assert_eq!(counts(&pool), (INITIAL_QUAD_SLAB_CAP, 0, 1));
+    // Must not reuse the reader-busy slot; grows power-of-two instead.
+    assert_eq!(pool.alloc(), Some(INITIAL_QUAD_SLAB_CAP));
+    assert_eq!(counts(&pool), (INITIAL_QUAD_SLAB_CAP * 2, 0, 1));
+
+    let busy_writer = Arc::new(TargetEncodeSync::default());
+    busy_writer.on_record(1);
+    pool.release(4, &busy_writer, false);
+    assert_eq!(counts(&pool), (INITIAL_QUAD_SLAB_CAP * 2, 0, 2));
+    pool.on_buffer_replaced();
+    assert_eq!(counts(&pool), (INITIAL_QUAD_SLAB_CAP * 2, 2, 0));
+    assert_eq!(pool.alloc(), Some(4));
+    assert_eq!(pool.alloc(), Some(3));
+
+    pool.release(7, &busy_reader, true);
+    assert_eq!(counts(&pool), (INITIAL_QUAD_SLAB_CAP * 2, 1, 0));
+
+    pool.reset();
+    assert_eq!(counts(&pool), (0, 0, 0));
+    assert_eq!(pool.alloc(), Some(0));
+    assert_eq!(counts(&pool), (INITIAL_QUAD_SLAB_CAP, 0, 0));
+
+    // Confirming a quad slot then replacing the descriptor on slab reallocation forces re-upload.
+    let ctx = DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: false };
+    let mut commit = DescriptorCommit::default();
+    let bytes = [0xABu8; QUAD_BYTES];
+    let mut slot = DescriptorSlot::<QUAD_BYTES>::new();
+    assert!(slot.needs_upload(&bytes, ctx, &mut commit));
+    assert!(commit.confirm_pending());
+    assert!(slot.is_confirmed_for(ctx));
+    assert!(!slot.needs_upload(&bytes, ctx, &mut commit));
+    slot = DescriptorSlot::new();
+    assert!(!slot.is_confirmed_for(ctx));
+    assert!(slot.needs_upload(&bytes, ctx, &mut commit));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct LiveHostHooks;
 
@@ -477,6 +597,7 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
         globals: &key.globals,
         proj_buffer: key.proj_buffer.as_ref(),
         sampler: &key.sampler,
+        mip_sampler: key.mip_sampler.as_ref(),
         layout: &key.layout,
     };
     assert!(key.matches(&base));
@@ -488,6 +609,7 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
     assert!(!key.matches(&ChildCompositeSpec { globals: &*other_buf, ..base }));
     assert!(!key.matches(&ChildCompositeSpec { proj_buffer: Some(&*other_buf), ..base }));
     assert!(!key.matches(&ChildCompositeSpec { sampler: &other_sampler, ..base }));
+    assert!(!key.matches(&ChildCompositeSpec { mip_sampler: Some(&other_sampler), ..base }));
     assert!(!key.matches(&ChildCompositeSpec { layout: &other_layout, ..base }));
 
     // Scrolling the child out of the strip evicts its cached entry immediately.
@@ -498,6 +620,100 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
     // Zero-size viewport downgrades active strips cleanly without allocating.
     renderer.prepare_layers(&device, &queue, &instances1, (0, 0));
     assert!(!renderer.layers_fx().scroll_fade_blur.has_targets());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn child_bind_group_selects_full_mips_when_valid_and_rebuilds_on_mip_sampler_change() {
+    use std::sync::atomic::Ordering;
+
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    crate::layers::register_layer_effects();
+    let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let vp = (128u32, 128u32);
+    let (draw, begin) = make_top_sfb([0.0, 0.0, 128.0, 128.0], 32.0);
+    let instances = vec![
+        begin,
+        crate::Instance::begin_layer(
+            [8.0, 4.0, 100.0, 36.0],
+            [8.0, 4.0, 108.0, 40.0],
+            crate::LayerSpec { opacity: 0.5, ..Default::default() },
+        ),
+        make_rect([8.0, 4.0, 100.0, 36.0], [1.0, 0.0, 0.0, 1.0]),
+        crate::Instance::end_layer(),
+        crate::Instance::end_layer(),
+    ];
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw));
+    renderer.prepare_layers(&device, &queue, &instances, vp);
+    let child_idx = top_strip(&renderer).child_composites[0].child_idx;
+    {
+        let entry = &top_strip(&renderer).child_composites[0];
+        let tc = renderer.layers_fx().targets[child_idx].as_ref().expect("child");
+        assert!(entry.bind_group_mip0.is_none());
+        assert!(entry.key.mip_sampler.is_none());
+        assert_eq!(entry.bind_group_for(tc), &entry.bind_group);
+    }
+
+    let fmt = renderer.layer_format();
+    let mip_tex = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("test multi-mip child tex"),
+        size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 4,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: fmt,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::TEXTURE_BINDING
+            | rune_gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    }));
+    let mip_sampler_a = device.create_sampler(&rune_gpu::SamplerDescriptor::default());
+    let mip_sampler_b = device.create_sampler(&rune_gpu::SamplerDescriptor::default());
+    {
+        let fx = renderer.layers_fx_mut();
+        fx.mip_sampler = Some(mip_sampler_a.clone());
+        let tc = fx.targets[child_idx].as_mut().expect("child");
+        tc.texture = mip_tex;
+        *tc.mips_valid.get_mut() = false;
+    }
+    renderer.rebind_scroll_fade_blur_composites(&device);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 2);
+    let (full_a, mip0_a) = {
+        let entry = &top_strip(&renderer).child_composites[0];
+        let tc = renderer.layers_fx().targets[child_idx].as_ref().expect("child");
+        let mip0 = entry.bind_group_mip0.as_ref().expect("multi-mip fallback").clone();
+        assert_ne!(entry.bind_group, mip0);
+        assert_eq!(entry.key.mip_sampler.as_ref(), Some(&mip_sampler_a));
+        assert_eq!(entry.bind_group_for(tc), &mip0);
+        tc.mips_valid.store(true, Ordering::Release);
+        assert_eq!(entry.bind_group_for(tc), &entry.bind_group);
+        (entry.bind_group.clone(), mip0)
+    };
+
+    // Steady-state rebind stays cached while continuing to serve the full-mip bind group;
+    // dropping `mips_valid` back to `false` switches immediately to mip 0.
+    renderer.rebind_scroll_fade_blur_composites(&device);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 2);
+    {
+        let entry = &top_strip(&renderer).child_composites[0];
+        let tc = renderer.layers_fx().targets[child_idx].as_ref().expect("child");
+        assert_eq!(entry.bind_group_for(tc), &full_a);
+        tc.mips_valid.store(false, Ordering::Release);
+        assert_eq!(entry.bind_group_for(tc), &mip0_a);
+    }
+
+    // Replacing `fx.mip_sampler` invalidates the key and rebuilds the bind-group pair.
+    renderer.layers_fx_mut().mip_sampler = Some(mip_sampler_b.clone());
+    renderer.rebind_scroll_fade_blur_composites(&device);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 3);
+    let entry = &top_strip(&renderer).child_composites[0];
+    let tc = renderer.layers_fx().targets[child_idx].as_ref().expect("child");
+    assert_ne!(entry.bind_group, full_a);
+    assert_eq!(entry.key.mip_sampler.as_ref(), Some(&mip_sampler_b));
+    tc.mips_valid.store(true, Ordering::Release);
+    assert_eq!(entry.bind_group_for(tc), &entry.bind_group);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -589,7 +805,8 @@ fn cached_strip_read_tracks_reader_and_blocks_reuse_until_submit() {
     let cached_id = top_strip(&renderer).src.identity;
     let cached_sync = std::sync::Arc::clone(&top_strip(&renderer).src.encode_sync);
     let cached_tmp = top_strip(&renderer).tmp.clone_handle();
-    let cached_quad = top_strip(&renderer).quad.clone_handle();
+    let cached_quad_slot = top_strip(&renderer).quad_slot;
+    assert!(renderer.layers_fx().scroll_fade_blur.quad_slice(cached_quad_slot).is_some());
     assert!(!cached_sync.has_unsubmitted_readers());
 
     // Frame 2 hits the cached strip and records a reader on the unsubmitted encoder.
@@ -606,7 +823,7 @@ fn cached_strip_read_tracks_reader_and_blocks_reuse_until_submit() {
     assert!(!top_strip(&renderer).skip_render);
     assert_ne!(top_strip(&renderer).src.identity, cached_id);
     assert_ne!(top_strip(&renderer).tmp.as_ref(), &cached_tmp);
-    assert_ne!(top_strip(&renderer).quad.as_ref(), &cached_quad);
+    assert_ne!(top_strip(&renderer).quad_slot, cached_quad_slot);
 
     // Dropping `reader_enc` unsubmitted clears `has_unsubmitted_readers()` cleanly.
     drop(reader_enc);
@@ -680,4 +897,93 @@ fn fractional_clip_edge_shift_changes_valid_bounds_and_misses_strip_cache() {
     renderer.next_instances(3, None, &instances_b);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances_b, vp);
     assert!(!top_strip(&renderer).skip_render);
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn borrowed_draw_range_blocks_strip_reuse_and_rotates_quad_slab() {
+    use std::sync::atomic::Ordering;
+
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    crate::layers::register_layer_effects();
+    let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let mut atlas = rune_text::Atlas::new();
+    let vp = (128u32, 128u32);
+    let (draw, begin) = make_top_sfb([0.0, 0.0, 128.0, 128.0], 24.0);
+    let mut instances = vec![begin, make_rect([4.0, 4.0, 120.0, 120.0], [1.0, 0.0, 0.0, 1.0]), crate::Instance::end_layer()];
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("borrowed sfb target"),
+        size: rune_gpu::Extent3d { width: vp.0, height: vp.1, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
+        format: crate::OFFSCREEN_FORMAT, view_formats: &[],
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::TEXTURE_BINDING,
+    });
+    let view = target.create_view(&Default::default());
+    let poll = || { if device.poll(rune_gpu::PollType::wait_indefinitely()).is_err() { panic!("poll failed"); } };
+    let slab_handle = |r: &crate::Renderer| {
+        let Some(s) = r.layers_fx().scroll_fade_blur.quad_slab.as_ref() else { panic!("quad_slab allocated"); };
+        s.clone_handle()
+    };
+
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw));
+    renderer.next_instances(1, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    let mut enc_a = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc_a);
+    renderer.submit(&queue, enc_a); poll();
+    renderer.next_instances(2, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert!(top_strip(&renderer).skip_render);
+    let (cached_id, cached_slot, cached_slab) = (top_strip(&renderer).src.identity, top_strip(&renderer).quad_slot, slab_handle(&renderer));
+
+    // Tracked encode_layers + draw leaves `borrowed_read` clear and keeps `quad_slab` intact.
+    let mut enc_t = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc_t);
+    renderer.draw(&mut enc_t, &view, [0.0; 4]);
+    assert!(!top_strip(&renderer).borrowed_read.load(Ordering::Acquire) && !renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
+    renderer.submit(&queue, enc_t); poll();
+    renderer.prepare_layers(&device, &queue, &instances, vp);
+    assert_eq!((slab_handle(&renderer), top_strip(&renderer).quad_slot), (cached_slab.clone(), cached_slot));
+
+    // Caller-owned `draw_range` on held encoder B (no `encode_layers`) latches `borrowed_read`.
+    let mut enc_b = device.create_command_encoder(&Default::default());
+    {
+        let mut rpass = enc_b.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: Some("borrowed sfb composite"),
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &view, depth_slice: None, resolve_target: None,
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        renderer.draw_range(&mut rpass, crate::OFFSCREEN_FORMAT, 0..instances.len() as u32);
+    }
+    assert!(top_strip(&renderer).borrowed_read.load(Ordering::Acquire) && renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
+    instances[1].fill = [0.0, 1.0, 0.0, 1.0];
+    renderer.next_instances(3, None, &instances); renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_ne!(top_strip(&renderer).src.identity, cached_id);
+    assert_ne!(top_strip(&renderer).quad_slot, cached_slot);
+    assert_ne!(slab_handle(&renderer), cached_slab);
+    assert!(!renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
+    instances[1].fill = [0.0, 0.0, 1.0, 1.0];
+    renderer.next_instances(4, None, &instances); renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_ne!(slab_handle(&renderer), cached_slab);
+    renderer.submit(&queue, enc_b); poll();
+
+    // Two tracked encoders: A encodes, B composites via `draw_target_range_with`, A submits;
+    // next prepare rotates away from B's strip, slot, and `quad_slab` while B stays unsubmitted.
+    renderer.next_instances(5, None, &instances); renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    let (id_t, slot_t, slab_t) = (top_strip(&renderer).src.identity, top_strip(&renderer).quad_slot, slab_handle(&renderer));
+    let (mut enc_ta, mut enc_tb) = (device.create_command_encoder(&Default::default()), device.create_command_encoder(&Default::default()));
+    renderer.encode_layers(&mut enc_ta);
+    renderer.draw_target_range_with(&mut enc_tb, &view, crate::OFFSCREEN_FORMAT, rune_gpu::LoadOp::Load, 0..instances.len() as u32, &mut |_, _| {});
+    renderer.submit(&queue, enc_ta); poll();
+    assert!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire) > 0);
+    instances[1].fill = [1.0, 1.0, 0.0, 1.0];
+    renderer.next_instances(6, None, &instances); renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_ne!(top_strip(&renderer).src.identity, id_t);
+    assert_ne!(top_strip(&renderer).quad_slot, slot_t);
+    assert_ne!(slab_handle(&renderer), slab_t);
+    renderer.submit(&queue, enc_tb); poll();
 }

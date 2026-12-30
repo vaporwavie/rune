@@ -8,12 +8,16 @@ use super::*;
 
 #[cfg(test)]
 mod group_first_tests;
+#[cfg(test)]
+mod overflow_rebreak_tests;
 pub(crate) mod hints;
 #[cfg(test)]
 mod row_bound_tests;
 #[cfg(test)]
 mod same_rev_diff_tests;
+mod code_runs;
 mod settled;
+pub(super) use code_runs::CodeRunCursor;
 pub(super) use hints::*;
 use settled::settled_paragraph_bounds;
 
@@ -178,6 +182,8 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                 && r.ascii.shape_plan.as_ref().is_some_and(|sp| sp.has_kern && sp.letter_spacing == 0.0 && sp.word_spacing == 0.0)
                 && r.fixed_wrap.is_some_and(|fw| fw.proportional && !fw.wrap_anywhere && r.max_width.is_some_and(|w| w.to_bits() == fw.max_width.to_bits()))
         });
+    let overflow_first_ok = !is_narrow && group_plan.is_none()
+        && runs.as_ref().is_some_and(|r| lazy::WrapCacheLookup::can_overflow_first(r.edit, r.ascii, r.fixed_wrap, r.max_width));
     let mut row_bound = (z.saturating_sub(a) >= lazy::ROW_BOUND_MIN_SCAN_BYTES
         && allow_bounded && !require_exact_width && !is_narrow && wrap_lookup.is_none()
         && !spec.redacted && !spec.by_line && layout_spans.is_empty() && spec.spans.is_empty() && spec.span_styles.is_empty())
@@ -204,6 +210,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
     } else {
         0
     };
+    let mut code_runs = CodeRunCursor::new(spec.blocks);
     let mut start = a;
     for j in 0.. {
         let (raw, known) = match &cache {
@@ -222,20 +229,27 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
         if let Some(r) = runs.as_ref() {
             // A measure of the narrowest width is never shown: none of its lines needs shaping.
             let near = r.edit && !(!spec.wrap_anywhere && r.ascii.narrow(r.max_width)) && (j < r.eager.0 || j + r.eager.1 >= lines);
-            let has_span = if layout_spans.is_empty() {
-                false
+            let (has_span, has_cell_span) = if layout_spans.is_empty() {
+                (false, false)
             } else if disjoint_spans {
                 while span_cursor < layout_spans.len() && (layout_spans[span_cursor].end as usize) <= a {
                     span_cursor += 1;
                 }
-                layout_spans.get(span_cursor).is_some_and(|s| (s.start as usize) < b && a < s.end as usize)
+                let (mut blocked, mut cell, mut ci) = (false, false, span_cursor);
+                while let Some(s) = layout_spans.get(ci) && (s.start as usize) < b {
+                    if a < s.end as usize {
+                        if r.ascii.span_keeps_cells(s) { cell = true; } else { blocked = true; break; }
+                    }
+                    ci += 1;
+                }
+                (blocked, cell)
             } else {
-                layout_spans.iter().any(|s| (s.start as usize) < b && a < s.end as usize)
+                (layout_spans.iter().any(|s| (s.start as usize) < b && a < s.end as usize), false)
             };
             let floor = run.filter(|g| !g.7).map_or(0.0, |g| g.3[0]);
             let printable = known.map(|f| f & PRINTABLE != 0);
             let tab_ok = known.map(|f| f & (PRINTABLE | TAB_ASCII) != 0);
-            let cached_row = if !near && !has_span && !is_narrow && words.len() >= lazy::GROUP_MIN_BYTES
+            let cached_row = if !near && !has_span && !has_cell_span && !is_narrow && words.len() >= lazy::GROUP_MIN_BYTES
                 && forced.unwrap_or(last_flow) == Flow::Ltr
                 && let Some(fw) = r.fixed_wrap
                 && let Some(wl) = wrap_lookup.as_mut()
@@ -251,13 +265,13 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
             let mut row_cached = cached_row.is_some();
             let mut groups_failed = false;
             let active_pairs = if allow_pairs { r.pairs } else { None };
-            let fits = if near || has_span || words.is_empty() || (spec.by_line && flow == Flow::Rtl) {
+            let fits = if near || has_span || words.is_empty() || (spec.by_line && flow == Flow::Rtl) || (has_cell_span && flow != Flow::Ltr) {
                 None
             } else if let Some((vlines, widths, _)) = cached_row {
                 Some(grouped_row_fits(r.ascii, words.len(), floor, r.max_width, vlines, widths, line_h))
             } else if is_narrow {
                 (printable != Some(false) && spec.hanging_indent.is_none()).then(|| r.ascii.narrowest(words, floor)).flatten().map(|(h, w)| (h, [w, w], 1u32, false))
-            } else if group_first_ok && printable != Some(false) && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
+            } else if !has_cell_span && group_first_ok && printable != Some(false) && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                 && let Some(fw) = r.fixed_wrap
                 && let Some(plan) = group_plan
                 && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)
@@ -292,8 +306,14 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                 && lazy::AsciiRowBound::try_skip_slot(&mut row_bound, words.as_bytes(), g.3, r.max_width)
             {
                 Some((r.ascii.height, [g.3[0], g.3[0]], 1u32, false))
-            } else if printable != Some(false) && let Some((h, w)) = if require_exact_width { r.ascii.one_line_with_pairs_exact(words, r.max_width, floor, printable == Some(true), active_pairs) } else { r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) } {
-                if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
+            } else if !has_cell_span && overflow_first_ok && printable != Some(false) && flow == Flow::Ltr
+                && let Some(fw) = r.fixed_wrap
+                && let Some((res, staged)) = lazy::WrapCacheLookup::measure_overflow_for_keying(fw, r.ascii, words.as_bytes(), floor, active_pairs)
+            {
+                if let (Some(m), Some(ws)) = (staged, wrap_stage.as_deref_mut()) { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
+                Some(res)
+            } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs_dir(words, r.max_width, floor, printable == Some(true), active_pairs, require_exact_width, flow == Flow::Ltr) {
+                if !has_cell_span && !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
                     && !fw.wrap_anywhere
                     && let Some(plan) = group_plan
@@ -305,7 +325,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                     row_cached = true;
                 }
                 Some((h, [w, w], 1u32, false))
-            } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
+            } else if !has_cell_span && flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
                 && let Some((m, has_g, exact)) = fw.measure_for_keying(r.ascii, words, tab_ok == Some(true), allow_bounded, require_exact_width, active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
             {
                 has_tab = m.has_tab;
@@ -314,7 +334,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                     else { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
                 }
                 Some((m.height, m.widths, m.lines, true))
-            } else if forced != Some(Flow::Rtl) && !words.is_ascii()
+            } else if !has_cell_span && forced != Some(Flow::Rtl) && !words.is_ascii()
                 && let Some(m) = lazy::measure_latin1_row(r.ascii, words, r.max_width, r.fixed_wrap)
             {
                 flow = Flow::Ltr;
@@ -346,7 +366,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
         let mut h = hash::KeyHasher::default();
         (words, style_key, flow == Flow::Rtl, blk).hash(&mut h);
         if blk == Block::Code && !spec.code_block.is_default() {
-            let digits = if spec.code_block.line_numbers { crate::code_run_digits(spec.blocks, k) } else { 0 };
+            let digits = if spec.code_block.line_numbers { code_runs.digits_at(k) } else { 0 };
             (spec.code_block.pad_x_bits(), spec.code_block.line_numbers, digits).hash(&mut h);
         }
         hash_layout_spans(layout_spans, a, b, &isolates, disjoint_spans, &mut h);
@@ -454,50 +474,28 @@ pub(super) fn plain_paragraph_key(
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reuse_bounds(
-    prev: &ParagraphLayout,
-    content: &str,
-    hint: Option<EditHint>,
-    lazy_content: Option<&lazy::LazyContent>,
-    rebreak_any: bool,
-    incoming_shape_key: Option<u64>,
-    layout_spans: &[Span],
-    layout_disjoint: bool,
-    style_key: u64,
-    forced: Option<Flow>,
-    start_flow: Flow,
-    last: &mut Option<([usize; 4], usize, usize)>,
+    prev: &ParagraphLayout, content: &str, hint: Option<EditHint>, lazy_content: Option<&lazy::LazyContent>,
+    rebreak_any: bool, incoming_shape_key: Option<u64>, layout_spans: &[Span], layout_disjoint: bool,
+    style_key: u64, forced: Option<Flow>, start_flow: Flow, last: &mut Option<([usize; 4], usize, usize)>,
 ) -> Option<ReuseBounds> {
     let valid_hint = validate_hint(hint, content, incoming_shape_key);
-    reuse_bounds_validated(
-        prev,
-        content,
-        hint.is_some(),
-        valid_hint,
-        lazy_content,
-        rebreak_any,
-        layout_spans,
-        layout_disjoint,
-        style_key,
-        forced,
-        start_flow,
-        last,
-    )
+    reuse_bounds_validated(prev, content, hint.is_some(), valid_hint, lazy_content, rebreak_any, layout_spans, layout_disjoint, style_key, forced, start_flow, last)
+}
+
+fn preedit_base_bounds(preedit: Option<DisplaySplice>, len: usize) -> Option<(usize, usize, usize)> {
+    let Some(p) = preedit else { return Some((len, len, len)); };
+    let (at, removed, inserted) = (p.at as usize, p.removed as usize, p.inserted as usize);
+    let after_inserted = at.checked_add(inserted)?;
+    let base_len = len.checked_sub(inserted)?.checked_add(removed)?;
+    if after_inserted > len || at.checked_add(removed)? > base_len { return None; }
+    Some((base_len, at, len - after_inserted))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reuse_bounds_validated(
-    prev: &ParagraphLayout,
-    content: &str,
-    hint_present: bool,
-    valid_hint: Option<(EditHint, bool)>,
-    lazy_content: Option<&lazy::LazyContent>,
-    rebreak_any: bool,
-    layout_spans: &[Span],
-    layout_disjoint: bool,
-    style_key: u64,
-    forced: Option<Flow>,
-    start_flow: Flow,
-    last: &mut Option<([usize; 4], usize, usize)>,
+    prev: &ParagraphLayout, content: &str, hint_present: bool, valid_hint: Option<(EditHint, bool)>,
+    lazy_content: Option<&lazy::LazyContent>, rebreak_any: bool, layout_spans: &[Span], layout_disjoint: bool,
+    style_key: u64, forced: Option<Flow>, start_flow: Flow, last: &mut Option<([usize; 4], usize, usize)>,
 ) -> Option<ReuseBounds> {
     let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow && k.forced == forced)?;
     let old_len = keyed.doc_len;
@@ -511,60 +509,18 @@ pub(super) fn reuse_bounds_validated(
     });
 
     let hint_diff = verified_hint.and_then(|(prev_rev, h, certified)| -> Option<(usize, usize, bool)> {
-        if h.rev == prev_rev
-            && keyed.text_hash == h.text_hash
-            && keyed.preedit == h.preedit
-            && old_len == new_len
-        {
+        if h.rev == prev_rev && keyed.text_hash == h.text_hash && keyed.preedit == h.preedit && old_len == new_len {
             return Some((old_len, old_len, certified));
         }
-        let (prev_base_len, pre_p1, suf_p1) = match keyed.preedit {
-            None => (old_len, old_len, old_len),
-            Some(p1) => {
-                let (at, removed, inserted) = (p1.at as usize, p1.removed as usize, p1.inserted as usize);
-                let after_inserted = at.checked_add(inserted)?;
-                if after_inserted > old_len {
-                    return None;
-                }
-                let base_len = old_len.checked_sub(inserted)?.checked_add(removed)?;
-                if at.checked_add(removed)? > base_len {
-                    return None;
-                }
-                (base_len, at, old_len - after_inserted)
-            }
-        };
-        let (curr_base_len, pre_p2, suf_p2) = match h.preedit {
-            None => (new_len, new_len, new_len),
-            Some(p2) => {
-                let (at, removed, inserted) = (p2.at as usize, p2.removed as usize, p2.inserted as usize);
-                let after_inserted = at.checked_add(inserted)?;
-                if after_inserted > new_len {
-                    return None;
-                }
-                let base_len = new_len.checked_sub(inserted)?.checked_add(removed)?;
-                if at.checked_add(removed)? > base_len {
-                    return None;
-                }
-                (base_len, at, new_len - after_inserted)
-            }
-        };
-        let (pre_ed, suf_ed) = if h.rev == prev_rev
-            && keyed.text_hash == h.text_hash
-            && prev_base_len == curr_base_len
-        {
+        let (prev_base_len, pre_p1, suf_p1) = preedit_base_bounds(keyed.preedit, old_len)?;
+        let (curr_base_len, pre_p2, suf_p2) = preedit_base_bounds(h.preedit, new_len)?;
+        let (pre_ed, suf_ed) = if h.rev == prev_rev && keyed.text_hash == h.text_hash && prev_base_len == curr_base_len {
             (prev_base_len, prev_base_len)
         } else {
             super::splice::verified_edit_bounds(prev_rev, keyed.text_hash, prev_base_len, h, curr_base_len, content)?
         };
-        let pre = pre_p1.min(pre_ed).min(pre_p2);
-        let suf = suf_p1.min(suf_ed).min(suf_p2);
-        if pre > old_len
-            || pre > new_len
-            || suf > old_len
-            || suf > new_len
-            || !content.is_char_boundary(pre)
-            || !content.is_char_boundary(new_len - suf)
-        {
+        let (pre, suf) = (pre_p1.min(pre_ed).min(pre_p2), suf_p1.min(suf_ed).min(suf_p2));
+        if pre > old_len || pre > new_len || suf > old_len || suf > new_len || !content.is_char_boundary(pre) || !content.is_char_boundary(new_len - suf) {
             return None;
         }
         Some((pre, suf, certified))
@@ -590,16 +546,7 @@ pub(super) fn reuse_bounds_validated(
         (p, s, false)
     } else if can_diff_lazy
         && prev.lazy.is_none()
-        && let Some((p, s)) = settled_paragraph_bounds(
-            prev,
-            old_len,
-            content,
-            layout_spans,
-            layout_disjoint,
-            style_key,
-            forced,
-            start_flow,
-        )
+        && let Some((p, s)) = settled_paragraph_bounds(prev, old_len, content, layout_spans, layout_disjoint, style_key, forced, start_flow)
     {
         (p, s, false)
     } else if rebreak_any
@@ -614,16 +561,7 @@ pub(super) fn reuse_bounds_validated(
         return None;
     };
 
-    let (mut prefix, suffix, spans_eq) = bound_by_spans(
-        old_spans,
-        keyed.disjoint_spans,
-        old_len,
-        layout_spans,
-        layout_disjoint,
-        new_len,
-        raw_prefix,
-        raw_suffix,
-    );
+    let (mut prefix, suffix, spans_eq) = bound_by_spans(old_spans, keyed.disjoint_spans, old_len, layout_spans, layout_disjoint, new_len, raw_prefix, raw_suffix);
     let ps = &prev.paragraphs;
     let verify_lazy = |pre: usize, suf_start: usize| {
         lazy_content.or_else(|| prev.lazy.as_deref().map(|l| &l.content)).is_none_or(|lo| {
@@ -640,21 +578,13 @@ pub(super) fn reuse_bounds_validated(
         && (ps.is_empty() || prev.paragraph(ps.len() - 1)?.end_byte() == new_len)
     {
         return verify_lazy(old_len, old_len).then(|| ReuseBounds {
-            head_len: ps.len(),
-            tail_start: ps.len(),
-            byte_delta: 0,
-            entering: ps.last().map_or(start_flow, Paragraph::flow),
-            certified,
-            edit_old: (old_len, old_len),
+            head_len: ps.len(), tail_start: ps.len(), byte_delta: 0,
+            entering: ps.last().map_or(start_flow, Paragraph::flow), certified, edit_old: (old_len, old_len),
         });
     }
     let mut suffix = suffix.min(old_len.min(new_len) - prefix);
-    while prefix > 0 && !content.is_char_boundary(prefix) {
-        prefix -= 1;
-    }
-    while suffix > 0 && !content.is_char_boundary(new_len - suffix) {
-        suffix -= 1;
-    }
+    while prefix > 0 && !content.is_char_boundary(prefix) { prefix -= 1; }
+    while suffix > 0 && !content.is_char_boundary(new_len - suffix) { suffix -= 1; }
     // Before the edit: paragraph `i` ends before `prefix` iff its following line starts at `<= prefix`.
     let h = prev.partition_point_start_byte_le(prefix).saturating_sub(1);
     let t = prev.partition_point_start_byte_le(old_len - suffix);
@@ -662,50 +592,25 @@ pub(super) fn reuse_bounds_validated(
     let at = if h > 0 {
         let prev_end = prev.paragraph(h - 1)?.end_byte();
         let next_start = prev.paragraph_start_byte(h).unwrap_or(old_len + 1);
-        if prev_end >= new_len
-            || next_start > new_len
-            || !content.is_char_boundary(prev_end)
-            || !content.is_char_boundary(next_start)
-            || next_line_start(new_bytes, prev_end) != next_start
-        {
+        if prev_end >= new_len || next_start > new_len || !content.is_char_boundary(prev_end) || !content.is_char_boundary(next_start) || next_line_start(new_bytes, prev_end) != next_start {
             return None;
         }
         next_start
-    } else {
-        0
-    };
+    } else { 0 };
     let dirty_end = if t < ps.len() {
         let tp = prev.paragraph(t)?;
         let t_new = usize::try_from(isize::try_from(tp.start_byte()).ok()?.checked_add(byte_delta)?).ok()?;
         let t_end_new = usize::try_from(isize::try_from(tp.end_byte()).ok()?.checked_add(byte_delta)?).ok()?;
-        if t_new < 1
-            || t_new > new_len
-            || t_end_new > new_len
-            || new_bytes[t_new - 1] != b'\n'
-            || !content.is_char_boundary(t_new)
-            || !content.is_char_boundary(t_end_new)
-        {
+        if t_new < 1 || t_new > new_len || t_end_new > new_len || new_bytes[t_new - 1] != b'\n' || !content.is_char_boundary(t_new) || !content.is_char_boundary(t_end_new) {
             return None;
         }
         let sep = if t_new >= 2 && new_bytes.get(t_new - 2) == Some(&b'\r') { 2 } else { 1 };
         t_new.checked_sub(sep)?
-    } else {
-        new_len
-    };
-    if dirty_end < at || !content.is_char_boundary(at) || !content.is_char_boundary(dirty_end) {
+    } else { new_len };
+    if dirty_end < at || !content.is_char_boundary(at) || !content.is_char_boundary(dirty_end) || !verify_lazy(prefix, old_len - suffix) {
         return None;
     }
-    if !verify_lazy(prefix, old_len - suffix) {
-        return None;
-    }
-    Some(ReuseBounds {
-        head_len: h,
-        tail_start: t,
-        byte_delta,
-        entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow()),
-        certified,
-        edit_old: (prefix, old_len - suffix),
-    })
+    Some(ReuseBounds { head_len: h, tail_start: t, byte_delta, entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow()), certified, edit_old: (prefix, old_len - suffix) })
 }
 
 /// Narrows `prefix` and `suffix` so every paragraph strictly inside `..prefix` or

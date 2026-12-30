@@ -43,6 +43,7 @@ pub mod linux;
 pub mod lock;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos;
+mod mapped;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface", test))]
 mod metal;
 #[cfg(test)]
@@ -114,7 +115,7 @@ pub use hdr::{
 #[doc(hidden)]
 pub use pipeline::Building;
 #[doc(hidden)]
-pub use pipeline::ImportedToken;
+pub use pipeline::{ImportedToken, SurfaceFrameOverride, SurfaceOverrideFn};
 pub use pipeline::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
     ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,
@@ -123,6 +124,7 @@ pub use pipeline::{
 pub use reference::{gamut_to_linear_srgb, matrix_kr_kb};
 pub use reference::{linear, nv12_reference, p010_reference, synthetic};
 pub(crate) use release::replace as replace_release;
+pub use rune_core::hosted_surface::{NativeSurfaceId, SampledSurfaceFrame};
 pub use rune_image::ColorGamut;
 #[doc(hidden)]
 pub use rune_image::place;
@@ -135,8 +137,10 @@ pub use types::Frame;
 pub(crate) use types::WebVideoFrame;
 pub use types::{
     ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, PlaneRecycler,
-    Transfer,
+    StridedByteFrame, SurfaceImportPath, Transfer,
 };
+pub(crate) use mapped::BytePlanesRef;
+pub use mapped::{MappedByteFrame, MappedBytes, MappedPlane};
 pub(crate) use types::Source;
 #[doc(hidden)]
 pub use types::validate_orient;
@@ -157,19 +161,6 @@ fn next_revision() -> u64 {
     NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
-fn validate_byte_frame(frame: &ByteFrame) -> Result<(), String> {
-    let size = [frame.width, frame.height];
-    gpu_frame::validate_gpu_size(size)?;
-    gpu_frame::validate_biplanar_size(frame.format, size)?;
-    let sizes = frame
-        .format
-        .plane_byte_sizes(size[0] as usize, size[1] as usize);
-    if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
-        return Err("video plane length does not match dimensions".into());
-    }
-    Ok(())
-}
-
 /// Submit is a CPU monotonic timestamp. Completion is callback-observed CPU time;
 /// GPU start/end are render-pass timestamp-query seconds on the GPU clock, not `Instant`
 /// or display time. Their difference is GPU duration; the epoch is backend-specific.
@@ -188,6 +179,7 @@ pub struct FrameTiming {
 pub type FrameObserver = Arc<dyn Fn(FrameTiming) + Send + Sync>;
 
 struct State {
+    id: NativeSurfaceId,
     latest: Option<Arc<Frame>>,
     /// Owned incremental delta bound to `latest` under the mailbox lock (zero global registry).
     latest_byte_delta: Option<ByteFrameDelta>,
@@ -198,6 +190,7 @@ struct State {
     submitted: u64,
     completed: u64,
     error: Option<String>,
+    import_path: Option<SurfaceImportPath>,
     mirrored: bool,
     /// The player feeding this surface, pulled once per frame that draws it.
     video: Option<Arc<dyn SurfaceVideoSource>>,
@@ -206,6 +199,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            id: NativeSurfaceId::next(),
             latest: None,
             latest_byte_delta: None,
             revision: next_revision(),
@@ -215,6 +209,7 @@ impl Default for State {
             submitted: 0,
             completed: 0,
             error: None,
+            import_path: None,
             mirrored: false,
             video: None,
         }
@@ -293,11 +288,23 @@ impl NativeSurface {
         self.state().error.clone()
     }
 
+    /// GPU import path used for this surface's most recently imported frame, or `None` before any
+    /// frame is imported or after [`Self::clear`].
+    #[must_use]
+    pub fn last_import_path(&self) -> Option<SurfaceImportPath> {
+        self.state().import_path
+    }
+
+    pub(crate) fn set_import_path(&self, path: Option<SurfaceImportPath>) {
+        self.state().import_path = path;
+    }
+
     pub fn clear(&self) {
         let (old, old_delta, wake) = {
             let mut s = self.state();
             let old = s.latest.take();
             let old_delta = s.latest_byte_delta.take();
+            s.import_path = None;
             if old.is_some() {
                 s.revision = next_revision();
             }
@@ -339,7 +346,7 @@ impl NativeSurface {
     }
 
     pub fn push_bytes(&self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(frame, None, frame_id, Orient::UP, None)
+        self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, None, None)
     }
 
     /// Like [`Self::push_bytes`], returning `frame.planes` to `recycler` once the last internal
@@ -352,25 +359,21 @@ impl NativeSurface {
         frame_id: u64,
         recycler: Arc<dyn PlaneRecycler>,
     ) -> Result<(), String> {
-        if let Err(err) = validate_byte_frame(&frame) {
-            types::recycle_planes_guarded(recycler, frame.planes);
-            return Err(err);
-        }
-        let size = [frame.width, frame.height];
-        let (format, color) = (frame.format, frame.color);
-        let mut published = Frame::from_source(
-            frame_id,
-            Source::Bytes(frame),
-            size,
-            format,
-            color,
-            None,
-            Orient::UP,
-            crate::frame::FrameStorageKind::Cpu,
-        );
-        published.recycler = Some(recycler);
-        self.replace_with_delta(published, None);
-        Ok(())
+        self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, None, Some(recycler))
+    }
+
+    /// Like [`Self::push_bytes_with_recycler`], also attaching an explicit HDR content peak
+    /// luminance in `cd/m²` (nits) for BT.2390 tone mapping of `Transfer::Pq` and `Transfer::Hlg`
+    /// frames, sanitized like [`Self::push_bytes_with_peak_nits`].
+    pub fn push_bytes_with_recycler_and_peak_nits(
+        &self,
+        frame: ByteFrame,
+        frame_id: u64,
+        recycler: Arc<dyn PlaneRecycler>,
+        peak_nits: f32,
+    ) -> Result<(), String> {
+        let peak = Some(hdr::sanitize_peak_nits(peak_nits));
+        self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, peak, Some(recycler))
     }
 
     /// Pushes a [`DirtyByteFrame`] carrying owned incremental sub-rectangle upload metadata.
@@ -398,7 +401,7 @@ impl NativeSurface {
         orient: Orient,
     ) -> Result<(), String> {
         let opt = (!delta.is_none()).then_some(delta);
-        self.push_bytes_oriented_with_peak(frame, opt, frame_id, orient, None)
+        self.push_bytes_inner(frame, None, opt, frame_id, orient, None, None)
     }
 
     /// Like [`Self::push_bytes`], attaching an explicit HDR content peak luminance in `cd/m²`
@@ -409,12 +412,14 @@ impl NativeSurface {
         frame_id: u64,
         peak_nits: f32,
     ) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(
+        self.push_bytes_inner(
             frame,
+            None,
             None,
             frame_id,
             Orient::UP,
             Some(hdr::sanitize_peak_nits(peak_nits)),
+            None,
         )
     }
 
@@ -426,34 +431,61 @@ impl NativeSurface {
         frame_id: u64,
         orient: Orient,
     ) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(frame, None, frame_id, orient, None)
+        self.push_bytes_inner(frame, None, None, frame_id, orient, None, None)
     }
 
-    fn push_bytes_oriented_with_peak(
+    /// Like [`Self::push_bytes_oriented`], attaching optional HDR peak luminance in `cd/m²`.
+    #[doc(hidden)]
+    pub fn push_bytes_oriented_with_peak_nits(
         &self,
         frame: ByteFrame,
+        frame_id: u64,
+        orient: Orient,
+        peak_nits: Option<f32>,
+    ) -> Result<(), String> {
+        let peak = peak_nits.map(hdr::sanitize_peak_nits);
+        self.push_bytes_inner(frame, None, None, frame_id, orient, peak, None)
+    }
+
+    pub(super) fn push_bytes_inner(
+        &self,
+        frame: ByteFrame,
+        stride_bytes: Option<usize>,
         delta: Option<ByteFrameDelta>,
         frame_id: u64,
         orient: Orient,
         hdr_peak_nits: Option<f32>,
+        recycler: Option<Arc<dyn PlaneRecycler>>,
     ) -> Result<(), String> {
-        validate_orient(orient)?;
-        validate_byte_frame(&frame)?;
+        let validation = validate_orient(orient).and_then(|()| match stride_bytes {
+            Some(stride) => types::validate_strided_byte_frame(&frame, stride).map(|_| ()),
+            None => types::validate_byte_frame(&frame),
+        });
+        if let Err(err) = validation {
+            if let Some(recycler) = recycler {
+                types::recycle_planes_guarded(recycler, frame.planes);
+            }
+            return Err(err);
+        }
         let size = [frame.width, frame.height];
         let (format, color) = (frame.format, frame.color);
-        self.replace_with_delta(
-            Frame::from_source(
-                frame_id,
-                Source::Bytes(frame),
-                size,
-                format,
-                color,
-                hdr_peak_nits,
-                orient,
-                crate::frame::FrameStorageKind::Cpu,
-            ),
-            delta,
+        let cpu_bytes = (frame.planes[0].len() as u64).saturating_add(frame.planes[1].len() as u64);
+        let mut published = Frame::from_source(
+            frame_id,
+            Source::Bytes(frame),
+            size,
+            format,
+            color,
+            hdr_peak_nits,
+            orient,
+            crate::frame::FrameStorageKind::Cpu,
         );
+        if stride_bytes.is_some() {
+            published.meta.memory = crate::frame::FrameMemory::cpu(cpu_bytes);
+            published.plane0_stride = stride_bytes.and_then(std::num::NonZeroUsize::new);
+        }
+        published.recycler = recycler;
+        self.replace_with_delta(published, delta);
         Ok(())
     }
 
@@ -562,10 +594,11 @@ impl NativeSurface {
         Ok(())
     }
 
-    /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
-    /// `value`.
+    /// Shows a decoded NV12 or P010 picture (`video::windows`), sampled in place once its fence
+    /// reaches `value`.
     #[cfg(target_os = "windows")]
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn push_decoded(
         &self,
         planes: Arc<windows::DecodedPlanes>,
@@ -573,19 +606,17 @@ impl NativeSurface {
         frame_id: u64,
         format: Format,
         color: ColorInfo,
+        hdr_peak_nits: Option<f32>,
         orient: Orient,
     ) {
-        let size = planes.size;
-        self.replace(Frame::from_source(
-            frame_id,
-            Source::Decoded(planes, value),
-            size,
-            format,
-            color,
-            None,
-            orient,
+        let (size, crop) = (planes.size, planes.crop);
+        let peak = gpu_frame::resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || None);
+        let mut frame = Frame::from_source(
+            frame_id, Source::Decoded(planes, value), size, format, color, peak, orient,
             crate::frame::FrameStorageKind::Gpu,
-        ));
+        );
+        windows::apply_decoded_crop(&mut frame, crop);
+        self.replace(frame);
     }
 
     /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
@@ -656,6 +687,17 @@ impl NativeSurface {
         self.state().latest.clone()
     }
 
+    /// Returns the latest pushed frame's transfer function and upright display size without
+    /// cloning the frame handle.
+    #[inline]
+    #[doc(hidden)]
+    pub fn latest_transfer_and_display_size(&self) -> Option<(Transfer, [u32; 2])> {
+        self.state()
+            .latest
+            .as_ref()
+            .map(|f| (f.color.transfer, f.meta.display.display_size()))
+    }
+
     pub(crate) fn latest_snapshot(&self) -> Option<(Arc<Frame>, bool, u64)> {
         let s = self.state();
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))
@@ -674,6 +716,14 @@ impl NativeSurface {
     #[doc(hidden)]
     pub fn set_error(&self, error: Option<String>) {
         self.state().error = error;
+    }
+
+    /// Stable, monotonic identifier for this surface, shared by all clones and never reused after
+    /// drop.
+    #[inline]
+    #[must_use]
+    pub fn id(&self) -> NativeSurfaceId {
+        self.state().id
     }
 
     #[doc(hidden)]
@@ -737,24 +787,59 @@ impl NativeSurface {
     }
 }
 
+/// Deferred adapter-publication callbacks returned by [`note_device_deferred`]; call
+/// [`Self::dispatch`] after releasing caller locks (such as `GPU_INIT`).
+#[doc(hidden)]
+#[must_use = "dispatch pending device notifications after releasing caller locks"]
+pub struct PendingDeviceNotify {
+    #[cfg(target_os = "windows")]
+    windows: Option<windows::PendingAdapterNotify>,
+    #[cfg(target_os = "linux")]
+    linux: Option<linux::PendingDeviceUuidNotify>,
+    _private: (),
+}
+
+impl PendingDeviceNotify {
+    /// Runs deferred publication callbacks outside `GPU_INIT` and any lock listeners may re-enter.
+    pub fn dispatch(self) {
+        #[cfg(target_os = "windows")]
+        if let Some(pending) = self.windows {
+            pending.dispatch();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pending) = self.linux {
+            pending.dispatch();
+        }
+    }
+}
+
 /// A device Rune made, `presented` when it draws a window: its GPU is the one shared-texture
-/// producers render on (`windows::adapter_luid`, `linux::import_target`).
+/// producers render on (`windows::adapter_luid`, `linux::device_uuid`, `linux::import_target`).
+/// Callers holding `GPU_INIT` must use [`note_device_deferred`] and dispatch after releasing it.
 #[doc(hidden)]
 pub fn note_device(device: &rune_gpu::Device, presented: bool) {
+    note_device_deferred(device, presented).dispatch();
+}
+
+/// Like [`note_device`], waking `wait_adapter_luid` waiters immediately while returning callbacks
+/// to dispatch after caller locks (such as `GPU_INIT`) are dropped.
+#[doc(hidden)]
+pub fn note_device_deferred(device: &rune_gpu::Device, presented: bool) -> PendingDeviceNotify {
     #[cfg(target_os = "windows")]
-    if presented {
-        windows::note_adapter(device);
-    }
+    let windows = if presented { windows::note_adapter(device) } else { None };
     #[cfg(target_os = "linux")]
-    if presented {
-        linux::note_device(device);
-    }
+    let linux = if presented { linux::note_device(device) } else { None };
     #[cfg(target_os = "android")]
-    if presented {
-        android::note_device(device);
-    }
+    if presented { android::note_device(device); }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     let _ = (device, presented);
+    PendingDeviceNotify {
+        #[cfg(target_os = "windows")]
+        windows,
+        #[cfg(target_os = "linux")]
+        linux,
+        _private: (),
+    }
 }
 
 #[cfg(target_os = "windows")]

@@ -22,6 +22,13 @@
 //!    timeline cut boundaries.
 
 mod budget;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "windows", feature = "windows-media"),
+    test
+))]
+pub(crate) mod plane_pool;
 mod ring;
 mod ring_state;
 mod warmup;
@@ -42,10 +49,14 @@ pub use ring::DecodeTicket;
 pub use ring::FrameRingCache;
 pub use rune_media_surface::frame::{
     CropRect, DisplayGeometry, Flip, FrameError, FrameMemory, FrameStorageKind,
-    MAX_FRAME_DIMENSION, Rotation, SampleAspect, VideoFrame, VideoFrameBuilder, WeakVideoFrame,
+    MAX_FRAME_DIMENSION, Rotation, SampleAspect, StridedByteFrameView, VideoFrame,
+    VideoFrameBuilder, WeakVideoFrame,
 };
 pub use warmup::FrameRequest;
 pub use warmup::NeighborWindow;
 pub use warmup::ScrubDirection;
 pub use warmup::TimelineClip;
 pub use warmup::WarmupPlan;
+
+#[cfg(test)]
+mod plane_pool_tests;

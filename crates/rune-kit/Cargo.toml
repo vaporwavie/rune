@@ -26,6 +26,10 @@ mermaid = ["markdown", "rune-kit-core/mermaid"]
 # runs `ratex-math.wasm` inside `wasmi` with hard fuel and 16 MiB linear-memory caps on a lazy
 # background worker (native), or browser WebAssembly in a terminable Web Worker (`wasm32`).
 math = ["markdown", "rune-kit-core/math"]
+# Styled subtitle overlay (`SubtitleOverlay`, `SubtitleOverlayStyle`) for active `rune::SubtitleCue`
+# values (ASS/SSA and WebVTT). Opt-in (outside `default` and `studio`) so apps without media
+# playback do not pull in `rune/media`.
+subtitles = ["rune-kit-core/subtitles"]
 # Optional `serde` serialization for headless state models such as `DockLayout`.
 serde = ["rune-kit-core/serde"]
 # Phase timings for the headless benches (`markdown_resize`).
@@ -58,25 +62,15 @@ required-features = ["markdown"]
 name = "markdown_math"
 required-features = ["markdown", "math"]
 
-[[example]]
-name = "markdown_resize"
-required-features = ["markdown", "frame-profile"]
-
-[[example]]
-name = "scroll_bench"
-required-features = ["markdown", "frame-profile"]
-
-[[example]]
-name = "layout_text_cost"
-required-features = ["markdown", "frame-profile"]
+# `markdown_resize` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
+# `scroll_bench` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
+# `layout_text_cost` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
 
 [[example]]
 name = "mermaid_snap"
 required-features = ["mermaid"]
 
-[[example]]
-name = "markdown_large_bench"
-required-features = ["markdown"]
+# `markdown_large_bench` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
 
 [[example]]
 name = "shell"
@@ -114,6 +108,9 @@ required-features = ["studio"]
 [[test]]
 name = "labels"
 required-features = ["studio"]
+
+[[test]]
+name = "spatial_scrollbar"
 
 [[test]]
 name = "markdown"

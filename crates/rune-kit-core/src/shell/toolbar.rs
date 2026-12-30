@@ -55,6 +55,7 @@ pub struct Toolbar {
     pub(super) height: Option<f32>,
     divider: bool,
     material: Option<SystemMaterial>,
+    window_drag: Option<bool>,
 }
 
 impl Toolbar {
@@ -69,6 +70,7 @@ impl Toolbar {
             height: None,
             divider: false,
             material: None,
+            window_drag: None,
         }
     }
     builder_setters! {
@@ -116,6 +118,23 @@ impl Toolbar {
     /// window). Elsewhere, and headless, the kit's base background draws instead.
     pub fn material(mut self, m: SystemMaterial) -> Self {
         self.material = Some(m);
+        self
+    }
+
+    /// Controls whether the toolbar's bare background drags the window (default `true` when built
+    /// standalone, or inherited from an enclosing [`SplitView`](super::SplitView) or
+    /// [`Page`](super::Page) when unset). Interactive controls inside the toolbar keep their
+    /// presses either way.
+    pub fn window_drag(mut self, enabled: bool) -> Self {
+        self.window_drag = Some(enabled);
+        self
+    }
+
+    /// Applies an enclosing `SplitView`'s window-drag setting unless [`Self::window_drag`] was set.
+    pub(super) fn default_window_drag(mut self, enabled: bool) -> Self {
+        if self.window_drag.is_none() {
+            self.window_drag = Some(enabled);
+        }
         self
     }
 
@@ -224,10 +243,12 @@ impl Toolbar {
             .pr(band_pr)
             .gap(band_gap)
             .center_y()
-            .window_drag()
             .child(leading_slot)
             .child(middle_slot)
             .child(trailing_slot);
+        if self.window_drag.unwrap_or(true) {
+            band = band.window_drag();
+        }
         if let Some(label) = a11y_label {
             band = band.label(label);
         }

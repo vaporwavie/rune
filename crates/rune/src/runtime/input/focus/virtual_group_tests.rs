@@ -3,9 +3,12 @@
 //! `El::virtual_rows`.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use crate::runtime::types::Node;
-use crate::{Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, StateRef, col, el};
+use crate::{
+    Color, Cx, El, Env, GrowthSpec, Key, KeyEvent, Mods, Runtime, ScrollSpec, StateRef, col, el,
+};
 
 const COUNT: usize = 200;
 const ROW_H: f32 = 24.0;
@@ -19,8 +22,7 @@ fn press<S: 'static>(rt: &mut Runtime<S>, key: Key) {
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key:?}"))
         .id;
@@ -494,7 +496,307 @@ fn el_and_node_sizes_unchanged() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(el_size, 160, "El must remain 160 bytes");
-        assert_eq!(node_size, 136, "Node must remain 136 bytes");
+        assert!(node_size <= 104, "Node must remain <= 104 bytes");
     }
-    assert!(el_size <= 160 && node_size <= 136);
+    assert!(el_size <= 160 && node_size <= 104);
 }
+
+const PREFIX_COUNT: usize = 262_144;
+const PREFIX_VP_H: f32 = 240.0; // 10 visible rows at ROW_H (24.0).
+const PREFIX_DT: f64 = 1.0 / 120.0;
+
+#[derive(Default)]
+struct PrefixFollowsApp {
+    keys_read: Cell<usize>,
+    chosen: Option<usize>,
+    calls: usize,
+}
+
+fn open_prefix_follows_list() -> Runtime<PrefixFollowsApp> {
+    fn view(_: &PrefixFollowsApp, _: &mut Cx<PrefixFollowsApp>) -> El {
+        col()
+            .key("vp")
+            .size(300.0, PREFIX_VP_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .role("listbox")
+                    .focus_group()
+                    .focus_follows()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        PREFIX_COUNT,
+                        ROW_H,
+                        |s: &PrefixFollowsApp, i| {
+                            s.keys_read.set(s.keys_read.get() + 1);
+                            Cow::Owned(format!("r{i}"))
+                        },
+                        |s: &PrefixFollowsApp, i| {
+                            el().w_full()
+                                .h(ROW_H)
+                                .role("option")
+                                .label(format!("Row {i}"))
+                                .a11y_selected(s.chosen == Some(i))
+                                .fill(if s.chosen == Some(i) { Color::BLACK } else { Color::WHITE })
+                                .focusable(true)
+                                .on_press(move |s: &mut PrefixFollowsApp| {
+                                    s.calls += 1;
+                                    s.chosen = Some(i);
+                                })
+                        },
+                    )
+                    .virtual_rows_version(0u64),
+            )
+    }
+
+    let mut rt =
+        Runtime::new(PrefixFollowsApp::default(), view, (300.0, PREFIX_VP_H), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.set_system_caret_blink(None);
+    let mut more = rt.frame(0.0);
+    while more {
+        more = rt.frame(PREFIX_DT);
+    }
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    while rt.frame(PREFIX_DT) {}
+    assert_eq!(rt.presented_focus_key(), Some("r0"));
+    let rows = &rt.commit.virtuals["vp/rows"];
+    assert!(rows.range.contains(&1) && rows.has_unhydrated_prefix());
+    rt
+}
+
+#[test]
+fn focus_follows_down_on_visible_and_past_overscan_keeps_prefix_bootstrap() {
+    let mut rt = open_prefix_follows_list();
+    rt.state.keys_read.set(0);
+
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+    rt.frame(PREFIX_DT);
+    assert_eq!(rt.presented_focus_key(), Some("r1"));
+    assert_eq!(rt.state.chosen, Some(1));
+    assert_eq!(rt.state.calls, 1);
+    assert_eq!(rt.state.keys_read.get(), 0, "visible neighbour must read zero keys");
+    assert!(rt.commit.virtuals["vp/rows"].has_unhydrated_prefix());
+
+    for i in 2..=22 {
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(PREFIX_DT);
+        assert_eq!(rt.state.chosen, Some(i));
+    }
+    let calls_before_enter = rt.state.calls;
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(PREFIX_DT);
+
+    assert!(scroll_offset(&rt, "vp") > 0.0, "viewport must scroll past initial page");
+    assert_eq!(rt.presented_focus_key(), Some("r22"));
+    assert_eq!(rt.state.chosen, Some(22));
+    assert_eq!(rt.state.calls, calls_before_enter + 1, "Enter must invoke on_press on r22");
+    let rows = &rt.commit.virtuals["vp/rows"];
+    assert!(rows.has_unhydrated_prefix(), "stepping past overscan must keep prefix bootstrap");
+    assert!(rows.range.contains(&22), "r22 must be mounted, got {:?}", rows.range);
+    assert!(
+        rt.state.keys_read.get() < 64,
+        "expected bounded incremental key reads, got {}",
+        rt.state.keys_read.get(),
+    );
+}
+
+#[test]
+fn focus_follows_end_hydrates_once_without_rescanning() {
+    let mut rt = open_prefix_follows_list();
+    let initial_prefix = rt.commit.virtuals["vp/rows"].keys.len();
+    assert!(initial_prefix < 64, "expected small initial prefix, got {initial_prefix}");
+    rt.state.keys_read.set(0);
+
+    rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
+    rt.frame(PREFIX_DT);
+
+    assert_eq!(rt.presented_focus_key(), Some("r262143"));
+    assert_eq!(rt.state.chosen, Some(PREFIX_COUNT - 1));
+    assert_eq!(rt.state.calls, 1);
+    let max = rt.scroll_max_f64("vp").expect("vp scroll max").1;
+    assert!(max > 0.0);
+    let off = scroll_offset(&rt, "vp");
+    assert!((off - max).abs() < 1.0, "expected viewport at bottom ({max}), got {off}");
+    let rows = &rt.commit.virtuals["vp/rows"];
+    assert!(!rows.has_unhydrated_prefix(), "End must finish hydrating the prefix");
+    assert_eq!(rows.keys.len(), PREFIX_COUNT);
+    assert_eq!(
+        rt.state.keys_read.get(),
+        PREFIX_COUNT - initial_prefix,
+        "End must hydrate remaining keys once without rescanning",
+    );
+}
+
+#[test]
+fn virtual_rows_focus_follows_end_and_home_with_overlapping_selected_row() {
+    struct SelectApp {
+        count: usize,
+        selected: usize,
+    }
+
+    fn view(s: &SelectApp, _: &mut Cx<SelectApp>) -> El {
+        let list = col()
+            .key("list")
+            .w_full()
+            .role("list")
+            .focus_group()
+            .focus_follows()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.count,
+                20.0,
+                |_: &SelectApp, i| Cow::Owned(format!("item-{i}")),
+                |s: &SelectApp, i| {
+                    el().w_full()
+                        .h(20.0)
+                        .role("listitem")
+                        .focusable(true)
+                        .focus_selected(s.selected == i)
+                        .on_press(move |s: &mut SelectApp| s.selected = i)
+                },
+            );
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    let mut saw_end_overlap = false;
+    let mut saw_home_overlap = false;
+    for count in 2..=40 {
+        let mut rt = Runtime::new(
+            SelectApp { count, selected: 0 },
+            view,
+            (200.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0);
+        rt.update(|_, tx| tx.focus("item-0", true));
+        rt.frame(1.0);
+
+        // Move to item-1, then jump to End while checking for an overlapping mounted window.
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+        rt.frame(1.0);
+        let from_end = rt.state.selected;
+        let last = count - 1;
+        let last_was_unmounted = !virtual_range(&rt).contains(&last);
+        rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
+        rt.frame(1.0);
+        if last_was_unmounted && virtual_range(&rt).contains(&from_end) {
+            saw_end_overlap = true;
+        }
+        let expected_last = format!("item-{last}");
+        assert_eq!(rt.state.selected, last, "End must select last row for count={count}");
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some(expected_last.as_str()),
+            "End must focus last row for count={count}",
+        );
+
+        // Symmetric check: step up one row, then jump to Home while the selected row may stay mounted.
+        rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+        rt.frame(1.0);
+        let from_home = rt.state.selected;
+        let first_was_unmounted = !virtual_range(&rt).contains(&0);
+        rt.key(KeyEvent { key: Key::Home, mods: Mods::default() });
+        rt.frame(1.0);
+        if first_was_unmounted && virtual_range(&rt).contains(&from_home) {
+            saw_home_overlap = true;
+        }
+        assert_eq!(rt.state.selected, 0, "Home must select first row for count={count}");
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("item-0"),
+            "Home must focus first row for count={count}",
+        );
+    }
+    assert!(saw_end_overlap, "expected at least one End jump with overlapping mounted window");
+    assert!(saw_home_overlap, "expected at least one Home jump with overlapping mounted window");
+}
+
+#[test]
+fn virtual_rows_focus_follows_arrow_and_variable_height_keep_selection_sync() {
+    struct VarApp {
+        selected: usize,
+    }
+
+    fn row_height(i: usize) -> f32 {
+        if i % 2 == 0 { 28.0 } else { 20.0 }
+    }
+
+    fn view(_: &VarApp, _: &mut Cx<VarApp>) -> El {
+        let list = col()
+            .key("list")
+            .w_full()
+            .role("listbox")
+            .focus_group()
+            .focus_follows()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                24,
+                20.0,
+                |_: &VarApp, i| Cow::Owned(format!("v-{i}")),
+                |s: &VarApp, i| {
+                    el().w_full()
+                        .h(row_height(i))
+                        .role("option")
+                        .focusable(true)
+                        .focus_selected(s.selected == i)
+                        .on_press(move |s: &mut VarApp| s.selected = i)
+                },
+            )
+            .virtual_overscan(0.0, 0.0);
+        col()
+            .key("vp")
+            .size(200.0, 120.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    let mut rt = Runtime::new(VarApp { selected: 0 }, view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("v-0", true));
+    rt.frame(0.0);
+
+    // Step past the zero-overscan boundary so the target row is unmounted while the prior
+    // selected row remains mounted.
+    let mut crossed_unmounted = false;
+    for expected in 1..=8 {
+        let was_unmounted = !virtual_range(&rt).contains(&expected);
+        press(&mut rt, Key::Down);
+        if was_unmounted && virtual_range(&rt).contains(&(expected - 1)) {
+            crossed_unmounted = true;
+        }
+        assert_eq!(rt.state.selected, expected);
+        let key = format!("v-{expected}");
+        assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+    }
+    assert!(crossed_unmounted, "expected ArrowDown to cross into an unmounted row");
+
+    // Step back up across the top zero-overscan boundary as well.
+    let mut crossed_up = false;
+    for expected in (0..8).rev() {
+        let was_unmounted = !virtual_range(&rt).contains(&expected);
+        press(&mut rt, Key::Up);
+        if was_unmounted && virtual_range(&rt).contains(&(expected + 1)) {
+            crossed_up = true;
+        }
+        assert_eq!(rt.state.selected, expected);
+        let key = format!("v-{expected}");
+        assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+    }
+    assert!(crossed_up, "expected ArrowUp to cross into an unmounted row");
+
+    // After navigation finishes, an app-driven selection change must still pull focus via
+    // `sync_follows`.
+    rt.update(|s, _| s.selected = 2);
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some("v-2"));
+}
+
+#[path = "virtual_focus_tests.rs"]
+mod virtual_focus_tests;

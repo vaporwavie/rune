@@ -19,6 +19,7 @@
 #[doc(hidden)] pub mod idle_inhibit;
 #[doc(hidden)] pub mod image_pages;
 #[doc(hidden)] pub mod ime;
+#[doc(hidden)] pub mod input_source;
 #[doc(hidden)] pub mod languages;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[doc(hidden)] pub mod layer_shell;
@@ -50,6 +51,7 @@
 #[cfg(any(test, feature = "test-hooks", all(target_os = "linux", feature = "dbus")))]
 #[doc(hidden)] pub mod portal_appearance;
 #[doc(hidden)] pub mod preferences;
+#[doc(hidden)] pub mod process_age;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub mod ready_signal;
 #[doc(hidden)] pub mod reopen;
@@ -87,6 +89,9 @@
 #[cfg(all(any(test, feature = "test-hooks"), not(target_os = "windows")))]
 #[path = "platform/win32/layered.rs"]
 #[doc(hidden)] pub mod win32_layered;
+#[cfg(all(any(test, feature = "test-hooks"), not(target_os = "windows")))]
+#[path = "platform/win32/tooltip.rs"]
+#[doc(hidden)] pub mod win32_tooltip;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_os = "windows")))]
 #[path = "platform/win32/paint_wake.rs"]
 #[doc(hidden)] pub mod win32_paint_wake;

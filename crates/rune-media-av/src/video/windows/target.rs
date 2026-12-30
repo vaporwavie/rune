@@ -1,9 +1,42 @@
 //! Media targets accepted by Media Foundation, validated before anything loads or touches the
 //! network or filesystem.
 
+use super::super::source::looks_like_hls_url;
 use super::super::{MediaSource, MediaStream};
 use crate::win_com::{wide_nul, wide_os_nul};
 use std::path::{Component, Path, PathBuf, Prefix};
+
+/// Diagnostic returned when a Windows Media Foundation target is a remote HLS playlist URL.
+pub(super) const HLS_UNSUPPORTED_ERROR: &str =
+    "HLS (.m3u8) is not supported by Windows Media Foundation; use progressive MP4/WebM or Player::stream";
+
+/// Returns an explicit error when `ext` (lowercase, no leading dot) cannot be played from a
+/// non-seekable, unknown-length live `IMFByteStream` on Windows Media Foundation.
+pub(super) const LIVE_SEGMENTS_UNSUPPORTED_ERROR: &str = "segment-based live streams (MediaStream::live_segments) are currently supported on macOS and iOS; use MediaStream::live on Windows";
+
+pub(super) fn unsupported_live_container(ext: &str) -> Option<String> {
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return Some("in-memory media has no container extension".into());
+    }
+    match lower.as_str() {
+        "flv" | "f4v" => Some(format!(
+            "live .{lower} streams aren't supported on Windows (Media Foundation has no FLV demuxer); transmux to MPEG-TS (.ts)"
+        )),
+        "mp4" | "m4v" | "mp4v" | "mov" | "qt" | "m4a" | "m4b" | "m4p" | "3gp" | "3g2" | "3gp2" | "3gpp" => Some(format!(
+            "live .{lower} byte streams aren't supported on Windows (Media Foundation's MP4/MOV source requires a seekable, known-length stream); transmux to MPEG-TS (.ts) or pass a finite MediaStream"
+        )),
+        "ogg" | "oga" | "ogv" | "opus" | "spx" | "webm" | "weba" | "mkv" | "mka" | "mk3d" => Some(format!(
+            "live .{lower} byte streams aren't supported on Windows (requires a finite or seekable stream); transmux to MPEG-TS (.ts) or pass a finite MediaStream"
+        )),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `url` is a remote `http(s)://` URL whose path ends in `.m3u8`.
+pub(super) fn is_remote_hls_url(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://")) && looks_like_hls_url(url)
+}
 
 /// Validated media target before Media Foundation loads or touches the network/filesystem.
 pub(super) enum Target {
@@ -26,13 +59,26 @@ impl Target {
                 let (path, ext) = validate_local_file(&path)?;
                 Ok(Self::Local { path, ext })
             }
-            MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => Ok(Self::Remote(wide_nul(url.as_str()))),
+            MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                if looks_like_hls_url(url) {
+                    return Err(HLS_UNSUPPORTED_ERROR.to_owned());
+                }
+                Ok(Self::Remote(wide_nul(url.as_str())))
+            }
             MediaSource::Url(url) => Err(url_err_cold("unsupported URL", url)),
             MediaSource::Stream(stream) => {
                 // Validate the borrowed extension first; lowercase it into an owned `String` once.
                 let ext = stream.ext();
                 if ext.is_empty() {
                     return Err("in-memory media has no container extension".into());
+                }
+                if stream.is_live_segments() {
+                    return Err(LIVE_SEGMENTS_UNSUPPORTED_ERROR.to_owned());
+                }
+                if stream.is_live()
+                    && let Some(err) = unsupported_live_container(ext)
+                {
+                    return Err(err);
                 }
                 Ok(Self::Stream { stream: stream.clone(), ext: ext.to_ascii_lowercase() })
             }
@@ -228,3 +274,7 @@ fn percent_decode(input: &str) -> Option<String> {
     }
     String::from_utf8(out).ok()
 }
+
+#[cfg(test)]
+#[path = "target_tests.rs"]
+mod tests;

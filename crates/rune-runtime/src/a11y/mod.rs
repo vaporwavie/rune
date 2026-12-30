@@ -65,8 +65,14 @@ pub mod announcement {
 
 #[doc(hidden)]
 pub use announcement::Announcement;
+#[cfg(any(feature = "a11y-tree", test))]
+#[doc(hidden)]
+pub mod batch;
 #[doc(hidden)]
 pub mod covered;
+
+pub use rune_el::a11y::A11yTextAction;
+#[doc(hidden)] pub use rune_el::a11y::A11yTextActions;
 
 #[cfg(any(feature = "a11y-tree", test))]
 #[allow(unused_imports)]
@@ -188,7 +194,7 @@ pub use stub_types::*;
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use crate::runtime::semantic::hooks::{
-    A11yAuditOptions, A11yAuditRule, A11yIssue, SemanticActionFence, SemanticActionRejection,
+    A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation, SemanticActionFence, SemanticActionRejection,
     SemanticRevision,
 };
 

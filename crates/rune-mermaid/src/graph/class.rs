@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rune::Color;
+use crate::compat::Color;
 
 use super::lenient::{Lenient, Reader};
 use crate::canvas::Scene;
@@ -101,9 +101,15 @@ impl Lenient for Parser {
         (self.d.classes.len(), self.d.edges.len())
     }
     fn undo(&mut self, (classes, edges): (usize, usize)) {
-        self.d.classes.truncate(classes);
         self.d.edges.truncate(edges);
-        self.ids.retain(|_, &mut i| i < classes);
+        if self.d.classes.len() <= classes {
+            return;
+        }
+        for (off, node) in self.d.classes.drain(classes..).enumerate() {
+            if self.ids.get(&node.id) == Some(&(classes + off)) {
+                self.ids.remove(&node.id);
+            }
+        }
     }
     fn read_statement(&mut self, s: &str) -> Option<()> {
         self.statement(s)
@@ -423,7 +429,7 @@ const SPACING: Spacing = Spacing { node: 38.0, rank: 48.0, cluster: 16.0 };
 
 pub(crate) fn draw(d: &ClassDiagram, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
     let nodes: Vec<DrawNode> = d.classes.iter().map(|c| class_box(c.stereo.as_deref(), &c.label, &c.fields, &c.methods, c.namespace, c.style, paint)).collect();
-    let clusters: Vec<ClusterSpec> = d.namespaces.iter().map(|n| ClusterSpec { title: n.title.clone(), parent: None }).collect();
+    let clusters: Vec<ClusterSpec> = d.namespaces.iter().map(|n| ClusterSpec { title: n.title.clone(), parent: None, dir: None }).collect();
     draw_layered(d.dir, &nodes, &d.edges, &clusters, &SPACING, paint, hover)
 }
 

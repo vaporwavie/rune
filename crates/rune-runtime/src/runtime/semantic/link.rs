@@ -7,6 +7,17 @@
 
 #![forbid(unsafe_code)]
 
+/// Outcome of draining [`AccessibilityLink`]'s inbox without conflating accepted accessibility
+/// actions with stale-activation, view-change, or preference-change redraw requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ReceiveOutcome {
+    /// An accepted action, preference change, or stale activation/view change requires a frame.
+    pub needs_redraw: bool,
+    /// At least one accessibility action from the inbox was accepted and queued for dispatch.
+    pub action_queued: bool,
+}
+
 #[cfg(any(feature = "a11y-tree", test))]
 mod active {
     use std::sync::{Arc, Mutex};
@@ -18,6 +29,7 @@ mod active {
 
     #[cfg(any(test, feature = "test-helpers"))]
     use crate::runtime::semantic::hooks::SemanticActionFence;
+    use crate::a11y::batch::{PreparedBatch, RecycledBatchBufs};
     use crate::runtime::semantic::hooks::{
         self, BoundsMode, PacedTurn, SemanticActionRejection, SemanticRevision,
     };
@@ -215,15 +227,28 @@ mod active {
         #[doc(hidden)]
         #[allow(private_interfaces)]
         pub fn receive(&mut self, rt: &mut RuntimeCore, name: &str) -> bool {
+            self.receive_detail(rt, name).needs_redraw
+        }
+
+        /// Drains the pending inbox, reporting separately whether a frame is needed and whether at
+        /// least one accessibility action was accepted and queued for dispatch.
+        #[doc(hidden)]
+        #[allow(private_interfaces)]
+        pub fn receive_detail(
+            &mut self,
+            rt: &mut RuntimeCore,
+            name: &str,
+        ) -> super::ReceiveOutcome {
             let inbox = self.take();
             let view_was_current =
                 (!self.adopted || inbox.asked != Asked::Nothing) && !rt.a11y_view_changed();
             self.adopt(rt);
             let hooks = hooks::a11y();
             let mut host = rt.semantic_host();
-            let mut queued = false;
+            let mut needs_redraw = false;
+            let mut action_queued = false;
             if inbox.settings {
-                queued |= host.refresh_system_preferences();
+                needs_redraw |= host.refresh_system_preferences();
             }
             match inbox.asked {
                 Asked::Activate | Asked::Reactivate => {
@@ -232,7 +257,7 @@ mod active {
                         host.clear_revisioned_a11y_actions();
                     }
                     (hooks.activate)(&mut host, name);
-                    queued |= (hooks.activation_build_pending)(host.view());
+                    needs_redraw |= (hooks.activation_build_pending)(host.view());
                 }
                 Asked::Deactivate => (hooks.deactivate)(&mut host),
                 Asked::Nothing => {}
@@ -246,7 +271,7 @@ mod active {
                 eprintln!("rune: a11y {name:?}: {said}");
             }
             // Hidden surfaces can keep an outdated view until shown. Wake only on the change.
-            queued |= view_was_current && (hooks.view_changed)(host.view());
+            needs_redraw |= view_was_current && (hooks.view_changed)(host.view());
             for item in &inbox.actions {
                 let result = if host.a11y_slot().is_some() {
                     match &item.action {
@@ -287,9 +312,13 @@ mod active {
                         ),
                     }
                 }
-                queued |= ran;
+                action_queued |= ran;
+                needs_redraw |= ran;
             }
-            queued
+            super::ReceiveOutcome {
+                needs_redraw,
+                action_queued,
+            }
         }
 
         /// True while an unprocessed deactivation or reactivation waits in `inbox`, so `update`
@@ -491,6 +520,111 @@ mod active {
             } else {
                 false
             }
+        }
+
+        /// Extracts a `Send`able [`PreparedBatch`] without locking [`rune_a11y::SharedA11yTree`],
+        /// recording its monotonic revision before returning for asynchronous worker submission.
+        #[cfg_attr(
+            not(any(
+                any(test, feature = "test-helpers"),
+                all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                )
+            )),
+            allow(dead_code)
+        )]
+        #[doc(hidden)]
+        #[allow(private_interfaces)]
+        pub fn prepare_batch(&mut self, rt: &mut RuntimeCore) -> Option<PreparedBatch> {
+            let mut bufs = RecycledBatchBufs::default();
+            self.prepare_batch_with_bounds(rt, BoundsMode::Emit, &mut bufs)
+        }
+
+        #[cfg_attr(
+            not(any(
+                any(test, feature = "test-helpers"),
+                all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                )
+            )),
+            allow(dead_code)
+        )]
+        #[doc(hidden)]
+        #[allow(private_interfaces)]
+        pub fn prepare_batch_with_bufs(
+            &mut self,
+            rt: &mut RuntimeCore,
+            bufs: &mut RecycledBatchBufs,
+        ) -> Option<PreparedBatch> {
+            self.prepare_batch_with_bounds(rt, BoundsMode::Emit, bufs)
+        }
+
+        #[cfg_attr(
+            not(any(
+                any(test, feature = "test-helpers"),
+                all(
+                    feature = "accessibility",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                )
+            )),
+            allow(dead_code)
+        )]
+        fn prepare_batch_with_bounds(
+            &mut self,
+            rt: &mut RuntimeCore,
+            bounds: BoundsMode,
+            bufs: &mut RecycledBatchBufs,
+        ) -> Option<PreparedBatch> {
+            self.adopt(rt);
+            if self.has_pending_reset() {
+                return None;
+            }
+            let hooks = hooks::a11y();
+            let started = (hooks.log_enabled)().then(crate::time::now);
+            let mut record = |rev| self.record_published_revision(rev);
+            let prepared =
+                (hooks.prepare_batch)(&mut rt.semantic_host(), bounds, bufs, &mut record)?;
+            if let Some(t) = started {
+                eprintln!(
+                    "rune: a11y prepare ({}) in {:.0} us",
+                    prepared.revision,
+                    t.elapsed().as_secs_f64() * 1e6
+                );
+            }
+            Some(prepared)
+        }
+
+        /// Paced variant of [`Self::prepare_batch`] for desktop hosts dispatching batches onto the
+        /// lazy off-thread `rune-a11y` worker without blocking on [`rune_a11y::SharedA11yTree`].
+        #[cfg_attr(
+            not(all(
+                feature = "accessibility",
+                any(target_os = "windows", target_os = "macos", target_os = "linux")
+            )),
+            allow(dead_code)
+        )]
+        #[doc(hidden)]
+        #[allow(private_interfaces)]
+        pub fn prepare_batch_paced(
+            &mut self,
+            rt: &mut RuntimeCore,
+            throttle: &mut throttle::State,
+            last_sync_dur: &mut Duration,
+            mut now_fn: impl FnMut() -> Instant,
+            bufs: &mut RecycledBatchBufs,
+        ) -> Option<PreparedBatch> {
+            let interval = throttle::adaptive_interval(*last_sync_dur);
+            let sync_start = now_fn();
+            let bounds = self.should_sync_paced(rt, throttle, sync_start, interval)?;
+            let prepared = self.prepare_batch_with_bounds(rt, bounds, bufs)?;
+            let finished_at = now_fn();
+            *last_sync_dur = finished_at.saturating_duration_since(sync_start);
+            if bounds != BoundsMode::DeferInMotion {
+                throttle.record_sync_finished(finished_at);
+            }
+            Some(prepared)
         }
 
         #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]

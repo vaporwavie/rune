@@ -19,6 +19,7 @@ fn coverage(x: i32, start: i32, end: i32, sigma: f32) -> f32 {
 fn gaussian_pixels_support_offscreen_saturation_and_pooling() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.set_dither(false);
     let target = Offscreen::with_format(&gpu.device, 64, 48, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
     // Negative origin tests retained source outside the destination viewport. The duplicate
@@ -75,7 +76,7 @@ fn blur_live_springs_curves_and_zero_bypass() {
     assert_eq!(rt.instances.len(), 1);
     let commits = rt.stats.commits;
     rt.state.set(2.0); rt.frame(0.0);
-    assert_eq!(rt.instances[0].params[1], KIND_LAYER);
+    assert_eq!(rt.instances[0].kind(), Some(crate::render::Kind::Layer));
     assert_eq!(rt.instances[0].params[2], 4.0);
     assert_eq!(rt.instances[1].params[2], 0.0, "do not also blur each primitive");
     rt.state.set(0.0); rt.frame(0.0);
@@ -113,7 +114,7 @@ fn runtime_keeps_offscreen_blur_sources_and_presence_transitions() {
     let target = Offscreen::new(&gpu.device, 64, 48);
     let mut rt = Runtime::new((), offscreen, (64.0, 48.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_RECT && i.rect[0] < 0.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect[0] < 0.0));
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 48));
     let out = pixels(&gpu, &renderer, &target);
     assert!(out[(18 * 64) * 4 + 3] > 0, "offscreen paint contributes to the visible halo");
@@ -124,10 +125,10 @@ fn runtime_keeps_offscreen_blur_sources_and_presence_transitions() {
     }
     let mut rt = Runtime::new(false, presence, (64.0, 48.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0); rt.state = true; rt.invalidate(); rt.frame(0.0); rt.frame(0.05);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER && i.params[2] > 0.0));
-    assert!(rt.instances.iter().filter(|i| i.params[1] == KIND_RECT).all(|i| i.params[2] == 0.0));
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer) && i.params[2] > 0.0));
+    assert!(rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Rect)).all(|i| i.params[2] == 0.0));
     for _ in 0..120 { rt.frame(1.0 / 120.0); }
-    assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER));
+    assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
 }
 
 #[test]
@@ -146,6 +147,7 @@ fn later_live_blur_binding_replaces_the_earlier_source() {
 fn nested_blur_and_capsule_mask_apply_to_completed_output() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.set_dither(false);
     let target = Offscreen::with_format(&gpu.device, 64, 48, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let clip = [8.0, 8.0, 56.0, 40.0];
@@ -179,6 +181,7 @@ fn nested_blur_and_capsule_mask_apply_to_completed_output() {
 fn nested_targets_bound_ancestor_support_without_losing_halos() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_dither(false);
     let target = Offscreen::new(&gpu.device, 512, 512);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let clip = [240.0, 240.0, 272.0, 272.0];
@@ -234,6 +237,7 @@ fn filtered_video_and_image_page_match_primitive_source() {
     use crate::pixels::{Pixels, ImageAtlas};
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_dither(false);
     let target = Offscreen::new(&gpu.device, 64, 48);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let bounds = [12.0, 10.0, 20.0, 16.0];
@@ -329,6 +333,7 @@ fn reduced_gaussian_accuracy_and_resolution_boundary_continuity() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let format = rune_gpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&gpu.device, format);
+    renderer.set_dither(false);
     let target = Offscreen::with_format(&gpu.device, 128, 96, format);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let mut previous: Option<Vec<u8>> = None;
@@ -388,11 +393,11 @@ fn blur_replace_cost_and_appearance() {
                     // a linear SDF ramp on rects, half-radius added to shadows, no glyph blur.
                     let mut depth = 0;
                     for i in &mut rt.instances {
-                        match i.params[1] {
-                            KIND_LAYER => { depth += 1; i.params[2] = 0.0; }
-                            KIND_LAYER_END => depth -= 1,
-                            KIND_RECT if depth > 0 => i.params[2] = 4.0 * (1.0 - alpha) * 2.0,
-                            KIND_SHADOW if depth > 0 => i.params[2] += 4.0 * (1.0 - alpha),
+                        match i.kind() {
+                            Some(crate::render::Kind::Layer) => { depth += 1; i.params[2] = 0.0; }
+                            Some(crate::render::Kind::LayerEnd) => depth -= 1,
+                            Some(crate::render::Kind::Rect) if depth > 0 => i.params[2] = 4.0 * (1.0 - alpha) * 2.0,
+                            Some(crate::render::Kind::Shadow) if depth > 0 => i.params[2] += 4.0 * (1.0 - alpha),
                             _ => {},
                         }
                     }

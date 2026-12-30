@@ -8,7 +8,7 @@
 
 use std::hash::Hash;
 
-use super::{is_prose_block, list_item_gap};
+use super::{caps_top_level_block, is_prose_block, list_item_gap};
 use crate::markdown::memo::PairHasher;
 use crate::markdown::render::{collapsed, collapsed_bottom};
 use crate::markdown::table::estimate_table_row_height;
@@ -47,7 +47,11 @@ pub(super) fn top_level_margin_top(
     style: &MarkdownStyle,
 ) -> f32 {
     if i == 0 {
-        return 0.0;
+        return if style.lead_heading_margin && matches!(cur, Block::Heading(..)) {
+            collapsed(cur, style, 0, false).0
+        } else {
+            0.0
+        };
     }
     let Some((prev_i, prev_b)) = prev else {
         return 0.0;
@@ -69,8 +73,9 @@ pub(super) fn top_level_avail_width(b: &Block, style: &MarkdownStyle) -> f32 {
         .or(style.prose_width)
         .filter(|w| w.is_finite() && *w > 0.0)
         .unwrap_or(DEFAULT_ESTIMATE_WIDTH);
-    let cap_prose = is_prose_block(b) || (style.prose_center && !matches!(b, Block::Table(_)));
-    let w = match style.prose_width.filter(|pw| cap_prose && pw.is_finite() && *pw > 0.0) {
+    let cap_prose = caps_top_level_block(b, style);
+    let cap = if is_prose_block(b) { style.prose_cap() } else { style.prose_width };
+    let w = match cap.filter(|pw| cap_prose && pw.is_finite() && *pw > 0.0) {
         Some(pw) => base.min(pw),
         None => base,
     };
@@ -279,17 +284,19 @@ fn estimate_block_content_height(
                     total += font.line_px() + 4.0 + 16.0 + 1.0 + lines * font.line_px();
                 }
                 (Block::Para(inl), _) => {
+                    let font = if list_depth > 0 { style.list_body() } else { style.body };
                     let lines = estimate_wrapped_lines(
                         &inl.text,
-                        style.body.size,
+                        font.size,
                         avail_w,
                         PROPORTIONAL_CHAR_EM,
                         cfg.wrap_anywhere,
                     );
-                    total += lines * style.body.line_px();
+                    total += lines * font.line_px();
                 }
                 (Block::Heading(level, inl), _) => {
-                    let font = style.headings[(*level as usize).clamp(1, 6) - 1];
+                    let idx = (*level as usize).clamp(1, 6) - 1;
+                    let font = style.headings[idx];
                     let lines = estimate_wrapped_lines(
                         &inl.text,
                         font.size,
@@ -297,7 +304,8 @@ fn estimate_block_content_height(
                         HEADING_CHAR_EM,
                         cfg.wrap_anywhere,
                     );
-                    total += lines * font.line_px();
+                    let rule_h = style.heading_rule[idx].map_or(0.0, |(_, pad)| pad + 1.0);
+                    total += lines * font.line_px() + rule_h;
                 }
                 (Block::Code(code), _) => {
                     let font = style.code_block;
@@ -305,10 +313,11 @@ fn estimate_block_content_height(
                     let lines = if cfg.scroll_wide && !cfg.wrap_code {
                         code.split('\n').count().max(1) as f32
                     } else {
-                        let inner_w = (avail_w - 2.0 * px - 1.0).max(40.0);
+                        // The card's hairline border takes no layout space (`render/code.rs`).
+                        let inner_w = (avail_w - 2.0 * px).max(40.0);
                         estimate_wrapped_lines(code, font.size, inner_w, MONO_CHAR_EM, true)
                     };
-                    total += lines * font.line_px() + 2.0 * py + 1.0;
+                    total += lines * font.line_px() + 2.0 * py;
                 }
                 (Block::Diff(src), _) => {
                     let font = style.code_block;
@@ -339,7 +348,7 @@ fn estimate_block_content_height(
                 }
                 (Block::Quote(inner), map) => {
                     let inner_maps = match map {
-                        BlockMap::Quote(m) => m.as_slice(),
+                        BlockMap::Quote(m, _) => m.as_slice(),
                         _ => &[],
                     };
                     let inner_w = (avail_w - style.quote.width - style.quote.pad).max(40.0);
@@ -441,6 +450,7 @@ pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &Markdo
     let mut h = PairHasher::new();
     (
         cfg.wrap_anywhere,
+        cfg.word_break,
         cfg.scroll_wide,
         cfg.wrap_code,
         cfg.missing_image,
@@ -448,12 +458,17 @@ pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &Markdo
         style.text_width.map(f32_bits),
         style.prose_width.map(f32_bits),
         style.prose_center,
+        style.prose_center_wide_blocks,
+        style.prose_text_width.map(f32_bits),
     )
         .hash(&mut h);
     (
         f32_bits(style.body.size),
         f32_bits(style.body.line_px()),
+        style.list_item_line_height.map(f32_bits),
         style.headings.map(|f| (f32_bits(f.size), f32_bits(f.line_px()))),
+        style.heading_rule.map(|r| r.map(|(_, pad)| f32_bits(pad))),
+        style.lead_heading_margin,
         f32_bits(style.code_block.size),
         f32_bits(style.code_block.line_px()),
         style.code_block_pad.map(f32_bits),
@@ -467,6 +482,7 @@ pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &Markdo
         style.table_margin.map(f32_bits),
         style.code_margin.map(f32_bits),
         style.block_margin.map(|m| m.map(f32_bits)),
+        style.list_nested_margin.map(f32_bits),
     )
         .hash(&mut h);
     (
@@ -486,6 +502,8 @@ pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &Markdo
         style.table_head_pad.map(|p| p.map(f32_bits)),
         style.table_flush_left,
         style.table_full_width,
+        style.table_shrink,
+        style.table_bleed,
         f32_bits(style.table_min_column),
         style.table_body.is_some(),
         style.table_frame.map(|f| f32_bits(f.pad)),

@@ -117,6 +117,7 @@ fn text_differs_from_frozen(new_t: &TextSpec, snap: &TextSpec) -> bool {
         || new_t.cold.positioned.as_ref().map(|p| p.id())
             != snap.cold.positioned.as_ref().map(|p| p.id())
         || new_t.cold.links != snap.cold.links
+        || new_t.cold.span_hovers != snap.cold.span_hovers
         || new_t.cold.uncopied != snap.cold.uncopied
         || new_t.cold.copy_prefix != snap.cold.copy_prefix
         || new_t.cold.copy_breaks != snap.cold.copy_breaks
@@ -162,6 +163,7 @@ fn text_freezable(t: &TextSpec) -> bool {
     if entry.spec.cold.inline_boxes.len() != new_t.cold.inline_boxes.len()
         || entry.spec.cold.line_widgets.len() != new_t.cold.line_widgets.len()
         || entry.spec.cold.trailing_last_line != new_t.cold.trailing_last_line
+        || entry.spec.cold.ellipsis_el != new_t.cold.ellipsis_el
     {
         return None;
     }
@@ -340,12 +342,12 @@ fn snapshot_node(n: &Node) -> Option<FrozenText> {
 
 impl RuntimeCore {
     fn in_secure_subtree(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if n.in_secure() || n.is_secure() {
             return true;
         }
-        std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent()).any(|p| {
-            let pn = &self.tree.nodes[p];
+        std::iter::successors(n.parent(), |&p| self.tree.node(p).parent()).any(|p| {
+            let pn = self.tree.node(p);
             pn.in_secure() || pn.is_secure()
         })
     }
@@ -353,7 +355,7 @@ impl RuntimeCore {
     /// Whether node `i` is eligible to hold a frozen selection snapshot.
     #[inline]
     #[doc(hidden)] pub fn can_freeze_selection(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         n.freeze_while_selected()
             && !self.in_secure_subtree(i)
             && !n.selection_off()
@@ -453,7 +455,7 @@ impl RuntimeCore {
             };
             if entry.suppressed_commit() {
                 dirty_commit = true;
-                let id = self.tree.nodes[i].id;
+                let id = self.tree.node(i).id;
                 if !self.edit.selectable.unfroze_ids.contains(&id) {
                     self.edit.selectable.unfroze_ids.push(id);
                 }
@@ -528,7 +530,7 @@ impl RuntimeCore {
         let mut prev = std::mem::take(&mut self.edit.selectable.frozen_texts);
         let mut next = FrozenMap::with_capacity_and_hasher(desired.len(), Default::default());
         for i in desired {
-            let path = self.tree.nodes[i].path.as_str();
+            let path = self.tree.node(i).path.as_str();
             if let Some(existing) = prev.remove(path) {
                 next.insert(path.to_owned(), existing);
                 continue;
@@ -543,7 +545,7 @@ impl RuntimeCore {
                 next.insert(path.to_owned(), existing);
                 continue;
             }
-            if let Some(snap) = snapshot_node(&self.tree.nodes[i]) {
+            if let Some(snap) = snapshot_node(self.tree.node(i)) {
                 next.insert(path.to_owned(), snap);
             }
         }

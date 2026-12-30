@@ -74,6 +74,12 @@ impl<S: SurfaceRevision> SurfaceDrawList for &[SurfaceDraw<S>] {
 /// threads.
 pub trait SurfaceBuildingBackend: Send {
     fn try_finish(&self, device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>>;
+
+    /// Waits for an in-flight pipeline build to finish (or compiles synchronously when no worker
+    /// thread is running), for one-shot captures that have no follow-up frame.
+    fn wait_finish(&self, device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>> {
+        self.try_finish(device)
+    }
 }
 
 /// Conditional `Send` bound matching `Renderer`'s cross-thread contract (`crates/rune/src/render/warmup.rs`):
@@ -129,6 +135,14 @@ pub trait SurfaceRendererBackend: MaybeSend {
     fn adopt_importer(&mut self, importer: Box<dyn Any>);
 
     fn set_srgb_blend(&mut self, enabled: bool);
+
+    fn set_target_format(&mut self, format: rune_gpu::TextureFormat) {
+        let _ = format;
+    }
+
+    fn set_edr_headroom(&mut self, headroom: f32) {
+        let _ = headroom;
+    }
 
     fn set_staging(&mut self, staging: rune_staging::Staging);
 
@@ -188,6 +202,17 @@ pub trait SurfaceRendererBackend: MaybeSend {
         format: rune_gpu::TextureFormat,
         blend: Blend,
     );
+
+    fn set_collect_sampled_surfaces(&self, enabled: bool) {
+        let _ = enabled;
+    }
+
+    fn collect_sampled_surfaces(
+        &self,
+        out: &mut Vec<rune_core::hosted_surface::SampledSurfaceFrame>,
+    ) {
+        out.clear();
+    }
 
     fn encode_waits(&self, encoder: &mut rune_gpu::CommandEncoder);
 

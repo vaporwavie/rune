@@ -1,6 +1,6 @@
 //! How Rune's glyphs approach CoreText's: the [`FontSmoothing`] modes and what each changes.
 
-pub use rune_text_types::raster::{FontSmoothing, user_font_smoothing_queried};
+pub use rune_text_types::raster::{FontSmoothing, TextTuning, user_font_smoothing_queried};
 #[doc(hidden)] pub use rune_text_types::raster::{
     Coverage, OutlineHint, cached_smoothing_allowed_by_user,
 };
@@ -112,6 +112,19 @@ pub const LINUX_GAMMA: [f32; 2] = [1.02, 0.83];
 /// heavier). With smoothing on, CoreText's dilation does that job, and with DirectWrite on
 /// Windows Skia's gamma tables do; coverage is drawn as is.
 #[doc(hidden)] pub fn coverage_exponent(mode: FontSmoothing, fill: [f32; 4], apple: bool, windows: bool) -> f32 {
+    coverage_exponent_with_gamma(mode, fill, apple, windows, None)
+}
+
+/// Like [`coverage_exponent`], optionally replacing the built-in `[black, white]` exponent pair
+/// (and skipping the built-in Windows mid-grey correction when an explicit override is supplied).
+#[doc(hidden)] pub fn coverage_exponent_with_gamma(
+    mode: FontSmoothing,
+    fill: [f32; 4],
+    apple: bool,
+    windows: bool,
+    gamma: Option<[f32; 2]>,
+) -> f32 {
+    let mode = mode.resolve_system();
     // DirectWrite masks already carry Skia's gamma for their text's luminance.
     let direct_write = matches!(mode, FontSmoothing::DirectWrite | FontSmoothing::ClearType) && windows;
     // Outline modes with Chromium's weight take its gamma on every OS, as the lab drew them.
@@ -122,10 +135,10 @@ pub const LINUX_GAMMA: [f32; 2] = [1.02, 0.83];
     // Chromium-weight outline modes on Apple platforms keep Windows' curve (as the lab drew them);
     // Linux (and other non-Windows, non-Apple targets) takes Linux Chromium's gamma across `Off`
     // and every Chromium-weight outline mode.
-    let [black, white] = if windows || apple { WINDOWS_GAMMA } else { LINUX_GAMMA };
+    let [black, white] = gamma.unwrap_or(if windows || apple { WINDOWS_GAMMA } else { LINUX_GAMMA });
     let luma = ((0.2126 * fill[0] + 0.7152 * fill[1] + 0.0722 * fill[2]) / fill[3]).clamp(0.0, 1.0);
     let line = black + (white - black) * luma;
-    if windows { line + windows_correction(luma * 255.0) } else { line }
+    if windows && gamma.is_none() { line + windows_correction(luma * 255.0) } else { line }
 }
 
 /// What Chromium's grayscale text on Windows adds to `WINDOWS_GAMMA`'s straight line, by the
@@ -153,4 +166,51 @@ fn windows_correction(luma: f32) -> f32 {
         prev = (at, by);
     }
     0.0
+}
+
+/// Removes the white-on-dark gamma Skia bakes into browser 2D canvas alpha masks (`platform_face`
+/// draws with `fillStyle = '#fff'`), recovering linear coverage before atlas upload so the shader's
+/// [`coverage_exponent`] is applied only once.
+///
+/// - Apple hosts (`apple`): CoreText on a transparent 2D canvas emits linear unsmoothed coverage,
+///   so `data` is left unchanged.
+/// - Windows hosts (`windows`): Skia's `SkMaskGamma` bucket 7 (`#fff`) reduces to pure IEC
+///   61966-2-1 `srgb_encode` (contrast tapers to zero at `lin_dst = 0`; see `windows::skia_gamma`),
+///   so `data` is mapped through its `srgb_decode` inverse LUT.
+/// - Linux and other non-Apple, non-Windows hosts: Skia bakes `LINUX_GAMMA[1]`, so `data` is
+///   mapped through the `1.0 / LINUX_GAMMA[1]` inverse LUT.
+#[doc(hidden)]
+pub fn unbake_platform_mask(data: &mut [u8], apple: bool, windows: bool) {
+    if apple {
+        return;
+    }
+    let lut = if windows {
+        static WINDOWS_LUT: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+        WINDOWS_LUT.get_or_init(|| {
+            std::array::from_fn(|i| {
+                let v = rune_core::color::srgb_decode(i as f32 / 255.0);
+                (255.0 * v + 0.5).floor().clamp(0.0, 255.0) as u8
+            })
+        })
+    } else {
+        static LINUX_LUT: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+        LINUX_LUT.get_or_init(|| {
+            let inv = 1.0 / LINUX_GAMMA[1];
+            std::array::from_fn(|i| {
+                let v = (i as f32 / 255.0).powf(inv);
+                (255.0 * v + 0.5).floor().clamp(0.0, 255.0) as u8
+            })
+        })
+    };
+    for byte in data {
+        *byte = lut[usize::from(*byte)];
+    }
+}
+
+/// Calls [`unbake_platform_mask`] with the host-OS flags from [`apple_coverage`] and
+/// [`windows_gamma`].
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[doc(hidden)]
+pub fn unbake_platform_mask_in_place(data: &mut [u8]) {
+    unbake_platform_mask(data, apple_coverage(), windows_gamma());
 }

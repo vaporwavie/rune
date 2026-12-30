@@ -2,7 +2,9 @@
 
 use alloc::vec::Vec;
 
-use rune_deflate::{Crc32, DEFAULT_LEVEL, DeflateScratch, compress_zlib_with_scratch};
+use rune_deflate::{
+    Crc32, DEFAULT_LEVEL, DeflateScratch, ZlibDeflater, compress_zlib_with_scratch,
+};
 
 use crate::error::{try_alloc_vec, try_alloc_zeroed};
 use crate::CodecError;
@@ -15,6 +17,13 @@ use super::{
 
 /// Maximum single `IDAT` payload length (16 MiB keeps chunks comfortably below PNG's 2 GiB cap).
 const MAX_IDAT_CHUNK: usize = 16 * 1024 * 1024;
+
+/// Maximum number of `tEXt` metadata entries accepted in [`EncodeOptions::text`].
+pub const MAX_TEXT_ENTRIES: usize = 64;
+
+/// Maximum aggregate encoded `tEXt` payload size in bytes (`keyword + NUL + value` across all
+/// entries in [`EncodeOptions::text`]).
+pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 /// Scanline filter selection strategy for PNG encoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,6 +66,16 @@ pub struct EncodeOptions<'a> {
     pub phys: Option<PixelDimensions>,
     /// Optional raw `eXIf` chunk payload.
     pub exif: Option<&'a [u8]>,
+    /// Optional uncompressed `tEXt` metadata entries as `(keyword, value)` pairs, emitted in order
+    /// before `IDAT` (defaults to `&[]`).
+    ///
+    /// Each `keyword` must encode to `1..=79` printable Latin-1 bytes (`0x20..=0x7E` or
+    /// `0xA1..=0xFF`) with no leading, trailing, or consecutive spaces. Each `value` must contain
+    /// only non-NUL Latin-1 characters (`U+0001..=U+00FF`). At most [`MAX_TEXT_ENTRIES`] entries
+    /// and [`MAX_TEXT_BYTES`] aggregate encoded payload bytes (`keyword + NUL + value`) are
+    /// accepted; invalid or oversized entries return [`CodecError::InvalidEncodeOptions`] before
+    /// allocating output buffers.
+    pub text: &'a [(&'a str, &'a str)],
 }
 
 impl Default for EncodeOptions<'_> {
@@ -72,6 +91,7 @@ impl Default for EncodeOptions<'_> {
             chrm: None,
             phys: None,
             exif: None,
+            text: &[],
         }
     }
 }
@@ -192,6 +212,7 @@ pub fn encode_raw(
         return Err(CodecError::InvalidBufferLength { expected, actual: data.len() });
     }
     let row_bytes = row_bytes_u64 as usize;
+    let text_wire_bytes = validate_text_entries(opts.text)?;
 
     let mut out = try_alloc_vec(64, isize::MAX as usize)?;
     out.extend_from_slice(&PNG_SIGNATURE);
@@ -223,8 +244,9 @@ pub fn encode_raw(
         if icc_bytes.len() > MAX_PNG_U31 as usize {
             return Err(CodecError::InvalidEncodeOptions);
         }
-        let mut payload = Vec::new();
-        write_latin1_keyword(name, &mut payload)?;
+        let kw_len = validate_latin1_keyword(name)?;
+        let mut payload = try_alloc_vec(kw_len + 2, isize::MAX as usize)?;
+        push_latin1(name, &mut payload);
         payload.push(0); // NUL terminator
         payload.push(0); // compression method = deflate/zlib
         compress_zlib_with_scratch(icc_bytes, level, &mut payload, &mut scratch);
@@ -268,84 +290,237 @@ pub fn encode_raw(
     if let Some(exif) = opts.exif {
         write_chunk(&mut out, *b"eXIf", exif)?;
     }
+    if text_wire_bytes > 0 {
+        out.try_reserve(text_wire_bytes).map_err(|_| CodecError::OutOfMemory)?;
+        for &(keyword, value) in opts.text {
+            write_text_chunk(&mut out, keyword, value);
+        }
+    }
 
-    // Filter all scanlines into a contiguous buffer and zlib-compress.
-    let stride = row_bytes.checked_add(1).ok_or(CodecError::OutOfMemory)?;
-    let filtered_len = stride.checked_mul(height as usize).ok_or(CodecError::OutOfMemory)?;
-    let mut filtered = try_alloc_zeroed(filtered_len, isize::MAX as usize)?;
+    // Filter and compress scanlines incrementally straight into `out` to avoid materializing the
+    // full filtered frame or a separate compressed staging buffer.
+    if level == 0 {
+        let add = stored_png_tail_len(row_bytes, height as usize)?;
+        out.try_reserve_exact(add).map_err(|_| CodecError::OutOfMemory)?;
+    }
     let bpp = (color_type.channels() * usize::from(bit_depth.bits())).div_ceil(8);
-    let mut candidate = if matches!(opts.filter, FilterStrategy::Adaptive) {
+    let mut best = if matches!(opts.filter, FilterStrategy::Adaptive) {
         try_alloc_zeroed(row_bytes, isize::MAX as usize)?
     } else {
         Vec::new()
     };
+    let mut candidate = if matches!(opts.filter, FilterStrategy::None) {
+        Vec::new()
+    } else {
+        try_alloc_zeroed(row_bytes, isize::MAX as usize)?
+    };
 
+    let mut idat_header = begin_idat(&mut out)?;
+    let mut deflater = ZlibDeflater::new(level);
     for y in 0..(height as usize) {
         let src = &data[y * row_bytes..(y + 1) * row_bytes];
         let prev = if y == 0 { &[][..] } else { &data[(y - 1) * row_bytes..y * row_bytes] };
-        let dst = &mut filtered[y * stride..(y + 1) * stride];
-        let (tag, body) = dst.split_at_mut(1);
-        let chosen = match opts.filter {
-            FilterStrategy::Adaptive => filter_row_adaptive(bpp, prev, src, body, &mut candidate),
-            FilterStrategy::None => {
-                filter_row(RowFilter::None, bpp, prev, src, body);
-                RowFilter::None
+        let (chosen, row) = match opts.filter {
+            FilterStrategy::Adaptive => {
+                filter_row_adaptive(bpp, prev, src, &mut best, &mut candidate)
             }
+            FilterStrategy::None => (RowFilter::None, src),
             FilterStrategy::Sub => {
-                filter_row(RowFilter::Sub, bpp, prev, src, body);
-                RowFilter::Sub
+                filter_row(RowFilter::Sub, bpp, prev, src, &mut candidate);
+                (RowFilter::Sub, candidate.as_slice())
             }
             FilterStrategy::Up => {
-                filter_row(RowFilter::Up, bpp, prev, src, body);
-                RowFilter::Up
+                filter_row(RowFilter::Up, bpp, prev, src, &mut candidate);
+                (RowFilter::Up, candidate.as_slice())
             }
             FilterStrategy::Average => {
-                filter_row(RowFilter::Average, bpp, prev, src, body);
-                RowFilter::Average
+                filter_row(RowFilter::Average, bpp, prev, src, &mut candidate);
+                (RowFilter::Average, candidate.as_slice())
             }
             FilterStrategy::Paeth => {
-                filter_row(RowFilter::Paeth, bpp, prev, src, body);
-                RowFilter::Paeth
+                filter_row(RowFilter::Paeth, bpp, prev, src, &mut candidate);
+                (RowFilter::Paeth, candidate.as_slice())
             }
         };
-        tag[0] = chosen as u8;
+        deflater.write(&[chosen as u8], &mut out, &mut scratch);
+        deflater.write(row, &mut out, &mut scratch);
+        split_overflow_idats(&mut out, &mut idat_header)?;
     }
     drop(candidate);
+    drop(best);
 
-    let mut compressed = Vec::new();
-    compress_zlib_with_scratch(&filtered, level, &mut compressed, &mut scratch);
-    drop(filtered);
-
-    for part in compressed.chunks(MAX_IDAT_CHUNK) {
-        write_chunk(&mut out, *b"IDAT", part)?;
-    }
+    deflater.finish(&mut out, &mut scratch);
+    finish_idat(&mut out, &mut idat_header)?;
     write_chunk(&mut out, *b"IEND", &[])?;
     Ok(out)
 }
 
-/// Validates and appends a PNG Latin-1 keyword (1..=79 printable bytes in `0x20..=0x7E` or
-/// `0xA1..=0xFF`, with no leading, trailing, or consecutive spaces).
-fn write_latin1_keyword(name: &str, out: &mut Vec<u8>) -> Result<(), CodecError> {
+/// Validates all `tEXt` entries against PNG Latin-1 rules and encoder bounds without allocating,
+/// returning their total encoded wire length (including 12-byte chunk framing per entry).
+fn validate_text_entries(entries: &[(&str, &str)]) -> Result<usize, CodecError> {
+    if entries.len() > MAX_TEXT_ENTRIES {
+        return Err(CodecError::InvalidEncodeOptions);
+    }
+    let mut total_payload = 0usize;
+    let mut total_wire = 0usize;
+    for &(keyword, value) in entries {
+        let kw_len = validate_latin1_keyword(keyword)?;
+        let remaining = MAX_TEXT_BYTES
+            .checked_sub(total_payload)
+            .and_then(|r| r.checked_sub(kw_len + 1))
+            .ok_or(CodecError::InvalidEncodeOptions)?;
+        let val_len = validate_latin1_text(value, remaining)?;
+        let payload_len = kw_len + 1 + val_len;
+        debug_assert!(payload_len <= MAX_PNG_U31 as usize);
+        total_payload += payload_len;
+        total_wire = total_wire
+            .checked_add(payload_len + 12)
+            .ok_or(CodecError::InvalidEncodeOptions)?;
+    }
+    Ok(total_wire)
+}
+
+/// Validates a PNG Latin-1 keyword (1..=79 printable bytes in `0x20..=0x7E` or `0xA1..=0xFF`,
+/// with no leading, trailing, or consecutive spaces) and returns its encoded byte length.
+fn validate_latin1_keyword(name: &str) -> Result<usize, CodecError> {
+    // Every Latin-1 scalar value is at most 2 UTF-8 bytes.
+    if name.is_empty() || name.len() > 79 * 2 {
+        return Err(CodecError::InvalidEncodeOptions);
+    }
+    let mut len = 0usize;
     let mut prev_space = false;
     for ch in name.chars() {
         let cp = ch as u32;
-        if !matches!(cp, 0x20..=0x7E | 0xA1..=0xFF) || out.len() >= 79 {
+        if !matches!(cp, 0x20..=0x7E | 0xA1..=0xFF) || len >= 79 {
             return Err(CodecError::InvalidEncodeOptions);
         }
-        let b = cp as u8;
-        if b == b' ' {
-            if out.is_empty() || prev_space {
+        if cp == u32::from(b' ') {
+            if len == 0 || prev_space {
                 return Err(CodecError::InvalidEncodeOptions);
             }
             prev_space = true;
         } else {
             prev_space = false;
         }
-        out.push(b);
+        len += 1;
     }
-    if out.is_empty() || prev_space {
+    if len == 0 || prev_space {
         return Err(CodecError::InvalidEncodeOptions);
     }
+    Ok(len)
+}
+
+/// Validates a PNG `tEXt` value (non-NUL Latin-1 scalar values `0x01..=0xFF`) within `max_len`
+/// encoded bytes and returns its encoded Latin-1 byte length.
+fn validate_latin1_text(value: &str, max_len: usize) -> Result<usize, CodecError> {
+    // Every Latin-1 scalar value is at most 2 UTF-8 bytes.
+    if value.len() > max_len.saturating_mul(2) {
+        return Err(CodecError::InvalidEncodeOptions);
+    }
+    if value.is_ascii() {
+        if value.len() > max_len || value.as_bytes().contains(&0) {
+            return Err(CodecError::InvalidEncodeOptions);
+        }
+        return Ok(value.len());
+    }
+    let mut len = 0usize;
+    for ch in value.chars() {
+        let cp = ch as u32;
+        if !matches!(cp, 0x01..=0xFF) || len >= max_len {
+            return Err(CodecError::InvalidEncodeOptions);
+        }
+        len += 1;
+    }
+    Ok(len)
+}
+
+/// Appends a pre-validated Latin-1 string (`U+0000..=U+00FF`) as single-byte ISO/IEC 8859-1.
+fn push_latin1(s: &str, out: &mut Vec<u8>) {
+    if s.is_ascii() {
+        out.extend_from_slice(s.as_bytes());
+    } else {
+        for ch in s.chars() {
+            debug_assert!((ch as u32) <= 0xFF);
+            out.push(ch as u8);
+        }
+    }
+}
+
+/// Appends one pre-validated `tEXt` chunk directly into `out` (caller must reserve capacity).
+fn write_text_chunk(out: &mut Vec<u8>, keyword: &str, value: &str) {
+    let header = out.len();
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(b"tEXt");
+    let data_start = out.len();
+    push_latin1(keyword, out);
+    out.push(0);
+    push_latin1(value, out);
+    let data_len = out.len() - data_start;
+    debug_assert!(data_len <= MAX_TEXT_BYTES && data_len <= MAX_PNG_U31 as usize);
+    out[header..header + 4].copy_from_slice(&(data_len as u32).to_be_bytes());
+    let mut hasher = Crc32::new();
+    hasher.update(&out[header + 4..]);
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
+}
+
+fn stored_png_tail_len(row_bytes: usize, height: usize) -> Result<usize, CodecError> {
+    let stride = row_bytes.checked_add(1).ok_or(CodecError::OutOfMemory)?;
+    let filtered_len = stride.checked_mul(height).ok_or(CodecError::OutOfMemory)?;
+    let blocks = filtered_len.div_ceil(65_535);
+    let zlib_len = blocks
+        .checked_mul(5)
+        .and_then(|n| n.checked_add(filtered_len))
+        .and_then(|n| n.checked_add(6))
+        .ok_or(CodecError::OutOfMemory)?;
+    let idat_chunks = zlib_len.div_ceil(MAX_IDAT_CHUNK);
+    idat_chunks
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(12))
+        .and_then(|n| n.checked_add(zlib_len))
+        .ok_or(CodecError::OutOfMemory)
+}
+
+fn begin_idat(out: &mut Vec<u8>) -> Result<usize, CodecError> {
+    out.try_reserve(8).map_err(|_| CodecError::OutOfMemory)?;
+    let header = out.len();
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(b"IDAT");
+    Ok(header)
+}
+
+fn split_overflow_idats(out: &mut Vec<u8>, idat_header: &mut usize) -> Result<(), CodecError> {
+    loop {
+        let header = *idat_header;
+        let data_start = header + 8;
+        if out.len() - data_start <= MAX_IDAT_CHUNK {
+            return Ok(());
+        }
+        let split = data_start + MAX_IDAT_CHUNK;
+        let tail_len = out.len() - split;
+        out[header..header + 4].copy_from_slice(&(MAX_IDAT_CHUNK as u32).to_be_bytes());
+        let mut hasher = Crc32::new();
+        hasher.update(&out[header + 4..split]);
+        let crc = hasher.finalize().to_be_bytes();
+        out.try_reserve(12).map_err(|_| CodecError::OutOfMemory)?;
+        out.resize(out.len() + 12, 0);
+        out.copy_within(split..split + tail_len, split + 12);
+        out[split..split + 4].copy_from_slice(&crc);
+        out[split + 4..split + 8].copy_from_slice(&[0; 4]);
+        out[split + 8..split + 12].copy_from_slice(b"IDAT");
+        *idat_header = split + 4;
+    }
+}
+
+fn finish_idat(out: &mut Vec<u8>, idat_header: &mut usize) -> Result<(), CodecError> {
+    split_overflow_idats(out, idat_header)?;
+    let header = *idat_header;
+    let data_len = out.len() - (header + 8);
+    debug_assert!(data_len <= MAX_IDAT_CHUNK);
+    out[header..header + 4].copy_from_slice(&(data_len as u32).to_be_bytes());
+    let mut hasher = Crc32::new();
+    hasher.update(&out[header + 4..]);
+    out.try_reserve(4).map_err(|_| CodecError::OutOfMemory)?;
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
     Ok(())
 }
 

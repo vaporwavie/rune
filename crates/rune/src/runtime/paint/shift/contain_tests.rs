@@ -9,15 +9,37 @@ fn rgb(r: f32, g: f32, b: f32) -> Color {
 
 fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
+fn resolve_instances<S: 'static>(rt: &Runtime<S>) -> Vec<Instance> {
+    let nodes = rt.spatial_nodes();
+    rt.instances.iter().map(|&inst| {
+        let sid = usize::from(inst.spatial_id());
+        let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { return inst };
+        assert_eq!(sn.opacity, 1.0, "unexpected non-unit spatial opacity");
+        let mut out = inst.with_spatial_id(0);
+        let [dx, dy] = sn.offset;
+        out.rect[0] += dx;
+        out.rect[1] += dy;
+        let c = inst.clip;
+        out.clip = [
+            if c[0] <= -9e5 { sn.clip[0] } else { (c[0] + dx).max(sn.clip[0]) },
+            if c[1] <= -9e5 { sn.clip[1] } else { (c[1] + dy).max(sn.clip[1]) },
+            if c[2] >= 9e5 { sn.clip[2] } else { (c[2] + dx).min(sn.clip[2]) },
+            if c[3] >= 9e5 { sn.clip[3] } else { (c[3] + dy).min(sn.clip[3]) },
+        ];
+        if out.fade == [0; 4] { out.fade = sn.fade; }
+        out
+    }).collect()
+}
+
 fn assert_bit_exact<S: 'static>(copied: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
-    let a = bytemuck::cast_slice::<Instance, u8>(&copied.instances);
-    let b = bytemuck::cast_slice::<Instance, u8>(&fresh.instances);
+    let copied_insts = resolve_instances(copied);
+    let fresh_insts = resolve_instances(fresh);
+    let a = bytemuck::cast_slice::<Instance, u8>(&copied_insts);
+    let b = bytemuck::cast_slice::<Instance, u8>(&fresh_insts);
     assert_eq!(a.len(), b.len(), "{label}: instance byte count differs");
     assert_eq!(a, b, "{label}: instances are not byte-identical");
 
@@ -464,6 +486,7 @@ fn shifted_paint_contained_self_ancestor_reuses_clean_children_bit_exact() {
 
 #[test]
 fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_layer_change() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         extra_layer: bool,
     }
@@ -643,7 +666,7 @@ fn paint_contained_half_quantum_zero_crossing_bails_and_matches_fresh() {
     let child_x = |rt: &Runtime<()>| {
         rt.instances
             .iter()
-            .find(|q| q.params[1] == crate::render::KIND_RECT && (q.rect[2] - 40.0).abs() < 0.5 && (q.fill[3] - 0.9).abs() < 0.02)
+            .find(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.rect[2] - 40.0).abs() < 0.5 && (q.fill[3] - 0.9).abs() < 0.02)
             .expect("uncentered-child rect instance")
             .rect[0]
     };
@@ -857,5 +880,100 @@ fn flat_rect_edge_straddling_card_reuses_shift_while_rounded_layered_and_shadow_
             }
             assert_bit_exact(&copy, &fresh, &format!("flat_edge_clip scale={scale} y={y}"));
         }
+    }
+}
+#[test]
+fn deep_scrolled_exiting_subtree_reuses_descendants_during_stationary_fade() {
+    const DT: f64 = 1.0 / 60.0;
+    let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let body = if *open {
+            col().key("viewer").size(320.0, 240.0).scroll(ScrollSpec { stick_bottom: false })
+                .transition(crate::Transition::opacity())
+                .child(
+                    col().key("md_root").w(300.0)
+                        .child(el().key("top-off").size(280.0, 20.0).fill(rgb(0.3, 0.3, 0.4)).hit())
+                        .child(el().key("spacer").size(280.0, 250_000.0))
+                        .child(el().key("hairline").size(280.0, 0.25).fill(rgb(0.4, 0.4, 0.4)))
+                        .children((0..8).map(|i| {
+                            row().key(format!("r-{i}")).size(280.0, 24.0).fill(rgb(0.2, 0.25, 0.35)).hit()
+                                .child(el().size(12.0, 8.0).fill(Color::WHITE))
+                        }))
+                        .child(el().key("tail").size(280.0, 400.0)),
+                )
+        } else {
+            col().key("start").size(320.0, 240.0).child(el().key("st").size(16.0, 16.0).fill(Color::BLACK))
+        };
+        col().key("root").size(320.0, 240.0).child(body)
+    }
+
+    let step = |strict: &mut Runtime<bool>, copy: &mut Runtime<bool>, fresh: &mut Runtime<bool>, dt: f64| {
+        strict.frame(dt);
+        copy.frame(dt);
+        fresh.paint.keep.or_insert().off_once = true;
+        fresh.frame(dt);
+    };
+
+    for scale in [1.0_f32, 1.25_f32] {
+        let make = |strict: bool, copies: bool| {
+            let mut rt = Runtime::new(true, view, (320.0, 240.0), Env::new(true, scale));
+            rt.set_system_reduced_motion(false);
+            if strict { rt.set_paint_keep_strict(true); }
+            if copies { rt.set_paint_keep_copies(true); }
+            rt
+        };
+        let (mut strict, mut copy, mut fresh) = (make(true, false), make(false, true), make(false, false));
+        step(&mut strict, &mut copy, &mut fresh, 0.0);
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|_, tx| { tx.instant(); tx.scroll_to_instant_f64("viewer", 0.0, 250_000.2); });
+        }
+        for _ in 0..4 { step(&mut strict, &mut copy, &mut fresh, DT); }
+
+        let vi0 = node_idx_by_key(&copy, "viewer");
+        let v_end0 = copy.paint.keep.or_init().recs[vi0].end_from(vi0);
+        let viewer_ids: Vec<_> = (vi0..v_end0).map(|i| copy.tree.node(i).id).collect();
+        let mi0 = node_idx_by_key(&copy, "md_root");
+        assert!(copy.paint.inh_scratch[mi0].dy.abs() > 65_536.0, "scale={scale}: expected dy past 65536 pt, got {}", copy.paint.inh_scratch[mi0].dy);
+        let r0_id = copy.tree.node(node_idx_by_key(&copy, "r-0")).id;
+        assert!(copy.hit.hits.iter().any(|(id, _)| *id == r0_id), "scale={scale}: r-0 must hit at bottom");
+
+        for r in [&mut strict, &mut copy, &mut fresh] { r.update(|open, _| *open = false); }
+        let mut copied_frames = 0usize;
+        #[cfg(debug_assertions)]
+        let mut reused_frames = 0usize;
+        for f in 0..40 {
+            step(&mut strict, &mut copy, &mut fresh, DT);
+            assert!(!copy.scene.exiting().is_empty(), "scale={scale} f={f}: viewer exited before reuse");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} f={f}: strict mismatch");
+            let label = format!("deep_exit_fade scale={scale} f={f}");
+            assert_bit_exact(&copy, &fresh, &label);
+            super::tests::assert_matches_fresh(&mut copy, &mut fresh, &label);
+            assert!(copy.hit.hits.iter().all(|(id, _)| !viewer_ids.contains(id)), "{label}: stale exiting hit");
+            let vi = node_idx_by_key(&copy, "viewer");
+            let mi = node_idx_by_key(&copy, "md_root");
+            let m_end = copy.paint.keep.or_init().recs[mi].end_from(mi);
+            for idx in mi..m_end {
+                let (ch, fh) = (copy.paint.inh_scratch[idx], fresh.paint.inh_scratch[idx]);
+                assert_eq!(ch.opacity.to_bits(), fh.opacity.to_bits(), "{label}: opacity[{idx}]");
+                assert!(copy.paint.inh_mod_of(&ch).eq_bits(fresh.paint.inh_mod_of(&fh)), "{label}: inh_mod[{idx}]");
+                let (cc, fc) = (copy.paint.inh_cold_of(&ch), fresh.paint.inh_cold_of(&fh));
+                assert!(f64_same(cc.scroll_dy_err, fc.scroll_dy_err), "{label}: scroll_dy_err[{idx}]");
+                assert!(f64_same(cc.scroll_rigid_err, fc.scroll_rigid_err), "{label}: scroll_rigid_err[{idx}]");
+            }
+            let vh = copy.paint.inh_scratch[vi];
+            if f >= 1 && vh.opacity > contain::EFF_OPACITY_MIN && vh.opacity < 0.99 && copy.paint_keep_last_kept() >= m_end - mi {
+                copied_frames += 1;
+            }
+            #[cfg(debug_assertions)]
+            if f >= 1 && strict.paint.keep.or_init().verify_shift[node_idx_by_key(&strict, "md_root")]
+                .is_some_and(|p| p.eff_opacity_base_xor != 0 && !p.has_scroll_err)
+            {
+                reused_frames += 1;
+            }
+            if copied_frames >= 3 { break; }
+        }
+        assert!(copied_frames >= 1, "scale={scale}: expected PaintKeep reuse during deep-scrolled exit fade");
+        #[cfg(debug_assertions)]
+        assert!(reused_frames >= 1, "scale={scale}: expected stationary eff_opacity plan without has_scroll_err");
     }
 }

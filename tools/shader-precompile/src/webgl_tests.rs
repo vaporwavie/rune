@@ -153,7 +153,7 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
         ("inline_cutout.wgsl".into(), format!("{clip}\n{}", extract_raw_wgsl(&read_lf(&root, "crates/rune-render-fx/src/layers/cutout/wgsl.rs"), "pub const WGSL: &str = r#\"")), Vec::new()),
         ("glyph_compact.wgsl".into(), format!("{clip}\n{}", read_lf(&root, "crates/rune-render-core/src/shaders/glyph_compact.wgsl")), Vec::new()),
     ];
-    for kind in [0u32, 1, 2, 7, 8] {
+    for kind in [0u32, 1, 2, 4, 7, 8] {
         cases.push((format!("uber_pinned_k{kind}"), pinned_wgsl(&windfoil, kind), Vec::new()));
         cases.push((format!("uber_pinned_classic_k{kind}"), pinned_wgsl(&classic, kind), Vec::new()));
     }
@@ -197,7 +197,7 @@ fn fs() -> @location(0) vec4<f32> {
 fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
     let root = repo_root();
     let nested = "let/* outer /* inner */ outer */x: f32 = 1.0; // trailing\n\n   let   y = x;\n";
-    assert_eq!(minify_wgsl(nested), "let x: f32 = 1.0;\nlet y = x;");
+    assert_eq!(minify_wgsl(nested), "let x:f32=1.0;let y=x;");
 
     let clip_raw = read_lf(&root, "crates/rune-render-core/src/shaders/clip.wgsl");
     let shader_raw = read_lf(&root, "crates/rune-render-core/src/shaders/shader.wgsl");
@@ -236,9 +236,9 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
     assert_eq!(shader.matches(&glyph_anchor).count(), 1);
     let classic = format!("{clip}\n{shader}");
     let windfoil = format!("{clip}\n{}\n{outline}", shader.replacen(&glyph_anchor, &outline_branch, 1));
-    assert_eq!(windfoil.matches("const PINNED_KIND: f32 = -1.0;").count(), 1);
-    assert_eq!(windfoil.matches("@fragment\nfn fs(i: Out) -> @location(0) vec4<f32> {").count(), 1);
-    assert_eq!(windfoil.matches("const OUTLINE_SUBPIXEL: bool = false;").count(), 1);
+    assert_eq!(windfoil.matches("const PINNED_KIND:f32=-1.0;").count(), 1);
+    assert_eq!(windfoil.matches("@fragment fn fs(i:Out)->@location(0)vec4<f32>{").count(), 1);
+    assert_eq!(windfoil.matches("const OUTLINE_SUBPIXEL:bool=false;").count(), 1);
 
     for (label, src, c) in [
         ("minified classic", classic, vec![]),
@@ -300,4 +300,43 @@ fn blur_atlas_shaders_translate_to_valid_webgl2_glsl() {
     let comp = format!("{clip}\n{}", read_lf(&root, "crates/rune-render-fx/src/shaders/blur_atlas_composite.wgsl"));
     check_webgl2_shader("blur_atlas_blur", &blur, &[]).unwrap_or_else(|e| panic!("{e}"));
     check_webgl2_shader("blur_atlas_composite", &comp, &[]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn runtime_wgsl_shaders_validate_in_naga() {
+    let root = repo_root();
+    let paint_rs = read_lf(&root, "crates/rune-render-fx/src/paint_shader/wgsl.rs");
+    let common = extract_raw_wgsl(&paint_rs, "pub(crate) const COMMON_WGSL: &str = r#\"");
+    let paint_body = extract_raw_wgsl(&paint_rs, "pub(super) const BODY_WGSL: &str = r#\"");
+    let effect_rs = read_lf(&root, "crates/rune-render-fx/src/render_effect/wgsl.rs");
+    let effect_body = extract_raw_wgsl(&effect_rs, "pub(super) const BODY_WGSL: &str = r#\"");
+
+    let grade_rs = read_lf(&root, "crates/rune-media-av/src/grade/shader.rs");
+    let grade_base = extract_raw_wgsl(&grade_rs, "    out.push_str(\n        r#\"");
+    let grade_temporal = extract_raw_wgsl(&grade_rs, "        out.push_str(\n            r#\"");
+    let grade_hist1 = crate::inventory::extract_escaped_wgsl(
+        &grade_rs,
+        "        if depth == 1 {\n            out.push_str(\"",
+    );
+    let grade_hist2 = crate::inventory::extract_escaped_wgsl(
+        &grade_rs,
+        "        } else {\n            out.push_str(\"",
+    );
+    let grade_tail = "fn grade_custom(a: vec4<f32>, b: vec4<f32>, uv: vec2<f32>, p: array<vec4<f32>, 4>) -> vec4<f32> { return a + b * 0.0 + vec4<f32>(uv * 0.0, f32(grade_frame_index() + grade_history_count()) * 0.0, p[0].x * 0.0); }\n@fragment fn fs_custom(in: VsOut) -> @location(0) vec4<f32> { return grade_custom(grade_sample(in.uv), grade_sample_secondary(in.uv), in.uv, array<vec4<f32>, 4>(u.v0, u.v1, u.v2, u.v3)); }\n";
+
+    let cases = [
+        ("render_effect", format!("{common}\n{effect_body}")),
+        ("paint_shader", format!("{common}\n{paint_body}")),
+        ("grade_temporal_d1", format!("{grade_base}{grade_temporal}{grade_hist1}{grade_tail}")),
+        ("grade_temporal_d2", format!("{grade_base}{grade_temporal}{grade_hist2}{grade_tail}")),
+    ];
+    for (name, src) in &cases {
+        let m = wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&m)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for (name, src) in &cases[..2] {
+        check_webgl2_shader(name, src, &[]).unwrap_or_else(|e| panic!("{e}"));
+    }
 }

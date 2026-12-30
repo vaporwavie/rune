@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth_session;
 pub mod frame;
 pub mod motion_gate;
 pub mod native_view;
@@ -151,7 +152,7 @@ pub mod foreground {
         requests: Vec<ForegroundRequest>,
     }
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static CAPTURE: RefCell<CaptureSlot> = const {
             RefCell::new(CaptureSlot {
                 #[cfg(any(test, feature = "test-support"))]

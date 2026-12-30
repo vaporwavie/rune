@@ -129,8 +129,8 @@ fn underlined_long_line_scans_items_once_and_matches_underline_edges() {
     );
 
     // Every underline rect must match the per-run `underline_edges` calculation exactly.
-    let y = (origin[1] + line.metrics().baseline + 2.0 * scale).round();
-    let h = scale.max(1.0);
+    let (off, h) = super::super::underline::underline_metrics(14.0 * scale, scale, None, None);
+    let y = (origin[1] + line.metrics().baseline + off).round();
     let mut expected = Vec::new();
     for item in line.items() {
         let PositionedItem::GlyphRun(gr) = item else { continue };
@@ -161,22 +161,33 @@ fn underline_and_strikethrough_preserve_positions_and_thickness() {
     ];
     let layout = ts.layout_rich(text, &spans, TextStyle::new(14.0, 400.0), scale, None);
     let line = layout.get(0).expect("single line");
-    let y_ul = (origin[1] + line.metrics().baseline + 2.0 * scale).round();
 
     let mut decos = Vec::new();
     ts.decorations(&layout, &spans, scale, origin, &mut decos);
     let mut expected_ul = Vec::new();
     for item in line.items() {
         let PositionedItem::GlyphRun(gr) = item else { continue };
-        let ink = gr.span_id();
-        if ink == 0 {
-            continue;
+        let (off, h_ul) = super::super::underline::underline_metrics(gr.font_size(), scale, None, None);
+        let y_ul = (origin[1] + gr.baseline() + off).round();
+        let mut push_ul = |sx: f32, sw: f32, c: Color| {
+            let (l, r) = underline_edges(&line, origin[0], sx, sx + sw);
+            super::skip_ink::for_each_skip_ink_segment(&line, origin, l, r, y_ul, h_ul, h_ul, scale, |a, b| {
+                expected_ul.push(([a, y_ul, b - a, h_ul], c));
+            });
+        };
+        let mut cx = gr.offset();
+        let (mut cur, mut sx, mut sw) = (None::<Color>, 0.0f32, 0.0f32);
+        for cl in gr.visual_clusters() {
+            let b = cl.text_range().start as u32;
+            let uc = spans.iter().rev().find(|s| s.start <= b && b < s.end && s.affects_layout()).and_then(|s| s.underline);
+            let adv = cl.advance();
+            if uc == cur { sw += adv; } else {
+                if let Some(c) = cur { push_ul(sx, sw, c); }
+                (cur, sx, sw) = (uc, cx, adv);
+            }
+            cx += adv;
         }
-        let s = &spans[ink as usize - 1];
-        if let Some(uc) = s.underline {
-            let (l, r) = underline_edges(&line, origin[0], gr.offset(), gr.offset() + gr.advance());
-            expected_ul.push(([l, y_ul, r - l, scale.max(1.0)], uc));
-        }
+        if let Some(c) = cur { push_ul(sx, sw, c); }
     }
     let actual_ul: Vec<_> = decos.iter().map(|d| (d.rect, d.color)).collect();
     assert_eq!(actual_ul, expected_ul);
@@ -268,59 +279,51 @@ fn reference_decorations_with_rings(
         let mut line_end = None;
         for item in line.items() {
             let PositionedItem::GlyphRun(gr) = item else { continue };
-            let ink = gr.span_id();
-            if ink == 0 {
-                continue;
+            let mut segs: Vec<(usize, f32, f32, u32)> = Vec::new();
+            let mut cx = gr.offset();
+            for cl in gr.visual_clusters() {
+                let (cr, adv) = (cl.text_range(), cl.advance());
+                let hit = layout_spans.iter().enumerate().rev().find(|(_, s)| s.start <= cr.start as u32 && (cr.start as u32) < s.end).map(|(i, _)| i + 1).unwrap_or(0);
+                if let Some(last) = segs.last_mut().filter(|l| l.0 == hit) { last.2 += adv; last.3 = last.3.max(cr.end as u32); }
+                else { segs.push((hit, cx, adv, cr.end as u32)); }
+                cx += adv;
             }
-            let Some(&s) = layout_spans.get(ink as usize - 1) else { continue };
-            let x0 = origin[0] + gr.offset();
-            let w = gr.advance();
-            if let Some(bg) = s.bg {
-                let ring = rings
-                    .iter()
-                    .rev()
-                    .find(|&&(ra, rb, _, rw)| rw > 0.0 && ra < s.end && s.start < rb)
-                    .map(|&(_, _, c, rw)| (c, rw * scale));
-                let pad = s.bg_pad * scale;
-                let fm = gr.run().font_metrics();
-                let cap = fm.cap_height.unwrap_or(gr.run().font_size() * 0.7);
-                let base = origin[1] + m.baseline;
-                let (top, bot) = if s.mono {
-                    (base.round() - fm.ascent.round(), base.round() + fm.descent.round())
-                } else {
-                    ((base - cap * 1.35).round(), (base + cap * 0.55).round())
-                };
-                let (l, r) = ((x0 - pad).round(), (x0 + w + pad).round());
-                let rect = [l, top, r - l, bot - top];
-                let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                let merge = last_bg.is_some_and(|i: usize| {
-                    let (d, old_ring) = out[i].paint();
-                    d.color == bg
-                        && old_ring == ring
-                        && (d.radius - radius).abs() < 1e-3
-                        && d.rect[1] < bot
-                        && top < d.rect[1] + d.rect[3]
-                        && (d.rect[0] + d.rect[2] - rect[0] - 2.0 * pad).abs() < 1.5
-                });
-                if merge {
-                    let painted = &mut out[last_bg.unwrap()];
-                    let (d, _) = painted.paint();
-                    if rect[2] > d.rect[2] {
-                        (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
+            for (ink, sub_off, w, seg_e) in segs {
+                let Some(s) = ink.checked_sub(1).and_then(|i| layout_spans.get(i).copied()) else { continue };
+                let x0 = origin[0] + sub_off;
+                if let Some(bg) = s.bg {
+                    let ring = rings.iter().rev().find(|&&(ra, rb, _, rw)| rw > 0.0 && ra < s.end && s.start < rb).map(|&(_, _, c, rw)| (c, rw * scale));
+                    let pad = s.bg_pad * scale;
+                    let (fm, base) = (gr.run().font_metrics(), origin[1] + m.baseline);
+                    let cap = fm.cap_height.unwrap_or(gr.run().font_size() * 0.7);
+                    let (top, bot) = if s.mono { (base.round() - fm.ascent.round(), base.round() + fm.descent.round()) } else { ((base - cap * 1.35).round(), (base + cap * 0.55).round()) };
+                    let (l, r) = ((x0 - pad).round(), (x0 + w + pad).round());
+                    let (rect, byte) = ([l, top, r - l, bot - top], seg_e.min(s.end).saturating_sub(1));
+                    let merge = last_bg.is_some_and(|i: usize| {
+                        let (d, old_ring) = out[i].paint();
+                        d.color == bg && old_ring == ring && (d.radius - radius).abs() < 1e-3 && d.rect[1] < bot && top < d.rect[1] + d.rect[3] && (d.rect[0] + d.rect[2] - rect[0] - 2.0 * pad).abs() < 1.5
+                    });
+                    if merge {
+                        let painted = &mut out[last_bg.unwrap()];
+                        let (d, _) = painted.paint();
+                        if rect[2] > d.rect[2] { (d.rect[1], d.rect[3]) = (rect[1], rect[3]); }
+                        d.rect[2] = rect[0] + rect[2] - d.rect[0];
+                        painted.extend_to(byte);
+                    } else {
+                        last_bg = Some(out.len());
+                        out.push(PaintedDeco::new(Deco { rect, color: bg, radius }, ring, byte));
                     }
-                    d.rect[2] = rect[0] + rect[2] - d.rect[0];
-                    painted.extend_to(byte);
-                } else {
-                    last_bg = Some(out.len());
-                    out.push(PaintedDeco::new(Deco { rect, color: bg, radius }, ring, byte));
                 }
-            }
-            if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
-                let y = (origin[1] + m.baseline + 2.0 * scale).round();
-                let end = *line_end.get_or_insert_with(|| super::super::underline::line_end(&line));
-                let (l, r) = super::super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
-                let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte).as_line());
+                if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
+                    let (off, h) = super::super::underline::underline_metrics(gr.font_size(), scale, None, None);
+                    let y = (origin[1] + m.baseline + off).round();
+                    let end = *line_end.get_or_insert_with(|| super::super::underline::line_end(&line));
+                    let (l, r) = super::super::underline::underline_edges_with_end(end, origin[0], sub_off, sub_off + w);
+                    let byte = seg_e.min(s.end).saturating_sub(1);
+                    super::skip_ink::for_each_skip_ink_segment(&line, origin, l, r, y, h, h, scale, |sx0, sx1| {
+                        out.push(PaintedDeco::new(Deco { rect: [sx0, y, sx1 - sx0, h], color: uc, radius: 0.0 }, None, byte).as_line());
+                    });
+                }
             }
         }
     }
@@ -776,7 +779,7 @@ fn range_boxes_matches_linear_scan_across_multiline_pills_and_inline_only_lines(
         wrap_anywhere: false,
         pretty: false,
         total_fit: false,
-        redacted: false, masked_display: false,
+        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
         by_line: false,
         by_paragraph: false,
         dir: TextDir::Fixed(Flow::Ltr), language: None,
@@ -937,7 +940,7 @@ fn strike_and_highlight_match_reference_for_unsorted_overlaps_bidi_and_paragraph
             wrap_anywhere: false,
             pretty: false,
             total_fit: false,
-            redacted: false, masked_display: false,
+            redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, wrap_trailing_spaces: false, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false, word_spacing: 0.0, font_width: crate::FontWidth::NORMAL, font_synthesis: crate::FontSynthesis::ALL,
             by_line: false,
             by_paragraph: true,
             dir: TextDir::Fixed(Flow::Ltr), language: None,

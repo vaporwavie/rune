@@ -18,7 +18,7 @@ use crate::metrics::{
 };
 use crate::name::Name;
 use crate::ot::{Gdef, Gpos, Gsub, ShapeBuffer, ShapePlan};
-use crate::outline::{GlyphMetrics, OutlineSink, outline_glyph, outline_glyph_scaled};
+use crate::outline::{DynSink, GlyphMetrics, OutlineSink, outline_glyph_dyn, outline_glyph_scaled_dyn};
 use crate::var::{
     Avar, Fvar, has_non_zero_coords, normalize_coords, try_normalize_coords_into_slice,
 };
@@ -39,6 +39,7 @@ const TTC_V1_HEADER_LEN: usize = 12;
 const TTC_V2_TRAILER_LEN: usize = 12;
 const SFNT_HEADER_LEN: usize = 12;
 const TABLE_RECORD_LEN: usize = 16;
+const MAX_TTC_FACES: u32 = 1024;
 
 #[inline]
 const fn is_sfnt_version(version: u32) -> bool {
@@ -67,9 +68,7 @@ pub fn face_count(data: &[u8]) -> Result<u32, FontError> {
     if count == 0 {
         return Err(FontError::InvalidSignature);
     }
-    let table_bytes = (count as usize)
-        .checked_mul(4)
-        .ok_or(FontError::Overflow)?;
+    let table_bytes = (count as usize).checked_mul(4).ok_or(FontError::Overflow)?;
     let required = TTC_V1_HEADER_LEN
         .checked_add(table_bytes)
         .and_then(|n| n.checked_add(trailer))
@@ -77,7 +76,7 @@ pub fn face_count(data: &[u8]) -> Result<u32, FontError> {
     if required > data.len() {
         return Err(FontError::UnexpectedEof);
     }
-    Ok(count)
+    Ok(count.min(MAX_TTC_FACES))
 }
 
 /// Single entry in an SFNT table directory.
@@ -534,7 +533,7 @@ impl<'a> FontRef<'a> {
         let Some(fvar) = self.fvar()? else {
             return Ok(());
         };
-        let avar = self.avar()?;
+        let avar = self.avar().ok().flatten();
         normalize_coords(&fvar, avar.as_ref(), settings, out)
     }
 
@@ -551,11 +550,12 @@ impl<'a> FontRef<'a> {
         let Some(fvar) = self.fvar()? else {
             return Ok(0);
         };
-        let avar = self.avar()?;
+        let avar = self.avar().ok().flatten();
         try_normalize_coords_into_slice(&fvar, avar.as_ref(), settings, out)
     }
 
     /// Emits a glyph outline in font units (y-up) at the given normalized variation coordinates.
+    #[inline]
     pub fn outline_glyph<S: OutlineSink + ?Sized>(
         &self,
         gid: GlyphId,
@@ -563,10 +563,11 @@ impl<'a> FontRef<'a> {
         scratch: &mut GlyphScratch,
         sink: &mut S,
     ) -> Result<GlyphMetrics, FontError> {
-        outline_glyph(self, gid, coords, scratch, sink)
+        outline_glyph_dyn(self, gid, coords, scratch, &mut DynSink(sink))
     }
 
     /// Emits a glyph outline multiplied by `scale` at the given normalized variation coordinates.
+    #[inline]
     pub fn outline_glyph_scaled<S: OutlineSink + ?Sized>(
         &self,
         gid: GlyphId,
@@ -575,7 +576,7 @@ impl<'a> FontRef<'a> {
         scratch: &mut GlyphScratch,
         sink: &mut S,
     ) -> Result<GlyphMetrics, FontError> {
-        outline_glyph_scaled(self, gid, coords, scale, scratch, sink)
+        outline_glyph_scaled_dyn(self, gid, coords, scale, scratch, &mut DynSink(sink))
     }
 
     /// Parses the legacy `kern` table, if present.

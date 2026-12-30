@@ -466,6 +466,9 @@ const REGISTER_CASES: &[(&str, fn())] = &[
     ("on_a11y_action", || {
         let _ = el().on_a11y_action(|_: &mut (), _, _: a11y::Action, _: &mut Tx| false);
     }),
+    ("on_a11y_text_action", || {
+        let _ = el().on_a11y_text_action(|_: &mut (), _: a11y::A11yTextAction, _: &mut Tx| false);
+    }),
     ("on_magic_tap", || {
         let _ = el().on_magic_tap(|_: &mut (), _: &mut Tx| false);
     }),
@@ -538,6 +541,7 @@ fn run_child_case(case: &str) {
         "effect_backdrop_coalesce" => run_effect_case(case, |e| e.effect_backdrop_coalesce(true)),
         "effect_applies_opacity" => run_effect_case(case, |e| e.effect_applies_opacity(false)),
         "effect_data" => run_effect_case(case, |e| e.effect_data([1.0, 2.0, 3.0, 4.0])),
+        "live_effect_data" => run_effect_case(case, |e| e.live_effect_data(0, &rune::Live::new(1.0))),
         "effect_fallback" => run_effect_case(case, |e| e.effect_fallback(Color::WHITE)),
         "effect_fallback_border" => {
             run_effect_case(case, |e| e.effect_fallback_border(1.0, Color::BLACK))
@@ -582,6 +586,7 @@ fn layer_effects_hook_isolation_matrix() {
         "effect_backdrop_coalesce",
         "effect_applies_opacity",
         "effect_data",
+        "live_effect_data",
         "effect_fallback",
         "effect_fallback_border",
         "press_toggle_fade",

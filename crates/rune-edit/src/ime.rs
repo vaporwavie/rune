@@ -270,10 +270,13 @@ pub(super) fn step<'a>(composition: &mut Composition, event: Event<'a>) -> Effec
         (Composition::Idle, Event::Ime(Ime::Select(range))) => {
             Effects::one(Effect::Select(range.clone()))
         }
-        // Mid-composition the input method converts what it already has.
-        (old @ Composition::Composing(_), Event::Ime(Ime::Select(_))) => {
+        // Mid-composition reconversion (such as Windows `IMR_CONFIRMRECONVERTSTRING` arriving
+        // while a composition is already open) moves the underlying replacement range while
+        // keeping the active composition intact and dropping its cached preedit display map.
+        (mut old @ Composition::Composing(_), Event::Ime(Ime::Select(range))) => {
+            old.forget_display_map();
             *composition = old;
-            Effects::none()
+            Effects::one(Effect::Select(range.clone()))
         }
         (old, Event::Ime(Ime::Enabled | Ime::Disabled)) => {
             *composition = old;
@@ -376,6 +379,26 @@ impl crate::TextEdit {
     /// byte range of its cursor or selection in it.
     pub fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
         self.composition.preedit()
+    }
+
+    /// The field's text with any active IME preedit spliced in place of the current selection.
+    ///
+    /// Returns a borrowed view of [`Self::text`] with zero allocation when no preedit is active.
+    /// Concealed and replacement display transforms are not applied; byte offsets match
+    /// `El::spans_with_preedit`.
+    pub fn text_with_preedit(&self) -> std::borrow::Cow<'_, str> {
+        let Some((pre, _)) = self.preedit() else {
+            return std::borrow::Cow::Borrowed(&self.text);
+        };
+        let (a, b) = self.range();
+        if pre.is_empty() && a == b {
+            return std::borrow::Cow::Borrowed(&self.text);
+        }
+        let mut out = String::with_capacity((self.text.len() - (b - a)) + pre.len());
+        out.push_str(&self.text[..a]);
+        out.push_str(pre);
+        out.push_str(&self.text[b..]);
+        std::borrow::Cow::Owned(out)
     }
 
     /// An input method is composing in this field.

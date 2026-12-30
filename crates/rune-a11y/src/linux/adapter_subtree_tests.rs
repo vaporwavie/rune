@@ -440,3 +440,296 @@ fn document_offscreen_rows_keep_visible_and_omit_showing_until_onscreen() {
         "expected StateChanged(Showing, false)"
     );
 }
+
+#[test]
+fn fx_backed_selection_coalescing_and_dbus_encoded_maps_preserve_results() {
+    use rune_dbus::EncodedBody;
+
+    use super::super::wire::RelationType;
+
+    let mut doc = with_children(Role::Document, &[NodeId(2), NodeId(3)]);
+    doc.set_label("Spec");
+    doc.set_url("https://example.com");
+
+    let mut menu = with_children(Role::Menu, &[NodeId(4), NodeId(5)]);
+    menu.set_placeholder("pick");
+    menu.push_controlled(NodeId(3));
+
+    let mut item_a = Node::new(Role::MenuItem);
+    item_a.set_selected(false);
+    let mut item_b = Node::new(Role::MenuItem);
+    item_b.set_selected(false);
+
+    let initial = TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+            (NodeId(1), doc),
+            (NodeId(2), menu),
+            (NodeId(3), Node::new(Role::Button)),
+            (NodeId(4), item_a),
+            (NodeId(5), item_b),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    };
+    let (mut adapter, log) = build_adapter(initial);
+    log.lock().unwrap().clear();
+
+    // Selecting two items in one update must coalesce into a single `SelectionChanged` on `Menu`.
+    let mut sel_a = Node::new(Role::MenuItem);
+    sel_a.set_selected(true);
+    let mut sel_b = Node::new(Role::MenuItem);
+    sel_b.set_selected(true);
+    adapter.update(update(vec![(NodeId(4), sel_a), (NodeId(5), sel_b)]));
+    let selection_events = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|sig| {
+            matches!(
+                sig,
+                TestSignal::Event(Event::Object {
+                    target: NodeIdOrRoot::Node(NodeId(2)),
+                    event: ObjectEvent::SelectionChanged,
+                })
+            )
+        })
+        .count();
+    assert_eq!(selection_events, 1);
+
+    let doc_attrs = adapter.platform_node(NodeId(1)).document_attributes().unwrap();
+    assert_eq!(doc_attrs.get("Title").map(String::as_str), Some("Spec"));
+    assert_eq!(doc_attrs.get("URI").map(String::as_str), Some("https://example.com"));
+    assert_eq!(
+        adapter.platform_node(NodeId(1)).document_attribute_value("title").unwrap(),
+        "Spec"
+    );
+    EncodedBody::encode(&(doc_attrs,)).expect("document_attributes must encode for D-Bus");
+
+    let menu_attrs = adapter.platform_node(NodeId(2)).attributes().unwrap();
+    assert_eq!(menu_attrs.get("placeholder-text").map(String::as_str), Some("pick"));
+    EncodedBody::encode(&(menu_attrs,)).expect("attributes must encode for D-Bus");
+
+    let rels = adapter.platform_node(NodeId(2)).relation_set(|id| id).unwrap();
+    assert_eq!(rels.get(&RelationType::ControllerFor).map(Vec::as_slice), Some(&[NodeId(3)][..]));
+}
+
+#[test]
+fn application_role_maps_to_embedded_78_not_application_75() {
+    use super::super::wire::AtspiRole;
+
+    let (adapter, _log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+            (NodeId(1), Node::new(Role::Application)),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+    assert_eq!(adapter.platform_node(NodeId(1)).role().unwrap(), AtspiRole::Embedded);
+    assert_eq!(AtspiRole::Embedded as u32, 78);
+    assert_eq!(adapter.platform_root().role(), AtspiRole::Application);
+    assert_eq!(AtspiRole::Application as u32, 75);
+}
+
+#[test]
+fn popup_menu_emits_showing_after_registration_and_before_defunct() {
+    let mut root = bounded(Role::Window, 0.0, 300.0);
+    root.set_children(vec![NodeId(1)]);
+    let field = bounded(Role::Button, 0.0, 40.0);
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![(NodeId(0), root), (NodeId(1), field)],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    });
+    log.lock().unwrap().clear();
+
+    // Open a menu containing a menu item, alongside a plain non-popup button.
+    let mut root_open = bounded(Role::Window, 0.0, 300.0);
+    root_open.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+    let plain_btn = bounded(Role::Button, 40.0, 80.0);
+    let mut menu = bounded(Role::Menu, 0.0, 100.0);
+    menu.set_label("Menu");
+    menu.set_children(vec![NodeId(4)]);
+    let mut item = bounded(Role::MenuItem, 0.0, 30.0);
+    item.set_label("Open");
+    adapter.update(update(vec![
+        (NodeId(0), root_open),
+        (NodeId(2), plain_btn),
+        (NodeId(3), menu),
+        (NodeId(4), item),
+    ]));
+
+    let showing_pos = |sigs: &[TestSignal], id: NodeId, want: bool| {
+        sigs.iter().position(|sig| {
+            matches!(
+                sig,
+                TestSignal::Event(Event::Object {
+                    target: NodeIdOrRoot::Node(t),
+                    event: ObjectEvent::StateChanged(State::Showing, active),
+                }) if *t == id && *active == want
+            )
+        })
+    };
+    let reg_pos = |sigs: &[TestSignal], id: NodeId| {
+        sigs.iter().position(|sig| {
+            matches!(sig, TestSignal::RegisterInterfaces { id: t, .. } if *t == id)
+        })
+    };
+
+    {
+        let sigs = log.lock().unwrap();
+        let menu_reg = reg_pos(&sigs, NodeId(3)).expect("menu registered");
+        let item_reg = reg_pos(&sigs, NodeId(4)).expect("item registered");
+        let child_add = sigs
+            .iter()
+            .position(|sig| {
+                matches!(
+                    sig,
+                    TestSignal::Event(Event::Object {
+                        target: NodeIdOrRoot::Node(NodeId(0)),
+                        event: ObjectEvent::ChildAdded(_, NodeId(3)),
+                    })
+                )
+            })
+            .expect("menu ChildAdded");
+        let menu_show = showing_pos(&sigs, NodeId(3), true).expect("menu showing=1");
+        let item_show = showing_pos(&sigs, NodeId(4), true).expect("item showing=1");
+        assert!(menu_show > menu_reg && menu_show > item_reg && menu_show > child_add);
+        assert!(item_show > item_reg && item_show > child_add);
+        assert_eq!(showing_pos(&sigs, NodeId(2), true), None, "plain button must not emit showing");
+    }
+    log.lock().unwrap().clear();
+
+    // Close (remove) the menu and the plain button.
+    let mut root_closed = bounded(Role::Window, 0.0, 300.0);
+    root_closed.set_children(vec![NodeId(1)]);
+    adapter.update(update(vec![(NodeId(0), root_closed)]));
+
+    {
+        let sigs = log.lock().unwrap();
+        let menu_hide = showing_pos(&sigs, NodeId(3), false).expect("menu showing=0");
+        let menu_defunct = sigs.iter().position(|s| is_defunct(s, NodeId(3))).expect("menu defunct");
+        let item_hide = showing_pos(&sigs, NodeId(4), false).expect("item showing=0");
+        let item_defunct = sigs.iter().position(|s| is_defunct(s, NodeId(4))).expect("item defunct");
+        assert!(menu_hide < menu_defunct);
+        assert!(item_hide < item_defunct);
+        assert_eq!(showing_pos(&sigs, NodeId(2), false), None, "plain button must not emit showing=0");
+    }
+}
+
+#[test]
+fn expandable_and_expanded_states_report_bits_and_emit_state_changed() {
+    use super::encode_single;
+    use super::super::wire::StateSet;
+
+    assert_eq!(State::Expandable as u8, 9);
+    assert_eq!(State::Expanded as u8, 10);
+    assert_eq!(State::Expandable.to_static_str(), "expandable");
+    assert_eq!(State::Expanded.to_static_str(), "expanded");
+    assert_eq!(
+        encode_single(&StateSet::from(State::Expandable)),
+        &[8, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        encode_single(&(StateSet::from(State::Expandable) | StateSet::from(State::Expanded))),
+        &[8, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0]
+    );
+
+    let button = |expanded: Option<bool>| {
+        let mut node = Node::new(Role::Button);
+        if let Some(value) = expanded {
+            node.set_expanded(value);
+        }
+        node
+    };
+    let mut tree_item = Node::new(Role::TreeItem);
+    tree_item.set_expanded(false);
+
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1), NodeId(2), NodeId(3), NodeId(4)])),
+            (NodeId(1), button(None)),
+            (NodeId(2), button(Some(false))),
+            (NodeId(3), button(Some(true))),
+            (NodeId(4), tree_item),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+
+    let plain = adapter.platform_node(NodeId(1)).state();
+    assert!(!plain.contains(State::Expandable));
+    assert!(!plain.contains(State::Expanded));
+
+    let collapsed = adapter.platform_node(NodeId(2)).state();
+    assert!(collapsed.contains(State::Expandable));
+    assert!(!collapsed.contains(State::Expanded));
+    assert_eq!(collapsed.bits() & ((1 << 9) | (1 << 10)), 1 << 9);
+
+    let expanded = adapter.platform_node(NodeId(3)).state();
+    assert!(expanded.contains(State::Expandable));
+    assert!(expanded.contains(State::Expanded));
+    assert_eq!(expanded.bits() & ((1 << 9) | (1 << 10)), (1 << 9) | (1 << 10));
+    assert_eq!(adapter.platform_node(NodeId(3)).cache_node().unwrap().states, expanded);
+
+    let row = adapter.platform_node(NodeId(4)).state();
+    assert!(row.contains(State::Expandable));
+    assert!(!row.contains(State::Expanded));
+
+    let take_expand_events = |log: &Arc<Mutex<Vec<TestSignal>>>, id: NodeId| {
+        let mut sigs = log.lock().unwrap();
+        let events: Vec<(State, bool)> = sigs
+            .iter()
+            .filter_map(|sig| match sig {
+                TestSignal::Event(Event::Object {
+                    target: NodeIdOrRoot::Node(t),
+                    event: ObjectEvent::StateChanged(state, active),
+                }) if *t == id && matches!(state, State::Expandable | State::Expanded) => {
+                    Some((*state, *active))
+                }
+                _ => None,
+            })
+            .collect();
+        sigs.clear();
+        events
+    };
+    log.lock().unwrap().clear();
+
+    // Collapsed -> expanded emits only StateChanged(Expanded, true).
+    adapter.update(update(vec![(NodeId(2), button(Some(true)))]));
+    assert_eq!(take_expand_events(&log, NodeId(2)), vec![(State::Expanded, true)]);
+    let now_open = adapter.platform_node(NodeId(2)).state();
+    assert!(now_open.contains(State::Expandable) && now_open.contains(State::Expanded));
+
+    // Unchanged expanded state emits nothing.
+    adapter.update(update(vec![(NodeId(2), button(Some(true)))]));
+    assert!(take_expand_events(&log, NodeId(2)).is_empty());
+
+    // Expanded -> collapsed emits only StateChanged(Expanded, false).
+    adapter.update(update(vec![(NodeId(2), button(Some(false)))]));
+    assert_eq!(take_expand_events(&log, NodeId(2)), vec![(State::Expanded, false)]);
+    let now_closed = adapter.platform_node(NodeId(2)).state();
+    assert!(now_closed.contains(State::Expandable) && !now_closed.contains(State::Expanded));
+
+    // Collapsed -> unset clears Expandable.
+    adapter.update(update(vec![(NodeId(2), button(None))]));
+    assert_eq!(take_expand_events(&log, NodeId(2)), vec![(State::Expandable, false)]);
+    let now_plain = adapter.platform_node(NodeId(2)).state();
+    assert!(!now_plain.contains(State::Expandable) && !now_plain.contains(State::Expanded));
+
+    // Unset -> expanded emits both Expandable and Expanded.
+    adapter.update(update(vec![(NodeId(2), button(Some(true)))]));
+    assert_eq!(
+        take_expand_events(&log, NodeId(2)),
+        vec![(State::Expandable, true), (State::Expanded, true)]
+    );
+}

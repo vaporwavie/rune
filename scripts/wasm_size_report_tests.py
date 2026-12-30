@@ -146,6 +146,58 @@ class WasmSizeReportPyTests(unittest.TestCase):
             self.assertEqual(report["crates"][0]["functions"], 2)
             self.assertEqual(report["crates"][1]["functions"], 2)
             self.assertGreater(report["crates"][0]["bytes"], report["crates"][1]["bytes"])
+            self.assertEqual(report["text_full"]["bytes"], 243)
+            self.assertEqual(report["text_full"]["functions"], 2)
+            self.assertEqual([c["crate"] for c in report["text_full"]["crates"]], ["rune_text"])
+
+            text_out = io.StringIO()
+            with contextlib.redirect_stdout(text_out):
+                rc = mod.main(["--wasm", str(stripped_path), "--named", str(named_path), "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertIn(
+                "  text-full subtotal: 243 bytes (36.4% of code, 2 functions; rune_text 243)",
+                text_out.getvalue(),
+            )
+
+            # Stripped wasm without a name section reports text_full as null and omits the line.
+            stripped_json = io.StringIO()
+            with contextlib.redirect_stdout(stripped_json):
+                rc = mod.main(["--wasm", str(stripped_path), "--json", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertIsNone(json.loads(stripped_json.getvalue())["text_full"])
+
+            stripped_text = io.StringIO()
+            with contextlib.redirect_stdout(stripped_text):
+                rc = mod.main(["--wasm", str(stripped_path), "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("text-full subtotal:", stripped_text.getvalue())
+
+    def test_text_full_subtotal_includes_crates_outside_top_20(self) -> None:
+        # 21 filler crates larger than rune_font and rune_justify so both fall outside crates[:20].
+        bodies = [bytes([0x01]) * 50 for _ in range(21)] + [bytes([0x01]) * 20, bytes([0x01]) * 10]
+        code = bytearray(encode_u32(len(bodies)))
+        for body in bodies:
+            code += encode_u32(len(body)) + body
+        names = [(i, f"filler_{i:02d}::run") for i in range(21)] + [
+            (21, "rune_font::shape::run"),
+            (22, "rune_justify::break_lines"),
+        ]
+        wasm = HEADER + encode_section(10, bytes(code)) + encode_name_section(names)
+        with tempfile.TemporaryDirectory() as tmp:
+            wpath = Path(tmp) / "many.wasm"
+            wpath.write_bytes(wasm)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = mod.main(["--wasm", str(wpath), "--json", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            rep = json.loads(out.getvalue())
+            self.assertEqual(len(rep["crates"]), 20)
+            self.assertEqual(rep["text_full"]["bytes"], 21 + 11)
+            self.assertEqual(rep["text_full"]["functions"], 2)
+            self.assertEqual(
+                [c["crate"] for c in rep["text_full"]["crates"]],
+                ["rune_font", "rune_justify"],
+            )
 
     def test_rejects_truncated_and_malformed_imports_without_overread(self) -> None:
         # Append a trailing custom section to every malformed import test so any missing
@@ -709,6 +761,149 @@ class WasmSizeReportPyTests(unittest.TestCase):
                 with contextlib.redirect_stderr(err):
                     rc = mod.main(["--wasm", str(main_path), "--max-fn-bytes", bad])
                 self.assertEqual(rc, 2, f"expected rc=2 for {bad}")
+
+    def test_transfer_size_raw_size_and_brotli_fallback(self) -> None:
+        import gzip
+        from unittest import mock
+
+        named = build_synthetic_wasm(include_name=True)
+        stripped = mod.strip_name_section(named)
+        self.assertLess(len(stripped), len(named))
+        expected_gz_named = len(gzip.compress(named, compresslevel=9, mtime=0))
+        expected_gz_stripped = len(gzip.compress(stripped, compresslevel=9, mtime=0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            named_path = Path(tmp) / "named.wasm"
+            stripped_path = Path(tmp) / "stripped.wasm"
+            bad_path = Path(tmp) / "bad.wasm"
+            named_path.write_bytes(named)
+            stripped_path.write_bytes(stripped)
+            bad_path.write_bytes(b"\x00asm\x01\x00\x00\x00\x00\x10\x04name")
+
+            def run_cli(args: list[str]) -> tuple[int, str, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = mod.main(args)
+                return rc, out.getvalue().strip(), err.getvalue()
+
+            # --raw-size (with and without --strip)
+            rc, out, err = run_cli(["--raw-size", str(named_path)])
+            self.assertEqual((rc, out), (0, str(len(named))), err)
+            rc, out, err = run_cli(["--raw-size", "--strip", str(named_path)])
+            self.assertEqual((rc, out), (0, str(len(stripped))), err)
+            rc, out, err = run_cli(["--raw-size", str(stripped_path)])
+            self.assertEqual((rc, out), (0, str(len(stripped))), err)
+
+            # --transfer-size --metric gzip (with and without --strip, --metric=gzip)
+            rc, out, err = run_cli(["--transfer-size", "--metric", "gzip", str(named_path)])
+            self.assertEqual((rc, out), (0, f"gzip {expected_gz_named} {len(named)}"), err)
+            rc, out, err = run_cli(["--transfer-size", "--strip", "--metric=gzip", str(named_path)])
+            self.assertEqual((rc, out), (0, f"gzip {expected_gz_stripped} {len(stripped)}"), err)
+
+            # When brotli is available, default metric is brotli and explicit --metric works.
+            with mock.patch.object(mod, "brotli_size", return_value=123):
+                rc, out, err = run_cli(["--transfer-size", str(named_path)])
+                self.assertEqual((rc, out), (0, f"brotli 123 {len(named)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--strip", str(named_path)])
+                self.assertEqual((rc, out), (0, f"brotli 123 {len(stripped)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--metric", "brotli", str(named_path)])
+                self.assertEqual((rc, out), (0, f"brotli 123 {len(named)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--metric", "gzip", str(named_path)])
+                self.assertEqual((rc, out), (0, f"gzip {expected_gz_named} {len(named)}"), err)
+
+            # When brotli is unavailable, omitted --metric falls back to gzip-9; explicit brotli exits 1.
+            with mock.patch.object(mod, "brotli_size", return_value=None):
+                rc, out, err = run_cli(["--transfer-size", str(named_path)])
+                self.assertEqual((rc, out), (0, f"gzip {expected_gz_named} {len(named)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--strip", str(named_path)])
+                self.assertEqual((rc, out), (0, f"gzip {expected_gz_stripped} {len(stripped)}"), err)
+                rc, out, err = run_cli(["--transfer-size", "--metric", "brotli", str(named_path)])
+                self.assertEqual(rc, 1)
+                self.assertIn("brotli", err)
+                # --brotli-size still fails closed with exit 1.
+                rc, out, err = run_cli(["--brotli-size", str(named_path)])
+                self.assertEqual(rc, 1)
+                self.assertIn("brotli", err)
+
+            # Missing brotli package and CLI causes brotli_size() to return None.
+            with mock.patch.dict(sys.modules, {"brotli": None}), mock.patch.object(mod.shutil, "which", return_value=None):
+                self.assertIsNone(mod.brotli_size(stripped))
+
+            # Argument validation and malformed wasm handling.
+            for bad_args in (
+                ["--transfer-size"],
+                ["--transfer-size", "--metric"],
+                ["--transfer-size", "--metric", "zstd", str(named_path)],
+                ["--transfer-size", "--metric=zstd", str(named_path)],
+                ["--transfer-size", "--unknown", str(named_path)],
+                ["--raw-size"],
+                ["--raw-size", "--unknown", str(named_path)],
+                ["--raw-size", str(named_path), "--metric", "invalid"],
+            ):
+                rc, _, err = run_cli(bad_args)
+                self.assertEqual(rc, 2, f"expected rc=2 for {bad_args}, got {rc} ({err})")
+
+            for malformed_args in (
+                ["--transfer-size", "--strip", str(bad_path)],
+                ["--raw-size", "--strip", str(bad_path)],
+            ):
+                rc, _, err = run_cli(malformed_args)
+                self.assertEqual(rc, 1, f"expected rc=1 for {malformed_args}, got {rc} ({err})")
+
+    def test_all_crates_panic_fmt_and_source_paths(self) -> None:
+        self.assertEqual(mod.classify_panic_fmt_symbol("core::panicking::panic_fmt"), "panic")
+        self.assertEqual(mod.classify_panic_fmt_symbol("rune::platform::web::panic_hook::install"), "panic")
+        self.assertEqual(mod.classify_panic_fmt_symbol("<rune_text::Layout as core::fmt::Debug>::fmt"), "debug_fmt")
+        self.assertEqual(mod.classify_panic_fmt_symbol("core::fmt::write"), "fmt")
+        self.assertIsNone(mod.classify_panic_fmt_symbol("rune::runtime::paint::draw"))
+
+        p1 = "crates/rune/src/lib.rs"
+        p2 = "crates/rune-runtime/src/paint.rs"
+        p3 = "/rustc/abc/library/core/src/panicking.rs"
+        p4 = "my_app/src/main.rs"
+        packed = f"value{p1}{p2}\x00{p3}\x00{p4}\x00bare.rs\x00{p1}".encode("ascii")
+
+        names = [
+            "core::panicking::panic_fmt",
+            "rune::platform::web::panic_hook::install",
+            "<rune_text::Layout as core::fmt::Debug>::fmt",
+            "core::fmt::write",
+        ] + [f"extra_{i:02d}::run" for i in range(22)]
+        sizes = [50, 30, 40, 60] + [10] * 22
+        code = bytearray(encode_u32(len(sizes)))
+        for sz in sizes:
+            code += encode_u32(sz) + bytes([0x01]) * sz
+        wasm = (
+            HEADER
+            + encode_section(10, bytes(code))
+            + encode_section(11, packed)
+            + encode_name_section(list(enumerate(names)))
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            wpath = Path(tmp) / "app_bg.wasm"
+            wpath.write_bytes(wasm)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = mod.main(["--wasm", str(wpath), "--no-manifest", "--no-twiggy", "--json"])
+            self.assertEqual(rc, 0)
+            rep = json.loads(out.getvalue())
+            self.assertEqual(len(rep["crates"]), 20)
+            self.assertEqual(len(rep["all_crates"]), 25)
+            self.assertEqual(rep["panic_fmt"]["panic"]["bytes"], 82)
+            self.assertEqual(rep["panic_fmt"]["debug_fmt"]["bytes"], 41)
+            self.assertEqual(rep["panic_fmt"]["fmt"]["bytes"], 102)
+            self.assertEqual(rep["panic_fmt"]["total"]["bytes"], 184)
+            self.assertEqual(rep["source_paths"]["count"], 5)
+            self.assertEqual(rep["source_paths"]["unique_count"], 4)
+            self.assertEqual(rep["source_paths"]["rune_count"], 3)
+            self.assertEqual(rep["source_paths"]["rune_bytes"], len(p1) * 2 + len(p2))
+
+            tout = io.StringIO()
+            with contextlib.redirect_stdout(tout):
+                rc = mod.main(["--wasm", str(wpath), "--no-manifest", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Panic/fmt: 184 bytes", tout.getvalue())
+            self.assertIn("in 5 .rs paths", tout.getvalue())
 
 
 if __name__ == "__main__":

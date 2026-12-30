@@ -1,16 +1,27 @@
 use super::*;
 
+#[cfg(any(feature = "uber-shaders", test))]
+mod chunks;
 pub mod classify;
 pub mod compact_glyph;
+mod culled;
 #[cfg(not(any(feature = "uber-shaders", test)))]
 pub(crate) mod flat_shadows;
 mod frame;
 pub mod glyph_pack;
 pub mod ground;
+mod plain;
+pub mod replay;
 pub mod runs;
 mod tracked;
 
-pub use tracked::TrackedEncoder;
+pub use tracked::{ExternalSubmitGuard, TrackedEncoder};
+
+pub(crate) use culled::{emit_culled_wide_runs, for_each_range_overlap, range_overlaps_runs};
+#[cfg(any(not(feature = "uber-shaders"), test))]
+pub(crate) use culled::FAST_SHAPE_VERTICES;
+#[cfg(any(feature = "partial-damage", test))]
+pub(crate) use culled::{frame_vertex_count, with_culled_runs};
 
 pub use compact_glyph::{
     COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphRun,
@@ -28,14 +39,31 @@ pub use glyph_pack::{
 };
 pub use runs::{
     RunKind, RunPipeline, SpanRunPolicy, can_use_pinned, emit_span_draws, has_draw_pinned,
-    pinned_mask,
+    is_fast_rect, is_opaque_flat_rect, pinned_mask,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use runs::{
     LARGE_IMAGE_MIN_AREA, MAX_IMAGE_SPAN_RUNS, MAX_RUNS, MIN_OPAQUE_RECT_RUN, MIN_RUN,
-    MIN_TRIANGLE_PINNED_RUN, coalesced_pipeline_runs, is_fast_image, is_fast_rect,
-    is_opaque_flat_rect, pipeline_runs,
+    MIN_TRIANGLE_PINNED_RUN, coalesced_pipeline_runs, is_fast_image, pipeline_runs,
 };
+
+/// Selects the bounding-box source for draw-time disjoint run hoisting, preferring compact
+/// precomputed [`runs::RunBound`]s whenever valid for `kinds_len` (including under
+/// `Baseline::Shadow`) and falling back to exact shadow `Instance`s otherwise.
+#[inline]
+pub(crate) fn select_hoist_bounds<'a>(
+    uploads: &'a upload::Uploads,
+    kinds_len: usize,
+    shadow_all: Option<&'a [Instance]>,
+) -> runs::BoundsSource<'a> {
+    if uploads.run_bounds_valid_for(kinds_len) {
+        runs::BoundsSource::RunBounds(&uploads.run_bounds)
+    } else if let Some(insts) = shadow_all {
+        runs::BoundsSource::Instances(insts)
+    } else {
+        runs::BoundsSource::Unavailable
+    }
+}
 
 impl Renderer {
     /// Draws uploaded instances `range` into a pass whose target has `format` (the renderer's
@@ -65,212 +93,12 @@ impl Renderer {
         });
     }
 
-    /// Draws a layer-free range of instances (plus interleaved native surfaces when `media` is
-    /// enabled), stopping at any effect/backdrop-blur slot in `range`.
-    #[doc(hidden)]
-    pub fn draw_plain(
-        &self,
-        pass: &mut ActivePass<'_, '_>,
-        format: rune_gpu::TextureFormat,
-        range: std::ops::Range<u32>,
-        target: Option<usize>,
-        include_end: bool,
-        hook: &mut EffectBackdropHook<'_>,
-    ) {
-        #[cfg(feature = "media")]
-        {
-            let mut cursor = range.start;
-            if let Some(s) = &self.surfaces {
-                for index in 0..s.len() {
-                    let before = s.before_instance(index);
-                    if before < range.start || before > range.end || (before == range.end && !include_end) {
-                        continue;
-                    }
-                    self.draw_with_effects(pass, format, cursor..before, target, hook);
-                    match target {
-                        None => s.draw_main(pass, index, format, self.layer_blend(target)),
-                        Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
-                    }
-                    cursor = before;
-                }
-            }
-            self.draw_with_effects(pass, format, cursor..range.end, target, hook);
-        }
-        #[cfg(not(feature = "media"))]
-        {
-            let _ = include_end;
-            self.draw_with_effects(pass, format, range, target, hook);
-        }
-    }
-
-    /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
-    pub fn draw_with_effects(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
-        let first = self.effects.partition_point(|(at, _)| *at < range.start);
-        let end_idx = first + self.effects[first..].partition_point(|(at, _)| *at < range.end);
-        let mut cursor = range.start;
-        let mut i = first;
-        while i < end_idx {
-            let (at, instance) = &self.effects[i];
-            let unscaled = pass.is_unscaled_viewport();
-            self.draw_instances_inner(pass, format, cursor..*at + 1, target, range.end, unscaled);
-            cursor = *at + 1;
-            if instance.kind() == Some(Kind::BackdropBlur) {
-                self.draw_backdrop_blur(pass, format, *at, instance, target, range.end);
-                i += 1;
-                continue;
-            }
-            let (origin, size) = self.target_frame(target);
-            let draw_cfg = self.effect_backdrop_at(*at);
-            // A partial frame: a slot whose reach (bleed included) misses the rectangle it redraws
-            // keeps its pixels.
-            if draw_cfg.and_then(|d| d.rect_px).is_none()
-                && let Some([bx, by, bw, bh]) = pass.bound()
-            {
-                let b = instance.layer_bounds();
-                let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
-                if x1 <= bx as f32 || x0 >= bx.saturating_add(bw) as f32 || y1 <= by as f32 || y0 >= by.saturating_add(bh) as f32 {
-                    i += 1;
-                    continue;
-                }
-            }
-            // Scissor to the slot's clip rectangle (and, for opted-in bounded backdrop slots, its
-            // clipped screen-space copy rect so shaders can never sample stale uncopied texels).
-            let outer = pass.scissor();
-            let Some((scissor, copy_px)) = rune_paint::backdrop_math::slot_scissor(
-                instance,
-                draw_cfg,
-                origin,
-                size,
-                outer,
-                pass.bound(),
-            ) else {
-                i += 1;
-                continue;
-            };
-            // Coalesce consecutive disjoint bounded slots sharing a planned batch into ONE
-            // `ActivePass::split`, running all `EffectPhase::Backdrop` hooks before drawing each
-            // member (and any clean intervening draws) in painter order.
-            if instance.params[0] != 0.0
-                && let Some(first_copy) = copy_px
-                && let Some(batch_id) = self.effect_backdrop_batch_at(*at)
-                && i + 1 < end_idx
-                && self.effect_backdrop_batch_at(self.effects[i + 1].0) == Some(batch_id)
-            {
-                let mut members: Vec<(u32, &Instance, [u32; 4])> = Vec::with_capacity(4);
-                let mut copy_rects: Vec<[f32; 4]> = Vec::with_capacity(4);
-                members.push((*at, instance, scissor));
-                copy_rects.push(first_copy);
-                let mut j = i + 1;
-                while j < end_idx {
-                    let (nat, ninst) = &self.effects[j];
-                    if ninst.kind() == Some(Kind::BackdropBlur)
-                        || ninst.params[0] == 0.0
-                        || self.effect_backdrop_batch_at(*nat) != Some(batch_id)
-                    {
-                        break;
-                    }
-                    let ndraw = self.effect_backdrop_at(*nat);
-                    let in_bound = ndraw.and_then(|d| d.rect_px).is_some() || match pass.bound() {
-                        Some([bx, by, bw, bh]) => {
-                            let b = ninst.layer_bounds();
-                            let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
-                            !(x1 <= bx as f32 || x0 >= bx.saturating_add(bw) as f32 || y1 <= by as f32 || y0 >= by.saturating_add(bh) as f32)
-                        }
-                        None => true,
-                    };
-                    if in_bound
-                        && let Some((nscissor, Some(ncopy))) = rune_paint::backdrop_math::slot_scissor(
-                            ninst,
-                            ndraw,
-                            origin,
-                            size,
-                            outer,
-                            pass.bound(),
-                        )
-                    {
-                        members.push((*nat, ninst, nscissor));
-                        copy_rects.push(ncopy);
-                    }
-                    j += 1;
-                }
-                let backdrop = pass.split_for_backdrop_batch(
-                    self,
-                    &members,
-                    format,
-                    origin,
-                    size,
-                    target.is_some(),
-                    Some(&copy_rects),
-                    hook,
-                );
-                for (m_idx, &(mat, minstance, mscissor)) in members.iter().enumerate() {
-                    if m_idx > 0 {
-                        let unscaled = pass.is_unscaled_viewport();
-                        self.draw_instances_inner(pass, format, cursor..mat + 1, target, range.end, unscaled);
-                        cursor = mat + 1;
-                    }
-                    pass.set_scissor(Some(mscissor), size);
-                    hook(EffectPhase::Draw(pass), &EffectSite {
-                        index: mat,
-                        instance: minstance,
-                        mark: effect_mark(minstance),
-                        data: minstance.uv,
-                        scale: minstance.params[3],
-                        opacity: minstance.fill[3],
-                        slant: minstance.border[2],
-                        format,
-                        origin,
-                        size,
-                        scissor: mscissor,
-                        in_layer: target.is_some(),
-                        srgb_blend: self.srgb_blend,
-                        backdrop,
-                        fade_stops: self.fade_stops,
-                    });
-                    pass.reset_render_state();
-                    pass.mark_translucent();
-                    pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-                    pass.set_scissor(outer, size);
-                }
-                i = j;
-                continue;
-            }
-            let copy_single = copy_px.map(|r| [r]);
-            let backdrop = if instance.params[0] != 0.0 {
-                pass.split_for_backdrop(
-                    self,
-                    *at,
-                    instance,
-                    format,
-                    origin,
-                    size,
-                    target.is_some(),
-                    scissor,
-                    copy_single.as_ref().map(|r| &r[..]),
-                    hook,
-                )
-            } else {
-                None
-            };
-            pass.set_scissor(Some(scissor), size);
-            hook(EffectPhase::Draw(pass), &EffectSite { index: *at, instance, mark: effect_mark(instance), data: instance.uv, scale: instance.params[3],
-                opacity: instance.fill[3], slant: instance.border[2], format, origin, size, scissor, in_layer: target.is_some(), srgb_blend: self.srgb_blend, backdrop, fade_stops: self.fade_stops });
-            pass.reset_render_state();
-            pass.mark_translucent();
-            pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-            pass.set_scissor(outer, size);
-            i += 1;
-        }
-        let unscaled = pass.is_unscaled_viewport();
-        self.draw_instances_inner(pass, format, cursor..range.end, target, range.end, unscaled);
-    }
-
     pub fn draw_instances(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, cull_end: u32) {
         let mut active = ActivePass::borrowed(pass);
-        self.draw_instances_inner(&mut active, format, range, target, cull_end, false);
+        self.draw_instances_inner(&mut active, format, range, target, cull_end, false, None);
     }
 
-    fn draw_instances_inner(
+    pub(super) fn draw_instances_inner(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: rune_gpu::TextureFormat,
@@ -278,12 +106,21 @@ impl Renderer {
         target: Option<usize>,
         cull_end: u32,
         unscaled_viewport: bool,
+        visible_runs: Option<&[std::ops::Range<u32>]>,
     ) {
         if range.is_empty() {
             return;
         }
+        #[cfg(any(feature = "uber-shaders", test))]
+        if target.is_none() && self.uploads.is_chunk_mode_active() {
+            self.draw_chunks_inner(pass, format, range, unscaled_viewport);
+            return;
+        }
+        let spatial_active = self.uploads.has_active_spatial_nodes();
+        let sp_blocks = self.uploads.spatial_fast_path_blocks();
         let cull_active = self.layer_blend(target) != Blend::PlusLighter
             && !self.layer_has_shader(target)
+            && !spatial_active
             && !self.uploads.occlusion.is_empty();
         let frame_pipeline = self.draw_pipeline(format, target);
         let lcd_pipeline = self.lcd.uber();
@@ -301,16 +138,38 @@ impl Renderer {
             target.is_none(),
             format == self.format,
         );
+        let avoid_warp_uber = pinned_enabled
+            && self.avoid_warp_uber_for_spatial()
+            && self.warp_frame_has_spatial();
+        #[cfg(any(feature = "uber-shaders", test))]
+        let base_pipeline = if avoid_warp_uber {
+            self.warp_classic_general_for(format).unwrap_or(&self.pipeline)
+        } else {
+            &self.pipeline
+        };
         let (origin, _) = self.target_frame(target);
         let opaque_safe = unscaled_viewport
             && origin[0].is_finite()
             && origin[1].is_finite()
             && origin[0].fract() == 0.0
             && origin[1].fract() == 0.0;
+        let shadow_all = self.uploads.effective_shadow_instances();
         let pinned = self.pinned.as_deref().and_then(|p| {
             let mut ready = pinned_mask(p);
-            if !opaque_safe {
+            if !opaque_safe || (sp_blocks.0 && shadow_all.is_none()) {
                 ready[variant::PINNED_SLOT_RECT_OPAQUE] = false;
+            }
+            // Core-and-rim fast shaders place their interior core in prepared `g.viewport` pixels,
+            // so mask them off whenever the hardware viewport is scaled or offset.
+            if !unscaled_viewport {
+                ready[variant::PINNED_SLOT_RECT] = false;
+                ready[variant::PINNED_SLOT_GRADIENT] = false;
+            }
+            if !unscaled_viewport || (sp_blocks.1 && shadow_all.is_none()) {
+                ready[variant::PINNED_SLOT_RECT_FAST] = false;
+            }
+            if !unscaled_viewport || (sp_blocks.2 && shadow_all.is_none()) {
+                ready[variant::PINNED_SLOT_IMAGE_FAST] = false;
             }
             (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
         });
@@ -321,32 +180,27 @@ impl Renderer {
         let pinned_slice = pinned.map(|(p, _)| p);
         let pinned_ready = pinned.map(|(_, ready)| ready);
         #[cfg(not(feature = "frame-profile"))]
-        let force_split = false;
+        let force_split = avoid_warp_uber;
         #[cfg(feature = "frame-profile")]
-        let force_split = pinned_forced() == Some(true);
+        let force_split = pinned_forced() == Some(true) || avoid_warp_uber;
         let mut local_glyph_pack = self.uploads.glyph_pack.is_enabled().then(GlyphPackStats::new);
-        let shadow_all = self.uploads.shadow_instances();
         let shadow_instances = local_glyph_pack.is_some().then_some(shadow_all).flatten();
         #[cfg(any(test, feature = "test-hooks"))]
         let hoist_toggle = self.uploads.hoist_disjoint_runs;
         #[cfg(not(any(test, feature = "test-hooks")))]
         let hoist_toggle = true;
         let hoist_bounds = if hoist_toggle
+            && !spatial_active
+            && !avoid_warp_uber
             && target.is_none()
             && self.layer_blend(target) != Blend::PlusLighter
             && !self.layer_has_shader(target)
         {
-            if let Some(insts) = shadow_all {
-                runs::BoundsSource::Instances(insts)
-            } else if self.uploads.run_bounds_valid_for(self.kinds.len()) {
-                runs::BoundsSource::RunBounds(&self.uploads.run_bounds)
-            } else {
-                runs::BoundsSource::Unavailable
-            }
+            select_hoist_bounds(&self.uploads, self.kinds.len(), shadow_all)
         } else {
             runs::BoundsSource::Unavailable
         };
-        let hoist_active = !matches!(hoist_bounds, runs::BoundsSource::Unavailable);
+        let hoist_active = visible_runs.is_none() && !matches!(hoist_bounds, runs::BoundsSource::Unavailable);
         let eligible_window_pass = pinned_enabled && target.is_none() && self.vertex_entry == "vs";
         let compact_gpu = self.compact_glyphs.active();
         let compact_active = compact_gpu.filter(|cg| {
@@ -381,6 +235,9 @@ impl Renderer {
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
             let span = batch.start.max(range.start)..batch.end.min(range.end);
+            if visible_runs.is_some_and(|vr| !range_overlaps_runs(span.clone(), vr)) {
+                continue;
+            }
             let expected_page = match *bind_kind {
                 BatchBind::Image(_) => 0,
                 BatchBind::Glyph(page) => (page + 1) as u32,
@@ -410,12 +267,13 @@ impl Renderer {
                 let mut is_split = false;
                 let mut coalescer = runs::hoist::ContiguousDrawCoalescer::new();
                 let mut emit_gpu = |payload: runs::ScheduledDrawPayload,
+                                    resolved_pipeline: Option<&rune_gpu::RenderPipeline>,
                                     local_glyph_pack: &mut Option<GlyphPackStats>| match payload {
                     runs::ScheduledDrawPayload::Wide { start, end, slot } => {
                         let run = start..end;
                         #[cfg(not(any(feature = "uber-shaders", test)))]
                         {
-                            let _ = (slot, pinned_slice);
+                            let _ = (slot, pinned_slice, resolved_pipeline);
                             flat_shadows::draw_wide_flat_run(
                                 raw_pass,
                                 state,
@@ -438,35 +296,22 @@ impl Renderer {
                                     stats.vertex_buffer_binds += 1;
                                 }
                             }
-                            let resolve_lcd = |r: &std::ops::Range<u32>| {
-                                if let Some(atlas_pipe) = lcd_atlas_pipeline
-                                    && self
-                                        .kinds
-                                        .get(r.start as usize..r.end as usize)
-                                        .is_some_and(|ks| {
-                                            !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph)
-                                        })
-                                {
-                                    atlas_pipe
-                                } else {
-                                    lcd_pipeline.unwrap_or(frame_pipeline)
-                                }
-                            };
-                            let pipeline = match (pinned_slice, slot) {
-                                (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
-                                (None, RunPipeline::Lcd) => resolve_lcd(&run),
-                                (None, _) => frame_pipeline,
-                                (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedRectFast) => p.get(variant::PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedRectOpaque) => p.get(variant::PINNED_SLOT_RECT_OPAQUE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&self.pipeline),
-                                (Some(_), RunPipeline::General) => &self.pipeline,
-                                (Some(_), RunPipeline::Lcd) => resolve_lcd(&run),
+                            let pipeline = match resolved_pipeline {
+                                Some(pipeline) => pipeline,
+                                None => culled::resolve_flat_wide_pipeline(
+                                    self,
+                                    base_pipeline,
+                                    frame_pipeline,
+                                    lcd_pipeline,
+                                    lcd_atlas_pipeline,
+                                    pinned_slice,
+                                    shadow_all,
+                                    sp_blocks,
+                                    is_lcd_pass,
+                                    avoid_warp_uber,
+                                    &run,
+                                    slot,
+                                ),
                             };
                             if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(pipeline).addr()) {
                                 raw_pass.set_pipeline(pipeline);
@@ -475,7 +320,7 @@ impl Renderer {
                                 }
                             }
                             local_draws = local_draws.saturating_add(1);
-                            raw_pass.draw(0..4, run);
+                            raw_pass.draw(0..culled::wide_vertex_count(&self.uber, pinned_slice, pipeline), run);
                         }
                     }
                     runs::ScheduledDrawPayload::Compact {
@@ -512,7 +357,7 @@ impl Renderer {
                         raw_pass.draw(0..4, compact_start..compact_end);
                     }
                 };
-                let mut emit_scheduled = |payload: runs::ScheduledDrawPayload| {
+                let mut emit_scheduled = |payload: runs::ScheduledDrawPayload, resolved_pipeline: Option<&rune_gpu::RenderPipeline>| {
                     if let Some(stats) = &mut local_glyph_pack {
                         match payload {
                             runs::ScheduledDrawPayload::Wide { start, end, slot } => {
@@ -534,8 +379,13 @@ impl Renderer {
                             }
                         }
                     }
-                    if let Some(ready) = coalescer.push(payload) {
-                        emit_gpu(ready, &mut local_glyph_pack);
+                    if resolved_pipeline.is_some() || visible_runs.is_some() {
+                        if let Some(ready) = coalescer.finish() {
+                            emit_gpu(ready, None, &mut local_glyph_pack);
+                        }
+                        emit_gpu(payload, resolved_pipeline, &mut local_glyph_pack);
+                    } else if let Some(ready) = coalescer.push(payload) {
+                        emit_gpu(ready, None, &mut local_glyph_pack);
                     }
                 };
                 let mut scheduler = runs::DisjointHoistScheduler::new();
@@ -565,46 +415,104 @@ impl Renderer {
                 };
                 compact_glyph::for_each_draw_segment(vis, compact_runs, |seg| match seg {
                     compact_glyph::DrawSegment::Wide(sub) => {
+                        if visible_runs.is_some_and(|vr| !range_overlaps_runs(sub.clone(), vr)) {
+                            return;
+                        }
                         compact_glyph::for_each_excluding(sub.start as usize..sub.end as usize, wide_skipped_guard, |safe| {
                             let safe_sub = safe.start as u32..safe.end as u32;
+                            if visible_runs.is_some_and(|vr| !range_overlaps_runs(safe_sub.clone(), vr)) {
+                                return;
+                            }
                             // A span whose pipelines alternate (a chip behind each token, a terminal's cell backgrounds
                             // between its glyphs) draws in one call with `frame_pipeline`: a draw and a pipeline switch
                             // per run cost more than the smaller shader saves.
-                            let wide_split = emit_span_draws(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, self.span_run_policy, |run, slot| {
-                                let payload = runs::ScheduledDrawPayload::Wide { start: run.start, end: run.end, slot };
-                                if hoist_active {
-                                    scheduler.push_lazy(payload, &mut resolve_scheduled, &mut emit_scheduled);
-                                } else {
-                                    emit_scheduled(payload);
-                                }
-                            });
+                            let wide_split = emit_culled_wide_runs(
+                                &self.kinds,
+                                safe_sub,
+                                pinned_ready,
+                                is_lcd_pass,
+                                force_split,
+                                self.span_run_policy,
+                                visible_runs,
+                                |full_run, slot| {
+                                    #[cfg(any(feature = "uber-shaders", test))]
+                                    {
+                                        visible_runs.map(|_| {
+                                            culled::resolve_flat_wide_pipeline(
+                                                self,
+                                                base_pipeline,
+                                                frame_pipeline,
+                                                lcd_pipeline,
+                                                lcd_atlas_pipeline,
+                                                pinned_slice,
+                                                shadow_all,
+                                                sp_blocks,
+                                                is_lcd_pass,
+                                                avoid_warp_uber,
+                                                full_run,
+                                                slot,
+                                            )
+                                        })
+                                    }
+                                    #[cfg(not(any(feature = "uber-shaders", test)))]
+                                    {
+                                        let _ = (full_run, slot);
+                                        None::<&rune_gpu::RenderPipeline>
+                                    }
+                                },
+                                |run, slot, resolved_pipeline| {
+                                    let payload = runs::ScheduledDrawPayload::Wide { start: run.start, end: run.end, slot };
+                                    if hoist_active {
+                                        scheduler.push_lazy(payload, &mut resolve_scheduled, &mut |p| emit_scheduled(p, None));
+                                    } else {
+                                        emit_scheduled(payload, resolved_pipeline);
+                                    }
+                                },
+                            );
                             is_split |= wide_split;
                         });
                     }
                     compact_glyph::DrawSegment::Compact { wide, compact, style_block, is_lcd, unfaded } => {
-                        if compact_active.is_none() { return; }
+                        let Some(cg) = compact_active else { return };
+                        if visible_runs.is_some_and(|vr| !range_overlaps_runs(wide.clone(), vr)) {
+                            return;
+                        }
                         is_split = true;
-                        let payload = runs::ScheduledDrawPayload::Compact {
-                            wide_start: wide.start,
-                            wide_end: wide.end,
-                            compact_start: compact.start,
-                            compact_end: compact.end,
-                            style_block,
-                            is_lcd,
-                            unfaded,
+                        let unfaded = self.uploads.resolve_compact_unfaded(unfaded, sp_blocks.1, &cg.plan, compact.clone());
+                        let mut push_compact = |sub_wide: std::ops::Range<u32>, sub_compact: std::ops::Range<u32>| {
+                            let payload = runs::ScheduledDrawPayload::Compact {
+                                wide_start: sub_wide.start,
+                                wide_end: sub_wide.end,
+                                compact_start: sub_compact.start,
+                                compact_end: sub_compact.end,
+                                style_block,
+                                is_lcd,
+                                unfaded,
+                            };
+                            if hoist_active {
+                                scheduler.push_lazy(payload, &mut resolve_scheduled, &mut |p| emit_scheduled(p, None));
+                            } else {
+                                emit_scheduled(payload, None);
+                            }
                         };
-                        if hoist_active {
-                            scheduler.push_lazy(payload, &mut resolve_scheduled, &mut emit_scheduled);
-                        } else {
-                            emit_scheduled(payload);
+                        match visible_runs {
+                            None => push_compact(wide, compact),
+                            Some(vr) => {
+                                let (wide_start, compact_start) = (wide.start, compact.start);
+                                for_each_range_overlap(wide, vr, |sub_wide| {
+                                    let c0 = compact_start + (sub_wide.start - wide_start);
+                                    let c1 = c0 + (sub_wide.end - sub_wide.start);
+                                    push_compact(sub_wide, c0..c1);
+                                });
+                            }
                         }
                     }
                 });
                 if hoist_active {
-                    scheduler.finish_lazy(&mut emit_scheduled);
+                    scheduler.finish_lazy(&mut |p| emit_scheduled(p, None));
                 }
                 if let Some(ready) = coalescer.finish() {
-                    emit_gpu(ready, &mut local_glyph_pack);
+                    emit_gpu(ready, None, &mut local_glyph_pack);
                 }
                 if let Some(stats) = &mut local_glyph_pack
                     && span_len > 0
@@ -660,6 +568,39 @@ impl Renderer {
     /// premultiplied values, encoded by the `*Srgb` target on write.
     pub fn srgb_blend(&self) -> bool { self.srgb_blend }
 
+    /// Whether element-local TPDF dithering is enabled for gradients, soft shadows, and flagged
+    /// isolated-layer composites on 8-bit render targets (`true` by default). Floating-point and
+    /// 10-bit targets (such as `Rgba16Float` and `Rgb10a2Unorm`) never dither.
+    #[inline]
+    pub fn dither(&self) -> bool { self.uploads.dither }
+
+    /// Enables or disables element-local TPDF dithering on 8-bit render targets.
+    pub fn set_dither(&mut self, enabled: bool) {
+        if self.uploads.dither == enabled {
+            return;
+        }
+        self.uploads.dither = enabled;
+        self.uploads.dither_mask = None;
+        self.invalidate_damage();
+        let layer_fmt = self.layer_format();
+        if crate::layers_core::policy::is_sdr_8bit(layer_fmt) {
+            self.invalidate_layer_format(layer_fmt);
+        }
+    }
+
+    /// Packed `Globals::pad.y` dither bitmask: bit 0 = main window target is 8-bit SDR,
+    /// bit 1 = offscreen layer target is 8-bit SDR; `0` when dithering is disabled.
+    #[doc(hidden)]
+    #[inline]
+    pub fn dither_mask(&self) -> u8 {
+        if !self.uploads.dither {
+            return 0;
+        }
+        let win = u8::from(crate::layers_core::policy::is_sdr_8bit(self.format));
+        let lay = u8::from(crate::layers_core::policy::is_sdr_8bit(self.layer_format())) << 1;
+        win | lay
+    }
+
     /// Creates a `wgpu::CommandEncoder` wrapped in a [`TrackedEncoder`] RAII guard scoped to this
     /// renderer's descriptor-commit registry, avoiding per-frame descriptor and staging-retirement
     /// completion callbacks while guaranteeing deterministic settlement on submit or `Drop`.
@@ -707,6 +648,27 @@ impl Renderer {
 
     pub fn submit(&self, queue: &rune_gpu::Queue, encoder: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         self.submit_tracked(queue, self.track_command_encoder(encoder))
+    }
+
+    /// Runs [`Self::before_submit`] on `encoder` and captures owned, `'static` post-submit
+    /// settlement state without taking ownership of `encoder`, so multiple `Renderer` instances
+    /// can share one caller-submitted [`rune_gpu::CommandEncoder`].
+    ///
+    /// Call [`ExternalSubmitGuard::settle_submitted`] strictly after queue submission succeeds, or
+    /// drop the guard on submit error or unwind to unpin budgeted image atlas heads without
+    /// confirming unsubmitted layer descriptors.
+    pub fn prepare_external_submit(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+    ) -> ExternalSubmitGuard {
+        self.before_submit(encoder);
+        ExternalSubmitGuard::new(
+            rune_staging::encoder_key(encoder),
+            self.layers.descriptor_commit.tracked_table(),
+            crate::layers_core::encode_tracker::EncoderKey::from_encoder(encoder),
+            std::sync::Arc::clone(&self.first_frame_submitted),
+            self.uploads.pinned_budget_atlases.take_guard(),
+        )
     }
 
     /// Whether `submit` is `queue.submit` after `before_submit` and nothing more: no native video

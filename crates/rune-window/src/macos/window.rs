@@ -13,25 +13,26 @@ use raw_window_handle::{
 };
 use rune_objc::app_kit::{
     NSAppKitVersionNumber, NSAppKitVersionNumber10_12, NSBackingStoreType, NSColor, NSEvent,
-    NSEventType, NSScreen, NSView, NSWindow, NSWindowButton, NSWindowFullScreenButton,
+    NSEventType, NSView, NSWindow, NSWindowButton, NSWindowFullScreenButton,
     NSWindowSharingType, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use rune_objc::{
-    AnyObject, BOOL, Class, NSPoint, NSRect, NSSize, NSString, Retained, Sel, YES, autoreleasepool,
+    AnyObject, BOOL, Class, NSSize, NSString, Retained, Sel, YES, autoreleasepool,
     class, msg_send, msg_send_super, objc_bool, register_once, sel,
 };
 
 use super::app::RuneApplicationDelegate;
-use super::monitor::{flip_window_screen_coordinates, ns_screen_for_display_id};
 use super::objc::{ENC_BOOL_0, ENC_VOID_1, add_m, impl_objc_subclass, retain_obj};
 use super::view::RuneView;
 use super::window_delegate::{AdoptedPanel, RuneWindowDelegate};
-use super::{MainThreadBound, MainThreadMarker, ffi};
+#[cfg(feature = "apple-private-apis")]
+use super::ffi;
+use super::{MainThreadBound, MainThreadMarker};
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
-use crate::monitor::{MonitorHandle, MonitorNativeId};
+use crate::monitor::MonitorHandle;
 use crate::platform::macos::{
     MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
 };
@@ -49,16 +50,13 @@ unsafe extern "C-unwind" fn imp_return_yes(_this: *mut AnyObject, _cmd: Sel) -> 
 }
 
 unsafe extern "C-unwind" fn imp_send_event(this: *mut AnyObject, _cmd: Sel, event: *mut NSEvent) {
-    if this.is_null() {
-        return;
-    }
+    if this.is_null() { return; }
+    #[cfg(not(feature = "apple-private-apis"))]
+    // SAFETY: `this` is a live `RuneWindow` (`NSWindow`); `event` is checked non-null before deref.
+    if unsafe { !event.is_null() && super::send_event::handle_window_ctrl_key_down(&*this.cast(), &*event) } { return; }
     // SAFETY: Forwarding `sendEvent:` to `NSWindow`'s superclass implementation.
-    unsafe {
-        let (): () = msg_send_super![this, class!(NSWindow), sendEvent: event];
-    }
-    if event.is_null() {
-        return;
-    }
+    unsafe { let (): () = msg_send_super![this, class!(NSWindow), sendEvent: event]; }
+    if event.is_null() { return; }
     // SAFETY: `this` is a live `RuneWindow` and `event` is a non-null live `NSEvent`.
     let (win, ev) = unsafe { (&*this.cast::<RuneWindow>(), &*event) };
     if ev.event_type() == NSEventType::MouseMoved
@@ -176,59 +174,11 @@ pub(crate) fn new_ns_window(
     mtm: MainThreadMarker,
 ) -> Option<(Retained<RuneWindow>, Retained<RuneView>)> {
     autoreleasepool(|| {
-        let main_screen = || {
-            // SAFETY: `mtm` proves main-thread execution.
-            unsafe { NSScreen::main_screen() }
-        };
-        let screen = match &attrs.fullscreen {
-            Some(Fullscreen::Borderless(Some(monitor))) => match *monitor.native_id_info() {
-                MonitorNativeId::MacOS { display_id } => {
-                    ns_screen_for_display_id(display_id, mtm).or_else(main_screen)
-                }
-                _ => main_screen(),
-            },
-            Some(Fullscreen::Exclusive(mode)) => match *mode.monitor().native_id_info() {
-                MonitorNativeId::MacOS { display_id } => {
-                    ns_screen_for_display_id(display_id, mtm).or_else(main_screen)
-                }
-                _ => main_screen(),
-            },
-            Some(Fullscreen::Borderless(None)) => main_screen(),
-            None => None,
-        };
+        let initial = super::initial_frame::compute_initial_frame(attrs, mtm);
+        let frame = initial.frame;
 
-        let frame = match &screen {
-            Some(screen) => screen.frame(),
-            None => {
-                let scale = main_screen().map_or(1.0, |s| s.backing_scale_factor());
-                let requested = match attrs.inner_size {
-                    Some(s) => {
-                        let logical = s.to_logical::<f64>(scale);
-                        NSSize::new(logical.width, logical.height)
-                    }
-                    None => NSSize::new(800.0, 600.0),
-                };
-                let size = clamp_initial_content_size(
-                    requested,
-                    attrs.min_inner_size,
-                    attrs.max_inner_size,
-                    attrs.maximized,
-                );
-                let origin = match attrs.position {
-                    Some(p) => {
-                        let logical = p.to_logical::<f64>(scale);
-                        flip_window_screen_coordinates(NSRect::new(
-                            NSPoint::new(logical.x, logical.y),
-                            size,
-                        ))
-                    }
-                    None => NSPoint::new(0.0, 0.0),
-                };
-                NSRect::new(origin, size)
-            }
-        };
-
-        let mut masks = if (!attrs.decorations && screen.is_none()) || attrs.macos.titlebar_hidden {
+        let mut masks =
+            if (!attrs.decorations && !initial.is_fullscreen) || attrs.macos.titlebar_hidden {
             NSWindowStyleMask::Borderless
                 | NSWindowStyleMask::Resizable
                 | NSWindowStyleMask::Miniaturizable
@@ -315,7 +265,7 @@ pub(crate) fn new_ns_window(
         if !attrs.macos.has_shadow {
             window.set_has_shadow(false);
         }
-        if attrs.position.is_none() {
+        if initial.should_center {
             window.center();
         }
 
@@ -361,6 +311,8 @@ pub(crate) struct MacOsWindow {
 impl Drop for MacOsWindow {
     fn drop(&mut self) {
         self.window.get_on_main(|window| autoreleasepool(|| window.close()));
+        // Backstop for windows whose delegate never received `windowWillClose:`.
+        self.delegate.get_on_main(|delegate| autoreleasepool(|| delegate.stop_observing_appearance()));
     }
 }
 
@@ -381,7 +333,7 @@ impl MacOsWindow {
     }
 
     #[inline]
-    fn on_main<R: Send>(&self, f: impl FnOnce(&RuneWindowDelegate) -> R + Send) -> R {
+    pub(super) fn on_main<R: Send>(&self, f: impl FnOnce(&RuneWindowDelegate) -> R + Send) -> R {
         self.delegate.get_on_main(|d| f(d))
     }
 
@@ -496,9 +448,7 @@ impl MacOsWindow {
 
 impl WindowBackend for MacOsWindow {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return Err(HandleError::Unavailable);
-        };
+        let mtm = MainThreadMarker::new().ok_or(HandleError::Unavailable)?;
         let view = self.delegate.get(mtm).view();
         let ptr = NonNull::new(view.as_ptr().cast()).ok_or(HandleError::Unavailable)?;
         let raw = RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr));
@@ -649,7 +599,9 @@ impl WindowBackend for MacOsWindow {
         self.on_main(move |d| d.set_ime_allowed(allowed));
     }
 
-    fn set_ime_purpose(&self, _purpose: ImePurpose) {}
+    fn set_ime_purpose(&self, purpose: ImePurpose) {
+        self.on_main(move |d| d.view().ime_set_purpose(purpose));
+    }
 
     fn focus_window(&self) {
         self.on_main(RuneWindowDelegate::focus_window);
@@ -785,6 +737,10 @@ impl MacOsWindow {
     pub(crate) fn cancel_pending_hide(&self) {
         self.on_main(RuneWindowDelegate::cancel_pending_hide);
     }
+
+    pub(crate) fn has_pending_hide(&self) -> bool {
+        self.on_main(RuneWindowDelegate::has_pending_hide)
+    }
 }
 
 impl RuneWindowDelegate {
@@ -815,12 +771,17 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_blur(&self, blur: bool) {
-        let radius = if blur { 80 } else { 0 };
-        let win_num = self.window().window_number();
-        // SAFETY: Private CGS blur API on the main thread with valid `windowNumber`.
-        unsafe {
-            ffi::CGSSetWindowBackgroundBlurRadius(ffi::CGSMainConnectionID(), win_num, radius);
+        #[cfg(feature = "apple-private-apis")]
+        {
+            let radius = if blur { 80 } else { 0 };
+            let win_num = self.window().window_number();
+            // SAFETY: Private CGS blur API on the main thread with valid `windowNumber`.
+            unsafe {
+                ffi::CGSSetWindowBackgroundBlurRadius(ffi::CGSMainConnectionID(), win_num, radius);
+            }
         }
+        #[cfg(not(feature = "apple-private-apis"))]
+        let _ = blur;
     }
 
     pub(crate) fn is_visible(&self) -> Option<bool> {

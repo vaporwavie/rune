@@ -1,4 +1,4 @@
-use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_RECT, KIND_SEGMENT};
+use crate::render::{KIND_GLYPH, KIND_RECT, KIND_SEGMENT};
 use crate::text::Icon;
 use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollPos, ScrollSpec, col, el, icon, text};
 use std::{cell::Cell, rc::Rc};
@@ -188,15 +188,18 @@ fn sample(rt: &Runtime<State>, pinned: bool) -> Sample {
         let element = get(key);
         assert!(element.visible[3] > 15., "probe must remain visible");
         let [x, y, w, h] = element.rect.map(|p| p * SCALE);
-        let mut quads = rt.instances.iter().filter(|q| {
-            let [a, b, c, d] = q.rect;
-            q.params[1] == kind
+        let nodes = rt.spatial_nodes();
+        let mut quads = rt.instances.iter().filter_map(|q| {
+            let off = nodes.get(usize::from(q.spatial_id())).map_or([0.0; 2], |n| n.offset);
+            let [a, b, c, d] = [q.rect[0] + off[0], q.rect[1] + off[1], q.rect[2], q.rect[3]];
+            (q.kind() == crate::render::Kind::from_f32(kind)
                 && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
-                && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
+                && ((b + d / 2.) - (y + h / 2.)).abs() < 2.)
+                .then_some(b)
         });
-        let q = quads.next().expect("probe paint instance");
+        let y = quads.next().expect("probe paint instance");
         assert!(quads.next().is_none(), "ambiguous probe instance");
-        q.rect[1]
+        y
     };
     Sample {
         head: first.target[1] - list.target[1],
@@ -318,18 +321,29 @@ fn real_tail_growth_still_moves_the_probe() {
 
 #[test]
 fn real_scroll_still_moves_the_probe() {
-    let mut rt = start(64., true, false, false);
-    let end = sample(&rt, true).offset;
-    rt.update(move |_, tx| tx.scroll_to_y("scroll", end - 150.));
-    advance(&mut rt);
-    let before = sample(&rt, false);
-    rt.update(move |_, tx| tx.scroll_to_y("scroll", end - 190.));
-    advance(&mut rt);
-    let after = sample(&rt, false);
-    assert_eq!(after.target_y, before.target_y);
-    assert_eq!(after.offset - before.offset, -40.);
-    for movement in delta(&before, &after) {
-        assert!((movement - 40. * SCALE).abs() < 0.04, "{movement}");
+    for spatial in [false, true] {
+        let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+        let mut rt = start(64., true, false, false);
+        let end = sample(&rt, true).offset;
+        rt.update(move |_, tx| tx.scroll_to_y("scroll", end - 150.));
+        advance(&mut rt);
+        let before = sample(&rt, false);
+        rt.update(move |_, tx| tx.scroll_to_y("scroll", end - 190.));
+        advance(&mut rt);
+        let after = sample(&rt, false);
+        assert_eq!(after.target_y, before.target_y);
+        assert_eq!(after.offset - before.offset, -40.);
+        // With spatial nodes enabled, the scrollport's shared `SpatialNode::offset` rounds to
+        // whole device pixels at rest even when a descendant sets `pixel_snap(false)`.
+        let expected = if spatial {
+            let s = f64::from(SCALE);
+            ((-f64::from(after.offset) * s).round() - (-f64::from(before.offset) * s).round()) as f32
+        } else {
+            40. * SCALE
+        };
+        for movement in delta(&before, &after) {
+            assert!((movement - expected).abs() < 0.04, "spatial={spatial}: {movement} vs {expected}");
+        }
     }
 }
 
@@ -409,7 +423,7 @@ fn direct_virtual_stack_window_slide_preserves_rows_and_sibling() {
                     .iter()
                     .find(|q| {
                         let [a, b, c, d] = q.rect;
-                        q.params[1] == kind
+                        q.kind() == crate::render::Kind::from_f32(kind)
                             && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
                             && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
                     })
@@ -421,7 +435,7 @@ fn direct_virtual_stack_window_slide_preserves_rows_and_sibling() {
             let glyphs: Vec<f32> = rt.instances
                 .iter()
                 .filter(|q| {
-                    q.params[1] == KIND_GLYPH
+                    q.kind() == Some(crate::render::Kind::Glyph)
                         && q.rect[0] >= tx - 2. && q.rect[0] <= tx + tw + 2.
                         && q.rect[1] >= ty - 2. && q.rect[1] <= ty + th + 2.
                 })
@@ -469,7 +483,7 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
             .iter()
             .find(|q| {
                 let [a, b, c, d] = q.rect;
-                q.params[1] == kind
+                q.kind() == crate::render::Kind::from_f32(kind)
                     && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
                     && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
             })
@@ -562,13 +576,13 @@ fn virtual_window_slide_invariant_under_scale_change_and_transforms() {
             let [x, y, w, h] = e.rect.map(|p| p * SCALE);
             if matches!(mode, TxMode::RotateLayer) {
                 assert!(
-                    rt.instances.iter().any(|q| q.params[1] == KIND_LAYER && (q.border[1] - 0.02).abs() < 1e-4),
+                    rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer) && (q.border[1] - 0.02).abs() < 1e-4),
                     "rotated subtree probe must open a turned layer",
                 );
             }
             let qy = rt.instances.iter().find(|q| {
                 let [a, b, c, d] = q.rect;
-                q.params[1] == expected_kind
+                q.kind() == crate::render::Kind::from_f32(expected_kind)
                     && q.fill[0] > 0.5
                     && ((a + c / 2.) - (x + w / 2.)).abs() < 4.
                     && ((b + d / 2.) - (y + h / 2.)).abs() < 4.

@@ -199,7 +199,9 @@ impl RadioItem {
                 root = root.center();
             }
         } else {
-            root = root.items_start();
+            let sx = if has_side { 0.0 } else { ((24.0 - look.size) * 0.5).max(0.0) };
+            let sy = ((24.0 - stack_h) * 0.5).max(0.0);
+            root = root.items_start().hit_slop_xy(sx, sy);
         }
         root = root.child(el().key("stack").size(look.size, stack_h).child(control).a11y_hidden());
         if let Some(key) = self.key.or(fallback_key) {
@@ -355,7 +357,7 @@ impl RadioGroup {
         let c = &k.c;
         let mut root = col().gap(8.0);
         if let Some(key) = &self.key {
-            root = root.key(key.clone());
+            root = root.key(key.as_str());
         }
         // The group's name and description say its label and the line under it.
         if !self.hide_label && let Some(l) = &self.label {

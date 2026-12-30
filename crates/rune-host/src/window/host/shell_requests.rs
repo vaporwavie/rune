@@ -108,10 +108,12 @@ impl Host {
         let Some(w) = self.win.as_mut().filter(|_| self.life.shown()) else { return minimize_ignored("a hidden window") };
         let is_panel = w.is_panel() || self.macos_window.launcher;
         let has_minimize_button = w.window.enabled_buttons().contains(winit::window::WindowButtons::MINIMIZE);
+        let click_through = self.native_handle.resolve_click_through(self.options.click_through);
+        self.options.click_through = click_through;
         if let Err(reason) = can_minimize(
             cfg!(target_os = "macos"),
             is_panel,
-            self.options.click_through,
+            click_through,
             self.options.borderless,
             self.options.resizable,
             has_minimize_button,
@@ -121,15 +123,15 @@ impl Host {
         #[cfg(target_os = "macos")]
         { w.native.prime.stop(); }
         w.window.set_minimized(true);
-        #[cfg(target_os = "macos")]
-        {
-            self.sync_metal_surface_host_occluded(true);
-            self.revoke_metal_pose_lease();
-        }
+        self.revoke_stall_present();
         self.on_shortcuts_inhibit_minimized(true);
         self.placement_watch.mark_dirty();
         if self.release_gpu_minimized.is_some() && self.is_minimized_now() {
             self.note_window_minimized(crate::time::now());
+        }
+        #[cfg(target_os = "macos")]
+        if self.is_minimized_now() {
+            self.note_hidden_surface_away(crate::time::now());
         }
     }
 
@@ -296,19 +298,46 @@ impl Host {
         if self.win.is_none() { return; }
         let represented_change = self.app.rt_mut().host.represented_file.take_change().cloned();
         let edited_change = self.app.rt_mut().host.document_edited.take_change().copied();
+        let _ = self.app.rt_mut().host.standard_undo_state.take_change();
         #[cfg(target_os = "macos")]
-        if let Some(w) = &self.win {
-            if let Some(path) = represented_change {
-                let fallback_title = self.app.rt().host.window_title.current().unwrap_or(&self.geometry.title);
-                crate::platform::macos::document::set_represented_file(
-                    &w.window,
-                    path.as_deref(),
-                    self.macos_window.title_from_file,
-                    Some(fallback_title),
-                );
-            }
-            if let Some(edited) = edited_change {
-                crate::platform::macos::document::set_document_edited(&w.window, edited);
+        {
+            let mut text_history = None;
+            let mut view_stale = false;
+            self.app.with_driver(&mut |rt, driver| {
+                // Check inside `with_driver` so shared-state windows sync peer revisions first.
+                // Skip calling the focused field's `on_edit` accessor while the committed view is
+                // out of date; the next frame's post-redraw `shell()` call refreshes it.
+                view_stale = rt.committed_view_stale();
+                if !view_stale {
+                    text_history = rt.focused_edit_history(driver);
+                }
+            });
+            if let Some(w) = &self.win {
+                if let Some(path) = represented_change {
+                    let fallback_title = self.app.rt().host.window_title.current().unwrap_or(&self.geometry.title);
+                    crate::platform::macos::document::set_represented_file(
+                        &w.window,
+                        path.as_deref(),
+                        self.macos_window.title_from_file,
+                        Some(fallback_title),
+                    );
+                }
+                if let Some(edited) = edited_change {
+                    crate::platform::macos::document::set_document_edited(&w.window, edited);
+                }
+                let win_undo = self.app.rt().host.standard_undo_state.current().and_then(Option::as_ref);
+                if view_stale {
+                    crate::platform::macos::document::sync_standard_undo_window_override(
+                        &w.window,
+                        win_undo,
+                    );
+                } else {
+                    crate::platform::macos::document::sync_standard_undo_state(
+                        &w.window,
+                        text_history,
+                        win_undo,
+                    );
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -356,6 +385,18 @@ impl Host {
             return;
         }
         if !self.app.apply_network_watch_snapshot(status, watch_gen) {
+            return;
+        }
+        self.drain(event_loop, false);
+        self.publish();
+    }
+
+    /// Handles a desktop OS keyboard input source / IME update inside the window's turn scope.
+    #[doc(hidden)] pub fn input_source_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, source: &crate::InputSource, watch_gen: u64) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        if !self.app.apply_input_source_watch_snapshot(source, watch_gen) {
             return;
         }
         self.drain(event_loop, false);

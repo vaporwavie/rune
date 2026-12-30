@@ -11,7 +11,10 @@ pub type PickStackFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::Pick
 #[doc(hidden)] pub type TextOffsetFn = Box<dyn FnOnce(crate::states::States<'_>, Option<usize>, &mut Tx)>;
 pub type TextHitFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextHit>, &mut Tx)>;
 #[doc(hidden)] pub type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextLine>, &mut Tx)>;
+#[doc(hidden)] pub type TextCaretGeometryFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextCaretGeometry>, &mut Tx)>;
+#[doc(hidden)] pub type TextRangeRectsFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<[f32; 4]>, &mut Tx)>;
 pub type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
+#[doc(hidden)] pub type LinksReadFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::ShownLink>, &mut Tx)>;
 #[doc(hidden)] pub type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::FrameDamage, &mut Tx)>;
 pub type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
 #[doc(hidden)] pub type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
@@ -59,8 +62,14 @@ pub type ScrollOffsetReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<c
         byte: usize,
         f: Rc<std::cell::Cell<Option<TextLineFn>>>,
     },
+    TextCaretGeometry { key: String, byte: usize, affinity: crate::text::Affinity, f: Rc<std::cell::Cell<Option<TextCaretGeometryFn>>> },
+    TextRangeRects { key: String, range: std::ops::Range<usize>, f: Rc<std::cell::Cell<Option<TextRangeRectsFn>>> },
     Elements {
         f: Rc<std::cell::Cell<Option<ElementsReadFn>>>,
+    },
+    Links {
+        prefix: String,
+        f: Rc<std::cell::Cell<Option<LinksReadFn>>>,
     },
     FrameDamage {
         f: Rc<std::cell::Cell<Option<FrameDamageReadFn>>>,
@@ -89,7 +98,10 @@ impl std::fmt::Debug for PickRead {
             Self::TextAtIn { .. } => f.write_str("PickRead::TextAtIn"),
             Self::TextOffsetOnEdgeLine { .. } => f.write_str("PickRead::TextOffsetOnEdgeLine"),
             Self::TextLine { .. } => f.write_str("PickRead::TextLine"),
+            Self::TextCaretGeometry { .. } => f.write_str("PickRead::TextCaretGeometry"),
+            Self::TextRangeRects { .. } => f.write_str("PickRead::TextRangeRects"),
             Self::Elements { .. } => f.write_str("PickRead::Elements"),
+            Self::Links { .. } => f.write_str("PickRead::Links"),
             Self::FrameDamage { .. } => f.write_str("PickRead::FrameDamage"),
             Self::Layout { .. } => f.write_str("PickRead::Layout"),
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
@@ -109,25 +121,25 @@ impl Tx {
     /// No picking data is copied or maintained when this is unused. Call [`Tx::live_only`]
     /// inside `f` when nothing the view reads changed so the read does not trigger a view commit.
     /// Queries made by `f` itself wait until the next frame.
-    pub fn element_at<S: 'static>(&mut self, x: f32, y: f32, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn element_at<S: 'static>(&mut self, x: f32, y: f32, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
         self.pick_read(None, x, y, crate::Pick::default(), f);
     }
 
     /// [`Tx::element_at`] with options ([`Pick`](crate::Pick)): transparent layers,
     /// [`crate::Pick::interactive`] hit targets, or [`crate::Pick::drop_targets`].
-    pub fn element_at_with<S: 'static>(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn element_at_with<S: 'static>(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
         self.pick_read(None, x, y, pick, f);
     }
 
     /// [`Tx::element_at`] restricted to `within` and its descendants. The scope accepts a
     /// key or key path like [`Cx::layout`](crate::Cx::layout); other drawn subtrees do not
     /// occlude this query. A missing scope returns `None`.
-    pub fn element_at_in<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn element_at_in<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
         self.pick_read(Some(within.into()), x, y, crate::Pick::default(), f);
     }
 
     /// [`Tx::element_at_in`] with options ([`Pick`](crate::Pick)).
-    pub fn element_at_in_with<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn element_at_in_with<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
         self.pick_read(Some(within.into()), x, y, pick, f);
     }
 
@@ -135,22 +147,22 @@ impl Tx {
     /// handlers can pick presented elements without naming `S`.
     ///
     /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
-    pub fn element_at_erased(&mut self, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn element_at_erased(&mut self, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
         self.pick_read_erased(None, x, y, crate::Pick::default(), f);
     }
 
     /// [`Self::element_at_with`] delivering the active state via [`StateAccess`].
-    pub fn element_at_with_erased(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn element_at_with_erased(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
         self.pick_read_erased(None, x, y, pick, f);
     }
 
     /// [`Self::element_at_in`] delivering the active state via [`StateAccess`].
-    pub fn element_at_in_erased(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn element_at_in_erased(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
         self.pick_read_erased(Some(within.into()), x, y, crate::Pick::default(), f);
     }
 
     /// [`Self::element_at_in_with`] delivering the active state via [`StateAccess`].
-    pub fn element_at_in_with_erased(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn element_at_in_with_erased(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
         self.pick_read_erased(Some(within.into()), x, y, pick, f);
     }
 
@@ -199,13 +211,13 @@ impl Tx {
         self.cold_mut().pick_reads.push(PickRead::ScrollOffset { key, f: Rc::new(Cell::new(Some(f))) });
     }
 
-    fn pick_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] fn pick_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
         self.push_pick_element(within, x, y, pick, Box::new(move |s, picked, tx| {
             if let Some(s) = s.cast::<S>() { f(s, picked, tx); }
         }));
     }
 
-    fn pick_read_erased(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] fn pick_read_erased(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Option<crate::Picked>, &mut Tx) + 'static) {
         self.push_pick_element(within, x, y, pick, Box::new(move |s, picked, tx| f(StateAccess::new(s), picked, tx)));
     }
 
@@ -214,13 +226,13 @@ impl Tx {
     /// [`Runtime::elements_at`](crate::Runtime::elements_at). Runs `f` after this handler, before
     /// its view commit, like [`Tx::element_at`]. Pass `PointerEvent::window_x` and `window_y`,
     /// not local points. Queries made by `f` itself wait until the next frame.
-    pub fn elements_at<S: 'static>(&mut self, x: f32, y: f32, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at<S: 'static>(&mut self, x: f32, y: f32, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read(None, x, y, crate::Pick::default(), f);
     }
 
     /// [`Tx::elements_at`] with options ([`Pick`](crate::Pick)): transparent layers,
     /// [`crate::Pick::interactive`] hit targets, or [`crate::Pick::drop_targets`].
-    pub fn elements_at_with<S: 'static>(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_with<S: 'static>(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read(None, x, y, pick, f);
     }
 
@@ -248,37 +260,37 @@ impl Tx {
     /// # rt.frame(0.0);
     /// # assert_eq!(rt.state.keys, ["card", "slot", "board"]);
     /// ```
-    pub fn elements_at_in<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_in<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read(Some(within.into()), x, y, crate::Pick::default(), f);
     }
 
     /// [`Tx::elements_at_in`] with options ([`Pick`](crate::Pick)).
-    pub fn elements_at_in_with<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_in_with<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read(Some(within.into()), x, y, pick, f);
     }
 
     /// [`Tx::elements_at`] for a component or handler that does not name the app's state type
     /// (matching [`El::on_drag_any`](crate::El::on_drag_any)).
-    pub fn elements_at_any(&mut self, x: f32, y: f32, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_any(&mut self, x: f32, y: f32, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read_any(None, x, y, crate::Pick::default(), f);
     }
 
     /// [`Tx::elements_at_with`] without naming the app's state type.
-    pub fn elements_at_with_any(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_with_any(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read_any(None, x, y, pick, f);
     }
 
     /// [`Tx::elements_at_in`] without naming the app's state type.
-    pub fn elements_at_in_any(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_in_any(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read_any(Some(within.into()), x, y, crate::Pick::default(), f);
     }
 
     /// [`Tx::elements_at_in_with`] without naming the app's state type.
-    pub fn elements_at_in_with_any(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_in_with_any(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read_any(Some(within.into()), x, y, pick, f);
     }
 
-    fn pick_stack_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] fn pick_stack_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.push_pick_stack(within, x, y, pick, Box::new(move |s, picked, tx| {
             if let Some(s) = s.cast::<S>() { f(s, picked, tx); }
         }));
@@ -288,30 +300,30 @@ impl Tx {
     /// handlers can inspect the full presented element stack without naming `S`.
     ///
     /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
-    pub fn elements_at_erased(&mut self, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_erased(&mut self, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read_erased(None, x, y, crate::Pick::default(), f);
     }
 
     /// [`Self::elements_at_with`] delivering the active state via [`StateAccess`].
-    pub fn elements_at_with_erased(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_with_erased(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read_erased(None, x, y, pick, f);
     }
 
     /// [`Self::elements_at_in`] delivering the active state via [`StateAccess`].
-    pub fn elements_at_in_erased(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_in_erased(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read_erased(Some(within.into()), x, y, crate::Pick::default(), f);
     }
 
     /// [`Self::elements_at_in_with`] delivering the active state via [`StateAccess`].
-    pub fn elements_at_in_with_erased(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] pub fn elements_at_in_with_erased(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.pick_stack_read_erased(Some(within.into()), x, y, pick, f);
     }
 
-    fn pick_stack_read_erased(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] fn pick_stack_read_erased(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(StateAccess<'_>, Vec<crate::Picked>, &mut Tx) + 'static) {
         self.push_pick_stack(within, x, y, pick, Box::new(move |s, picked, tx| f(StateAccess::new(s), picked, tx)));
     }
 
-    fn pick_stack_read_any(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+    #[inline] fn pick_stack_read_any(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
         self.push_pick_stack(within, x, y, pick, Box::new(move |_, picked, tx| f(picked, tx)));
     }
 
@@ -348,7 +360,7 @@ impl Tx {
     /// ```
     ///
     /// [`Runtime::text_offset_at`]: crate::Runtime::text_offset_at
-    pub fn text_offset_at<S: 'static>(
+    #[inline] pub fn text_offset_at<S: 'static>(
         &mut self,
         key: impl Into<String>,
         x: f32,
@@ -364,7 +376,7 @@ impl Tx {
     /// handlers can hit-test text byte offsets without naming `S`.
     ///
     /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
-    pub fn text_offset_at_erased(
+    #[inline] pub fn text_offset_at_erased(
         &mut self,
         key: impl Into<String>,
         x: f32,
@@ -384,7 +396,7 @@ impl Tx {
     /// [`PointerEvent::window_x`](crate::PointerEvent::window_x)/`window_y`). When `nearest`
     /// is `true`, points outside direct text boxes fall back to the nearest visible text band in
     /// reading order. Queries queued by `f` itself wait until the next frame.
-    pub fn text_at_in<S: 'static>(
+    #[inline] pub fn text_at_in<S: 'static>(
         &mut self,
         within: impl Into<String>,
         x: f32,
@@ -401,7 +413,7 @@ impl Tx {
     /// handlers can hit-test subtree text without naming `S`.
     ///
     /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
-    pub fn text_at_in_erased(
+    #[inline] pub fn text_at_in_erased(
         &mut self,
         within: impl Into<String>,
         x: f32,
@@ -421,7 +433,7 @@ impl Tx {
     /// `Down` navigation across stacked multi-line text fields lands on the matching column in a
     /// single commit without an intermediate frame. Queries queued by `f` itself wait until the
     /// next frame.
-    pub fn text_offset_on_edge_line<S: 'static>(
+    #[inline] pub fn text_offset_on_edge_line<S: 'static>(
         &mut self,
         key: impl Into<String>,
         top: bool,
@@ -437,7 +449,7 @@ impl Tx {
     /// non-generic handlers can resolve edge-line text offsets without naming `S`.
     ///
     /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
-    pub fn text_offset_on_edge_line_erased(
+    #[inline] pub fn text_offset_on_edge_line_erased(
         &mut self,
         key: impl Into<String>,
         top: bool,
@@ -475,7 +487,7 @@ impl Tx {
     /// ```
     ///
     /// [`Runtime::text_line`]: crate::Runtime::text_line
-    pub fn text_line<S: 'static>(
+    #[inline] pub fn text_line<S: 'static>(
         &mut self,
         key: impl Into<String>,
         byte: usize,
@@ -490,7 +502,7 @@ impl Tx {
     /// handlers can inspect visual line geometry without naming `S`.
     ///
     /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
-    pub fn text_line_erased(
+    #[inline] pub fn text_line_erased(
         &mut self,
         key: impl Into<String>,
         byte: usize,
@@ -548,7 +560,7 @@ impl Tx {
     /// });
     /// assert_eq!(rt.state.anchor, Some(("row-1".into(), -15.0)));
     /// ```
-    pub fn read_anchor<S: 'static>(
+    #[inline] pub fn read_anchor<S: 'static>(
         &mut self,
         list_key: impl Into<String>,
         f: impl FnOnce(&mut S, Option<(String, f32)>, &mut Tx) + 'static,
@@ -562,7 +574,7 @@ impl Tx {
     /// handlers can read a virtual list's scroll anchor without naming `S`.
     ///
     /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
-    pub fn read_anchor_erased(
+    #[inline] pub fn read_anchor_erased(
         &mut self,
         list_key: impl Into<String>,
         f: impl FnOnce(StateAccess<'_>, Option<(String, f32)>, &mut Tx) + 'static,
@@ -638,7 +650,7 @@ impl Tx {
     ///     ],
     /// );
     /// ```
-    pub fn read_anchors<S: 'static>(
+    #[inline] pub fn read_anchors<S: 'static>(
         &mut self,
         list_key: impl Into<String>,
         limit: usize,
@@ -656,7 +668,7 @@ impl Tx {
     /// qualifying keys with `"{scope}/{key}"` when restoring across multi-pane views that share
     /// row keys). Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn read_anchors_erased(
+    #[inline] pub fn read_anchors_erased(
         &mut self,
         list_key: impl Into<String>,
         limit: usize,
@@ -699,7 +711,7 @@ impl Tx {
     /// });
     /// assert_eq!(rt.state.pos.unwrap().offset, [0.0, 55.0]);
     /// ```
-    pub fn read_scroll_offset<S: 'static>(
+    #[inline] pub fn read_scroll_offset<S: 'static>(
         &mut self,
         key: impl Into<String>,
         f: impl FnOnce(&mut S, Option<crate::ScrollPos>, &mut Tx) + 'static,
@@ -713,7 +725,7 @@ impl Tx {
     /// handlers can read a scroll viewport's position without naming `S`.
     ///
     /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
-    pub fn read_scroll_offset_erased(
+    #[inline] pub fn read_scroll_offset_erased(
         &mut self,
         key: impl Into<String>,
         f: impl FnOnce(StateAccess<'_>, Option<crate::ScrollPos>, &mut Tx) + 'static,

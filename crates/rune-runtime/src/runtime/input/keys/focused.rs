@@ -32,7 +32,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn node(&self, path: &str) -> Option<&Node> {
-        self.node_index(path).map(|i| &self.tree.nodes[i])
+        self.node_index(path).map(|i| self.tree.node(i))
     }
 
     fn input_at(&self, path: &str) -> Option<&InputSpec> {
@@ -48,15 +48,15 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn focused_layout(&mut self) -> Option<TextLayout> {
         let path = self.kbd.focus.path()?;
         let s = self.env.scale;
-        let n = self.node(path)?;
+        let i = self.node_index(path)?; let n = self.tree.node(i);
         // The field shows its edit's display text: the layout it drew is that text's. A secret
         // draws its mask, so the keys move through a layout of what it holds.
         if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
             return Some(l);
         }
         let allow_custom = !n.has_unmasked_secret();
-        let ins = self.tree.tables.node_inset(n);
-        let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - ins[0] - ins[2]);
+        let ins = self.node_inset(n);
+        let nt = self.node_target(i); let (mut spec, w) = (n.text().cloned()?, nt[2] - nt[0] - ins[0] - ins[2]);
         let inp = n.input.as_ref()?;
         let is_masked = inp.edit.is_masked();
         spec.replace_content(inp.edit.display().0.into());
@@ -81,20 +81,20 @@ impl RuntimeCore {
     /// Whether node `i` or any of its ancestors marks it read-only (`El::read_only(true)`),
     /// or its `InputSpec` carries `read_only`.
     #[doc(hidden)] pub fn is_node_read_only(&self, i: usize) -> bool {
-        if self.tree.nodes[i]
-            .input
-            .as_ref()
-            .is_some_and(|inp| inp.read_only)
-        {
+        if self.tree.node(i).input.as_ref().is_some_and(|inp| inp.read_only) {
             return true;
         }
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
-            self.tree.nodes[k]
-                .a11y
-                .more
-                .as_ref()
-                .is_some_and(|m| m.read_only())
-        })
+        // Embedded `El::line_widget` subtrees do not inherit the host field's own `read_only`.
+        let next = |&p: &usize| {
+            let parent = self.tree.node(p).parent()?;
+            if self.tree.node(parent).text().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
+                self.tree.node(parent).parent()
+            } else {
+                Some(parent)
+            }
+        };
+        std::iter::successors(Some(i), next)
+            .any(|k| self.tree.node(k).a11y.more.as_ref().is_some_and(|m| m.read_only()))
     }
 
     /// Whether the currently focused text input is read-only (`El::read_only(true)` on the field
@@ -119,6 +119,21 @@ impl RuntimeCore {
         self.editable_focused_input().is_some()
     }
 
+    /// [`Self::text_focused`], given an already-resolved [`Self::focused_index`] and focus path.
+    #[doc(hidden)] pub fn text_focused_at(&self, focused: Option<usize>, path: &str) -> bool {
+        match focused {
+            Some(i) => !self.is_node_read_only(i)
+                && !self.node_disabled(i)
+                && if !self.subtree_exiting(i) && !self.subtree_unmounted(i) {
+                    self.tree.node(i).input.is_some()
+                        || self.commit.virtual_inputs.contains_key(path)
+                } else {
+                    self.input_at(path).is_some()
+                },
+            None => self.commit.virtual_inputs.get(path).is_some_and(|inp| !inp.read_only),
+        }
+    }
+
     /// What [`Tx::focused`] reports: the focused link's id, else the focused element's key,
     /// else its path's last segment (a field in a virtual row that scrolled out has no node).
     #[doc(hidden)] pub fn focused_key(&self) -> Option<String> {
@@ -128,12 +143,12 @@ impl RuntimeCore {
     /// [`Self::focused_key`], given [`Self::focused_index`].
     #[doc(hidden)] pub fn focused_key_at(&self, focused: Option<usize>) -> Option<String> {
         let path = self.kbd.focus.path()?;
-        if let Some(id) = focused.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])) {
+        if let Some(id) = focused.and_then(|i| self.edit.focused_link_id(self.tree.node(i))) {
             return Some(id);
         }
         Some(
             focused
-                .and_then(|i| self.tree.nodes[i].key.as_deref().map(str::to_owned))
+                .and_then(|i| self.tree.node(i).key.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| {
                     let last = path.rsplit('/').next().unwrap_or(path);
                     element_path::decode_key_segment(last)
@@ -184,6 +199,7 @@ impl RuntimeCore {
             self.kbd.note_key_consumed(true);
             return;
         }
+        self.pointer.hover_hold.hover_focus.note_logical_key(&ev.key);
         self.frame.queue.push(Action::Key {
             ev,
             repeat: false,
@@ -203,6 +219,7 @@ impl RuntimeCore {
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
             return;
         }
+        self.pointer.hover_hold.hover_focus.note_logical_key(&ev.key);
         self.frame.queue.push(Action::Key {
             ev,
             repeat: true,
@@ -316,11 +333,10 @@ impl RuntimeCore {
     /// Queues a `Tx::read_clipboard_format` or `Tx::read_primary_selection_format` (and their
     /// `*_erased` variants) callback with its reply, marking it queued so unknown, wrong-kind,
     /// untaken, or duplicate `id`s are safe no-ops and return `false`.
-    #[doc(hidden)] pub fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool {
-        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) {
-            return false;
-        }
-        self.frame.queue.push(Action::ClipboardFormatRead(id, data));
+    #[doc(hidden)] pub fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool { self.format_read_result_typed(id, data.ok_or(crate::ClipboardReadError::Unavailable)) }
+    #[doc(hidden)] pub fn format_read_result_typed(&mut self, id: u64, result: Result<Vec<u8>, crate::ClipboardReadError>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) { return false; }
+        self.frame.queue.push(Action::ClipboardFormatRead(id, result));
         true
     }
 
@@ -382,7 +398,7 @@ impl RuntimeCore {
             self.frame.queue.push(Action::PrimarySelectionRead(id, None));
             true
         } else if self.edit.mark_clipboard_format_read_queued(id) {
-            self.frame.queue.push(Action::ClipboardFormatRead(id, None));
+            self.frame.queue.push(Action::ClipboardFormatRead(id, Err(crate::ClipboardReadError::Unavailable)));
             true
         } else {
             false
@@ -391,8 +407,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {
         self.tree
-            .nodes
-            .get(self.modal_tab_scope().unwrap_or_else(|| self.app_root()))?
+            .get_node(self.modal_tab_scope().unwrap_or_else(|| self.app_root()))?
             .handlers
             .on_paste
             .clone()
@@ -430,12 +445,10 @@ impl RuntimeCore {
     /// [`El::secure`](crate::El::secure) subtree, or carrying inherited `El::secure` ancestry on
     /// an offscreen virtual input).
     #[inline]
-    fn focused_ime_is_secure(&self) -> bool {
-        self.focused_input()
-            .is_some_and(|i| i.edit.is_secure() || i.secure)
-            || self
-                .focused_index()
-                .is_some_and(|idx| self.tree.node_is_secure(idx))
+    #[doc(hidden)] pub fn focused_ime_is_secure(&self) -> bool {
+        self.focused_input().is_some_and(|i| i.edit.is_secure() || i.secure)
+            || self.focused_index().is_some_and(|idx| self.tree.node_is_secure(idx))
+            || self.virtual_focus_is_secure()
     }
 
     /// The active input method's cursor or preedit area in view points (`[x, y, width, height]`),
@@ -444,10 +457,7 @@ impl RuntimeCore {
     /// [`El::secure`](crate::El::secure) subtree.
     #[inline]
     #[doc(hidden)] pub fn ime_area(&self) -> Option<[f32; 4]> {
-        if self.focused_ime_is_secure() {
-            return None;
-        }
-        self.ime_area
+        self.resolve_ime_area()
     }
 
     /// The active input method's cursor or preedit area in window points
@@ -524,8 +534,8 @@ impl RuntimeCore {
     /// Whether the focused secure field currently contains non-empty text (without revealing it).
     #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn focused_secure_nonempty(&self) -> bool {
-        self.focused_input()
-            .is_some_and(|i| i.edit.is_secure() && !i.edit.text.is_empty())
+        self.focused_ime_is_secure()
+            && self.focused_input().is_some_and(|i| !i.edit.text.is_empty())
     }
 
     /// Editing metadata of the currently focused editable text field (plain or secure), for
@@ -543,7 +553,7 @@ impl RuntimeCore {
         if self.focused_index().is_some_and(|i| !self.can_focus(i)) {
             return None;
         }
-        Some((input.input_mode, input.single_line, input.edit.is_secure()))
+        Some((input.input_mode, input.single_line, input.edit.is_secure() || self.focused_ime_is_secure()))
     }
 
     /// Routes committed soft-keyboard text into the focused secure field as `Key::Text`,

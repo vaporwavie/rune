@@ -107,14 +107,18 @@ fn make_stream_input<'a>(
     TextInput {
         mono_tab_columns: options.mono_tab_columns_value(),
         line_height_mode: options.line_height_mode_value(),
+        word_break: options.word_break_value(),
+        text_box_trim: options.text_box_trim_value(),
+        text_box_edge: options.text_box_edge_value(), word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis_value(),
         wrap_anywhere: options.is_wrap_anywhere(),
+        wrap_trailing_spaces: options.is_wrap_trailing_spaces(),
         dir: options.text_dir_value(),
         language: options.language_value(),
         ..TextInput::plain(content, &[], style)
     }
 }
 
-struct StreamState<'a, F> {
+struct StreamState<'a, 'f> {
     t: &'a mut TextSystem,
     style: TextStyle,
     max_width: Option<f32>,
@@ -123,16 +127,16 @@ struct StreamState<'a, F> {
     ephemeral_primed: bool,
     empty_metrics: Option<(f32, f32, bool)>,
     y: f64,
-    on_line: F,
+    on_line: &'f mut dyn FnMut(MeasuredLineMetrics),
 }
 
-impl<F> Drop for StreamState<'_, F> {
+impl Drop for StreamState<'_, '_> {
     fn drop(&mut self) {
         self.t.layouts.clear_ephemeral();
     }
 }
 
-impl<F: FnMut(MeasuredLineMetrics)> StreamState<'_, F> {
+impl StreamState<'_, '_> {
     #[inline]
     fn emit_anchored(&mut self, range: Range<usize>, over: f32, lh: f32, quantize: bool) {
         // Matches `engine::breaker` line emission (`top`, `baseline`, `bottom`, `line_y += lh`).
@@ -464,6 +468,7 @@ impl<F: FnMut(MeasuredLineMetrics)> StreamState<'_, F> {
 /// Emits nothing when `text` is empty. When `secure` is `true`, the `AsciiLine` fast path and
 /// ephemeral reuse slot are bypassed and every chunk shapes in a throwaway `Keep::Secret` context.
 #[doc(hidden)]
+#[inline]
 pub fn stream_line_metrics_with(
     text: &str,
     style: TextStyle,
@@ -472,12 +477,24 @@ pub fn stream_line_metrics_with(
     secure: bool,
     mut on_line: impl FnMut(MeasuredLineMetrics),
 ) {
+    stream_line_metrics_inner(text, style, max_width, options, secure, &mut on_line);
+}
+
+#[inline(never)]
+fn stream_line_metrics_inner(
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+    secure: bool,
+    on_line: &mut dyn FnMut(MeasuredLineMetrics),
+) {
     if text.is_empty() {
         return;
     }
     let bytes = text.as_bytes();
     with_text(|t| {
-        if t.has_measurer() && options.language_value().is_none() && options.text_dir_value() != TextDir::Fixed(Flow::Rtl) {
+        if t.has_measurer() && options.language_value().is_none() && options.word_break_value() == crate::WordBreak::Normal && !options.is_wrap_trailing_spaces() && options.text_box_trim_value() == crate::TextBoxTrim::None && options.has_default_font_extras() && options.text_dir_value() != TextDir::Fixed(Flow::Rtl) {
             let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
             if let Some(m) = t.try_measure_custom(
                 text,
@@ -513,7 +530,7 @@ pub fn stream_line_metrics_with(
         let fast_plan = if !secure
             && !t.has_measurer()
             && options.line_height_mode_value() == LineHeightMode::Relative
-            && options.language_value().is_none()
+            && options.language_value().is_none() && options.word_break_value() == crate::WordBreak::Normal && !options.is_wrap_trailing_spaces() && options.text_box_trim_value() == crate::TextBoxTrim::None && options.has_default_font_extras()
             && options.text_dir_value() != TextDir::Fixed(Flow::Rtl)
             && max_width.is_none_or(|w| w.is_finite() && w > 0.0)
             && style.size.is_finite()
@@ -576,6 +593,7 @@ pub fn stream_line_metrics_with(
 /// Produces bit-identical `(range, line_height)` pairs to [`super::measure_line_metrics_with`].
 /// When `secure` is `true`, every chunk shapes in a throwaway `Keep::Secret` context.
 #[doc(hidden)]
+#[inline]
 pub fn measure_line_heights_with(
     text: &str,
     style: TextStyle,
@@ -584,7 +602,7 @@ pub fn measure_line_heights_with(
     secure: bool,
     mut on_line: impl FnMut(Range<usize>, f32),
 ) {
-    stream_line_metrics_with(text, style, max_width, options, secure, |m| {
+    stream_line_metrics_inner(text, style, max_width, options, secure, &mut |m| {
         on_line(m.range, m.line_height);
     });
 }

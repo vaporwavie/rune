@@ -2,7 +2,6 @@
 //! demand-driven rAF and its device-pixel-content-box ResizeObserver (with DPR fallback).
 use crate::platform::web::app::WebAppExt as _;
 use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
-use wasm_bindgen::JsCast;
 use rune_window::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     platform::web::{EventLoopExtWebSys, WindowExtWebSys}, window::{Window, WindowId}};
 use crate::{app::SharedCore, time::Instant};
@@ -39,7 +38,6 @@ mod panic_hook;
 mod pipelines;
 pub(crate) mod platform;
 mod pointer_telemetry;
-mod present;
 mod readback;
 mod ready;
 mod recovery;
@@ -55,7 +53,7 @@ pub(crate) use memory::{sample_island_memory, sample_primary_memory};
 pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
-pub use islands::{mount_canvas, mount_island};
+pub use islands::{IslandHost, JsIslandHandle, JsMountedIsland, mount_canvas, mount_island, mount_rune_island, register_island, register_json_island, register_value_island, unregister_island};
 #[cfg(all(target_os = "unknown", feature = "web-video"))]
 pub use native_surfaces::{WebSurfaceHandle, register_surface};
 pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};
@@ -239,8 +237,14 @@ enum Wake {
     SyncUrl,
     /// Microtask redraw for a specific resized island canvas.
     IslandResizeRedraw(WindowId),
-    /// Re-evaluates `about_to_wait` / `ControlFlow` after a raw DOM hide without mutating app state.
+    /// Single shared rAF-stall watchdog wake that promotes overdue armed canvases and re-syncs timers.
     SyncTimer,
+    /// Dev-only in-page Wasm module swap teardown request (`window.__runeDevTeardown`).
+    #[cfg(debug_assertions)]
+    DevTeardown,
+    /// Dev-only view rebuild after an in-place split-chunk hot swap (`window.__runeDevRebuild`).
+    #[cfg(debug_assertions)]
+    DevRebuild,
 }
 
 /// How a page's or island's frames start (`crate::window::WebStart`): on the CPU until
@@ -301,7 +305,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
-        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects: crate::PrewarmEffects::NONE, panic_target: None });
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects: crate::PrewarmEffects::NONE, panic_target: None, #[cfg(debug_assertions)] dev_teardown: None });
     Ok(())
 }
 
@@ -340,13 +344,14 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     let running: Rc<RefCell<Option<Running>>> = Rc::default();
     let prewarm_effects = app.prewarm_effects;
     let panic_target = Some(panic_hook::register_target(app.canvas_id.clone(), None, shared.clone(), Rc::downgrade(&running)));
+    #[cfg(debug_assertions)] let dev_teardown = Some(dev_state::install_teardown(proxy.clone()));
     event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running,
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
-        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects, panic_target });
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects, panic_target, #[cfg(debug_assertions)] dev_teardown });
     Ok(())
 }
 
@@ -413,6 +418,8 @@ struct Browser {
     webgpu_err: Rc<RefCell<Option<String>>>,
     /// Primary app registration for Rune's web panic hook; cleared on retire/exit.
     panic_target: Option<panic_hook::TargetGuard>,
+    #[cfg(debug_assertions)]
+    dev_teardown: Option<dev_state::TeardownGuard>,
 }
 
 struct Running {
@@ -494,6 +501,7 @@ struct Running {
     in_canvas: windows::WebWindows,
     prewarm_shaders: Vec<crate::ShaderSpec>,
     quit_consent: lifecycle::WebQuitConsent,
+    doc_scope: islands::DocScope,
     _memory: memory::Registration,
 }
 
@@ -572,6 +580,15 @@ impl Running {
         self.teardown_handles(mark_invisible);
     }
 
+    /// Earliest pending wake deadline in seconds since `rt.wall_start`, merging runtime timers
+    /// and in-canvas subwindows.
+    pub(in crate::platform::web) fn merged_wake_deadline(&self) -> Option<f64> {
+        [self.app.rt().wake_deadline(), self.in_canvas.earliest_deadline()]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp)
+    }
+
     /// Fatal panic teardown: detaches native views, presenter, subwindows, and all DOM listener
     /// guards without invoking `App::on_quit`, then destroys any owned GPU device.
     fn panic_teardown(self) {
@@ -583,7 +600,6 @@ impl Running {
         self.quit_consent.reset();
         self.clear_gpu_residency(None);
         self.native_views.detach_all();
-        self.shutdown_retained_present();
         self.in_canvas.shutdown();
         if mark_invisible {
             self.shared.set_visible(false);
@@ -600,7 +616,7 @@ impl Running {
 
 impl Browser {
     fn end(&self, event_loop: &ActiveEventLoop) {
-        if let Some(r) = &mut *self.running.borrow_mut() {
+        if let Ok(mut running) = self.running.try_borrow_mut() && let Some(r) = &mut *running {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             r.app.cancel_after_presented();
         }
@@ -623,9 +639,8 @@ impl Browser {
 
     fn retire_primary_or_end_inner(&mut self, event_loop: &ActiveEventLoop, preserve_non_embedded: bool) {
         let primary_group = self.running.borrow().as_ref().and_then(|r| r.app.state_group());
-        if let Some(group) = primary_group {
-            self.islands.unmount_group(group);
-        }
+        if let Some(group) = primary_group { self.islands.unmount_group(group); }
+        self.islands.unmount_pending_for_shared(&self.shared);
         if self.islands.is_empty() || (!preserve_non_embedded && !self.embedded) {
             self.end(event_loop);
             return;
@@ -651,7 +666,7 @@ impl Browser {
     /// drawing skips), flushes requests and clipboard, and exits if a handler asked to quit.
     fn covered_wake(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.as_ref() else { return };
-        let should_end = if let Some(r) = &mut *self.running.borrow_mut() {
+        let should_end = if let Ok(mut running) = self.running.try_borrow_mut() && let Some(r) = &mut *running {
             let _island = r.panic_target.enter();
             let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
             r.app.covered_wake();
@@ -673,25 +688,18 @@ fn after(delay: Duration, f: impl FnOnce() + 'static) {
     let Some(window) = web_sys::window() else {
         return;
     };
-    let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
-    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
-    let f = std::panic::AssertUnwindSafe(f);
-    let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
-        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
-        let std::panic::AssertUnwindSafe(f) = f;
-        let _ = cb_slot.borrow_mut().take();
+    let cleanup_slot: Rc<std::cell::Cell<Option<panic_hook::CleanupGuard>>> = Rc::default();
+    let cb_slot = Rc::clone(&cleanup_slot);
+    let ms = delay.as_millis().min(i32::MAX as u128) as i32;
+    if let Some(timer) = rune_core::time::web_timers::OneShotTimer::timeout(window.as_ref(), ms, move || {
+        let _ = cb_slot.take();
         if !panic_hook::is_panicked() {
             f();
         }
-    });
-    if let Ok(timer_id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-        callback.unchecked_ref(),
-        delay.as_millis().min(i32::MAX as u128) as i32,
-    ) {
-        let cleanup_win = window.clone();
-        *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
-            cleanup_win.clear_timeout_with_handle(timer_id);
-        }));
+    }) && timer.is_pending()
+        && !panic_hook::is_panicked()
+    {
+        cleanup_slot.set(Some(panic_hook::register_cleanup(move || drop(timer))));
     }
 }
 
@@ -713,25 +721,20 @@ async fn sleep_turn(delay: Duration) {
             resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             return;
         };
-        let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
-        let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
-        let done = std::panic::AssertUnwindSafe(resolve.clone());
-        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
-            let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
-            let std::panic::AssertUnwindSafe(done) = done;
-            let _ = cb_slot.borrow_mut().take();
+        let cleanup_slot: Rc<std::cell::Cell<Option<panic_hook::CleanupGuard>>> = Rc::default();
+        let cb_slot = Rc::clone(&cleanup_slot);
+        let done = resolve.clone();
+        match rune_core::time::web_timers::OneShotTimer::timeout(window.as_ref(), ms, move || {
+            let _ = cb_slot.take();
             if !panic_hook::is_panicked() {
                 done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             }
-        });
-        match window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms) {
-            Ok(timer_id) => {
-                let cleanup_win = window.clone();
-                *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
-                    cleanup_win.clear_timeout_with_handle(timer_id);
-                }));
+        }) {
+            Some(timer) if timer.is_pending() && !panic_hook::is_panicked() => {
+                cleanup_slot.set(Some(panic_hook::register_cleanup(move || drop(timer))));
             }
-            Err(_) => {
+            Some(_) => {}
+            None => {
                 resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             }
         }

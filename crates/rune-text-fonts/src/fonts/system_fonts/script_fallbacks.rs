@@ -30,6 +30,7 @@ pub fn fallback_retry_locales(chars: &[char], locale: Option<&str>) -> Vec<&'sta
             b"Beng" => "bn",
             b"Taml" => "ta",
             b"Thai" => "th",
+            b"Mymr" => "my",
             _ => continue,
         };
         if locale.is_none_or(|l| !l.eq_ignore_ascii_case(base)) && !retries.contains(&base) {
@@ -50,6 +51,7 @@ pub fn windows_script_default_families(script: &[u8; 4]) -> &'static [&'static s
         b"Arab" | b"Hebr" => &["Segoe UI", "Arial"],
         b"Deva" | b"Beng" | b"Taml" => &["Nirmala UI", "Nirmala Text"],
         b"Thai" => &["Leelawadee UI", "Tahoma"],
+        b"Mymr" => &["Myanmar Text"],
         _ => &[],
     }
 }
@@ -57,7 +59,7 @@ pub fn windows_script_default_families(script: &[u8; 4]) -> &'static [&'static s
 pub fn is_cjk(ch: char) -> bool {
     matches!(ch as u32,
         0x1100..=0x11FF | 0x2E80..=0x2FDF | 0x2FF0..=0x303F | 0x3040..=0x31FF | 0x3200..=0x4DBF | 0x4E00..=0x9FFF
-        | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
+        | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFE10..=0xFE1F | 0xFE30..=0xFE6F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
 }
 
 /// Deduplicated family IDs resolved from a single slot CSS list (`sans` or `mono`).
@@ -105,7 +107,8 @@ const CJK_RANGES: &[(u32, u32)] = &[
     (0xA960, 0xA97F),
     (0xAC00, 0xD7FF),
     (0xF900, 0xFAFF),
-    (0xFE30, 0xFE4F),
+    (0xFE10, 0xFE1F),
+    (0xFE30, 0xFE6F),
     (0xFF00, 0xFFEF),
     (0x20000, 0x3FFFF),
 ];
@@ -262,6 +265,9 @@ fn family_covers_cjk(collection: &Collection, id: FamilyId) -> bool {
     else {
         return false;
     };
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return false;
+    }
     let data: &[u8] = font.blob().as_ref();
     let Ok(face) = rune_font::FontRef::from_index(data, font.index()) else {
         return false;
@@ -375,7 +381,27 @@ impl FontState {
 
     /// Registers CJK fallback families on `font_cx.collection`, merging monotonically when the
     /// collection is shared across windows so one window never clears another's CJK fallbacks.
+    /// Bumps the shared mutation epoch (or local `invalidation_epoch` when unshared) only when an
+    /// existing non-empty fallback list is reordered, shortened, or prepended ahead of.
     pub fn register_cjk_fallbacks(&mut self, ids: &[FamilyId]) {
+        if self.fallbacks.cjk_register_deferred {
+            self.fallbacks.cjk_register_dirty = true;
+            return;
+        }
+        self.commit_cjk_fallbacks(ids);
+    }
+
+    /// Flushes a deferred CJK fallback registration batched across `load_cold_fallbacks`.
+    pub fn flush_deferred_cjk_fallbacks(&mut self) {
+        self.fallbacks.cjk_register_deferred = false;
+        if self.fallbacks.cjk_register_dirty {
+            self.fallbacks.cjk_register_dirty = false;
+            let cjk = self.fallbacks.cjk_families.clone();
+            self.commit_cjk_fallbacks(&cjk);
+        }
+    }
+
+    fn commit_cjk_fallbacks(&mut self, ids: &[FamilyId]) {
         if let Some(shared) = self.shared_fonts.as_ref() {
             let mut global = shared.cjk_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
             let before = global.len();
@@ -384,11 +410,11 @@ impl FontState {
                     global.push(id);
                 }
             }
-            if global.len() > before {
-                language::register(&mut self.fonts, &global);
+            if global.len() > before && language::register(&mut self.fonts, &global) {
+                shared.bump_mutation_epoch();
             }
-        } else {
-            language::register(&mut self.fonts, ids);
+        } else if language::register(&mut self.fonts, ids) {
+            self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
         }
     }
 

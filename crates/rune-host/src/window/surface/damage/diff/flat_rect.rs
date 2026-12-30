@@ -43,6 +43,42 @@ const HOLE_SPILL_TOLERANCE: u64 = 256;
     pub inter: [u32; 4],
 }
 
+/// Monotonic two-pointer cursor over a [`SymPair`] slice strictly ascending in both `old_idx` and
+/// `new_idx`.
+#[derive(Clone, Copy)]
+pub(super) struct PairCursor<'a> {
+    paired: &'a [SymPair],
+    old_cur: usize,
+    new_cur: usize,
+}
+
+impl<'a> PairCursor<'a> {
+    #[inline]
+    pub(super) fn new(paired: &'a [SymPair]) -> Self {
+        debug_assert!(
+            paired.windows(2).all(|w| w[0].old_idx < w[1].old_idx && w[0].new_idx < w[1].new_idx),
+            "SymPair slice must be strictly ascending in both old_idx and new_idx",
+        );
+        Self { paired, old_cur: 0, new_cur: 0 }
+    }
+
+    #[inline]
+    pub(super) fn contains_old(&mut self, idx: usize) -> bool {
+        while self.old_cur < self.paired.len() && self.paired[self.old_cur].old_idx < idx {
+            self.old_cur += 1;
+        }
+        self.old_cur < self.paired.len() && self.paired[self.old_cur].old_idx == idx
+    }
+
+    #[inline]
+    pub(super) fn contains_new(&mut self, idx: usize) -> bool {
+        while self.new_cur < self.paired.len() && self.paired[self.new_cur].new_idx < idx {
+            self.new_cur += 1;
+        }
+        self.new_cur < self.paired.len() && self.paired[self.new_cur].new_idx == idx
+    }
+}
+
 #[inline]
 fn all_finite(v: [f32; 4]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite() && v[3].is_finite()
@@ -418,9 +454,10 @@ fn collect_gap_pairs_inner(
     let mut old_n = 0usize;
     for i in old_gap {
         let h = old_hashes[i];
-        if counts[&h].0 == 1
+        let entry = counts[&h];
+        if entry.net == 1
+            && !entry.seen_new
             && is_flat_opaque_rect(&old[i])
-            && !new_hashes.contains(&h)
             && !out.iter().any(|p| p.old_hash == h)
             && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
         {
@@ -438,9 +475,10 @@ fn collect_gap_pairs_inner(
     let mut new_n = 0usize;
     for j in new_gap {
         let h = new_hashes[j];
-        if counts[&h].0 == -1
+        let entry = counts[&h];
+        if entry.net == -1
+            && !entry.seen_old
             && is_flat_opaque_rect(&new[j])
-            && !old_hashes.contains(&h)
             && !out.iter().any(|p| p.new_hash == h)
             && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
         {
@@ -484,6 +522,41 @@ fn collect_gap_pairs_inner(
                 new_idx: nj,
                 inter,
             });
+        }
+    }
+}
+
+/// Emits bounds for unpaired differing instances in the trimmed `old` and `new` middle slices,
+/// suppressing only exact paired occurrence indices (never all occurrences sharing a hash) so hash
+/// collisions or unmatched excess occurrences still emit full bounds.
+///
+/// `paired` must be strictly ascending in both `old_idx` and `new_idx`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_unpaired_middle_bounds(
+    old: &[Instance], new: &[Instance], old_hashes: &[u64], new_hashes: &[u64],
+    counts: &Counts, paired: &[SymPair], size: (u32, u32), each: &mut Vec<[u32; 4]>,
+) {
+    debug_assert_eq!(old.len(), old_hashes.len());
+    debug_assert_eq!(new.len(), new_hashes.len());
+    if paired.is_empty() {
+        each.extend(counts.values().filter(|e| e.net != 0).filter_map(|e| {
+            let inst = if e.at < old.len() { &old[e.at] } else { &new[e.at - old.len()] };
+            if inst.kind() == Some(Kind::Layer) { return None; }
+            bounds(inst, size)
+        }));
+        return;
+    }
+    let mut cursor = PairCursor::new(paired);
+    for (i, &h) in old_hashes.iter().enumerate() {
+        if counts[&h].net <= 0 || cursor.contains_old(i) { continue; }
+        if old[i].kind() != Some(Kind::Layer) && let Some(r) = bounds(&old[i], size) {
+            each.push(r);
+        }
+    }
+    for (j, &h) in new_hashes.iter().enumerate() {
+        if counts[&h].net >= 0 || cursor.contains_new(j) { continue; }
+        if new[j].kind() != Some(Kind::Layer) && let Some(r) = bounds(&new[j], size) {
+            each.push(r);
         }
     }
 }
@@ -585,3 +658,7 @@ fn merge_min_waste_once<const CAP: usize>(buf: &mut [[u32; 4]; CAP], len: &mut u
     rune_core::sort::small_sort_unstable_by(&mut buf[..len], super::rect_yx_lt);
     RectList::try_from_slice(&buf[..len]).map_or(InlineArea::All, InlineArea::Rects)
 }
+
+#[cfg(test)]
+#[path = "sym_pair_fast_tests.rs"]
+mod fast_tests;

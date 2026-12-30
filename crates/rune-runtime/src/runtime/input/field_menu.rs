@@ -99,7 +99,7 @@ impl RuntimeCore {
         y: f32,
         range: (usize, usize),
     ) -> bool {
-        let Some(n) = self.tree.nodes.get(i) else {
+        let Some(n) = self.tree.get_node(i) else {
             return false;
         };
         let geom_lines = n
@@ -146,35 +146,71 @@ impl RuntimeCore {
         at: (f32, f32),
         hit_offset: Option<usize>,
     ) -> Option<(PopupMenu, FieldMenu)> {
-        let input = self.tree.nodes[i].input.as_deref()?;
+        self.build_field_menu_inner(app, i, path, at, hit_offset, false)
+    }
+
+    fn build_field_menu_inner(
+        &self,
+        app: &mut dyn AppDriver,
+        i: usize,
+        path: String,
+        at: (f32, f32),
+        hit_offset: Option<usize>,
+        spell_at_caret: bool,
+    ) -> Option<(PopupMenu, FieldMenu)> {
+        let input = self.tree.node(i).input.as_deref()?;
         if input.field_menu_disabled {
             return None;
         }
         let access = input.access.clone()?;
+        let pill_copy_text = input.pill_copy_text.clone();
+        let has_custom_copy = input.copy.is_some();
         let custom_hook = input.field_menu.clone();
         let secure = input.edit.is_secure() || self.tree.node_is_secure(i);
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
-        let toggle = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .find_map(|j| self.tree.nodes[j].handlers.on_spellcheck.clone());
-        let keep = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .find_map(|j| self.tree.nodes[j].handlers.on_spellcheck_languages.clone());
-        let (a, b, caret, word, suggestions, has_selection) = {
+        let toggle = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
+            .find_map(|j| self.tree.node(j).handlers.on_spellcheck.clone());
+        let keep = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
+            .find_map(|j| self.tree.node(j).handlers.on_spellcheck_languages.clone());
+        let (a, b, caret, word, suggestions, has_selection, copy_text) = {
             let e = access(app.states())?;
+            let is_secure = secure || e.is_secure();
             let (a, b) = e.range();
-            let word = spell
-                .then(|| crate::spell::misspelled(&e.text, None))
-                .filter(|found| {
-                    found.contains(&(a, b))
-                        && !input.is_spellcheck_explicitly_skipped(a, b)
-                        && (e.is_plain() || !e.pills().any(|(r, _)| r.start < b && a < r.end))
+            let word = (spell && !is_secure)
+                .then(|| {
+                    if a < b {
+                        crate::spell::misspelled(&e.text, None)
+                            .contains(&(a, b))
+                            .then_some((a, b))
+                    } else if spell_at_caret && e.preedit().is_none() && !e.has_extra_carets() {
+                        crate::spell::misspelled_at(&e.text, a)
+                    } else {
+                        None
+                    }
                 })
-                .map(|_| (a, b, Box::<str>::from(&e.text[a..b])));
+                .flatten()
+                .filter(|&(wa, wb)| {
+                    !input.is_spellcheck_explicitly_skipped(wa, wb)
+                        && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
+                })
+                .map(|(wa, wb)| (wa, wb, Box::<str>::from(&e.text[wa..wb])));
             let suggestions: Box<[Box<str>]> = word
                 .as_ref()
                 .map(|w| crate::spell::suggest(&w.2).into_iter().map(String::into_boxed_str).collect())
                 .unwrap_or_default();
-            (a, b, e.focus, word, suggestions, e.has_any_selection())
+            let copy_text = (!is_secure && !has_custom_copy && e.has_any_selection())
+                .then(|| {
+                    if e.has_extra_carets() {
+                        e.selected_all()
+                    } else if let Some(f) = &pill_copy_text {
+                        e.selected_with_pills(|id| f(id))
+                    } else {
+                        e.selected().to_owned()
+                    }
+                })
+                .filter(|t| !t.is_empty());
+            (a, b, e.focus, word, suggestions, e.has_any_selection(), copy_text)
         };
         let mut menu = PopupMenu::new();
         if word.is_some() {
@@ -235,14 +271,14 @@ impl RuntimeCore {
         if menu.entries().is_empty() {
             return None;
         }
-        Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick }))
+        Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick, copy_text }))
     }
 
     #[doc(hidden)] pub fn field_menu_impl(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, from_touch: bool, one: &mut Tx) -> bool {
         let Some(i) = self.live(&path) else { return false };
         if self.node_disabled(i) { return false; }
-        let field_key = self.tree.nodes[i].key.clone();
-        let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
+        let field_key = self.tree.node(i).key.clone();
+        let Some(input) = self.tree.node(i).input.as_deref() else { return false };
         if let (Some(f), Some((hx, hy))) = (input.on_pill_secondary.clone(), hit_at)
             && let Some(pill_id) = self.input_pill_at(i, hx, hy)
             && f(app.states(), &pill_id, crate::PointerPress { x: at.0, y: at.1 }, one)
@@ -256,9 +292,9 @@ impl RuntimeCore {
         let read_only = self.is_node_read_only(i);
         let spell = input.spellcheck && !secure && !read_only;
         let overrides = super::input_click::ViewEditOverrides::from_input(input);
-        let geometry = self.tree.nodes[i].input.as_deref().and_then(|inp| inp.geometry.clone());
+        let geometry = self.tree.node(i).input.as_deref().and_then(|inp| inp.geometry.clone());
         let geom_point = geometry.as_ref().and_then(|_| hit_at.and_then(|(x, y)| self.input_geometry_point(i, x, y)));
-        let layout = self.tree.nodes[i].text_layout().cloned();
+        let layout = self.tree.node(i).text_layout().cloned();
         let point = hit_at.and_then(|(x, y)| self.input_text_point(i, x, y));
         let s = self.env.scale;
         let select_word = self.host.text_menus || from_touch;
@@ -316,8 +352,7 @@ impl RuntimeCore {
                             point_in_range(&e, wa, wb)
                                 && !self
                                     .tree
-                                    .nodes
-                                    .get(i)
+                                    .get_node(i)
                                     .and_then(|n| n.input.as_deref())
                                     .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
                                 && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
@@ -349,7 +384,7 @@ impl RuntimeCore {
         if changed_sel && let Some(selection_change) = selection_change {
             selection_change(app.states(), one);
         }
-        let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else {
+        let Some((menu, field)) = self.build_field_menu_inner(app, i, path.clone(), at, hit_offset, hit_at.is_none()) else {
             if focus_changed || changed_sel || has_custom_menu {
                 if (self.host.text_menus || from_touch) && (changed_sel || focus_changed) {
                     self.edit.bump_touch_selection_rev();
@@ -416,8 +451,20 @@ impl RuntimeCore {
     ) {
         let Some((token, id)) = self.host.deferred_field_menu_pick.take() else { return };
         let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
-        if pending.token != token || self.live(&pending.field.path).is_none() {
+        if pending.token != token {
             return;
+        }
+        if self.live(&pending.field.path).is_none() {
+            if self.active_modal().is_some() {
+                return;
+            }
+            let can_copy_snapshot = id == "copy"
+                && pending.field.copy_text.as_deref().is_some_and(|t| !t.is_empty());
+            if !can_copy_snapshot {
+                self.host.field_menu_fallback = None;
+                self.trace_event("field-menu:cancel");
+                return;
+            }
         }
         let mut post_tx = self.transaction(app);
         self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);
@@ -463,7 +510,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(input) = self.tree.nodes[i].input.as_deref() else { return false };
+        let Some(input) = self.tree.node(i).input.as_deref() else { return false };
         if !input.spellcheck
             || input.edit.is_secure()
             || input.is_spellcheck_explicitly_skipped(a, b)
@@ -481,18 +528,25 @@ impl RuntimeCore {
     /// Does what `picked` in field menu `menu` asks, on its field.
     #[doc(hidden)] pub fn field_menu_pick_impl(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
         let menu_path = menu.path;
-        if self.kbd.focus.path() != Some(&*menu_path) && self.live(&menu_path).is_some() {
+        let is_live = self.live(&menu_path).is_some();
+        if self.kbd.focus.path() != Some(&*menu_path) && is_live {
             self.set_focus(app, Some(menu_path.as_ref().to_owned()), false);
         }
         let key_platform = self.kbd.key_platform;
         match picked {
             "cut" => {
-                self.copy_or_cut_focused(app, true, one);
+                if is_live {
+                    self.copy_or_cut_focused(app, true, one);
+                }
             }
             "copy" => {
-                self.copy_or_cut_focused(app, false, one);
+                if is_live {
+                    self.copy_or_cut_focused(app, false, one);
+                } else if let Some(text) = menu.copy_text.filter(|t| !t.is_empty()) {
+                    one.copy_text_or_html(text, None);
+                }
             }
-            "select-all" => {
+            "select-all" if is_live => {
                 let ev = KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } };
                 let layout = self.focused_layout();
                 let ro = self.focused_input_read_only();
@@ -507,11 +561,12 @@ impl RuntimeCore {
                     one,
                 );
             }
-            "paste" => {
+            "paste" if is_live => {
                 if !self.focused_input_read_only() {
                     one.request_paste();
                 }
             }
+            "select-all" | "paste" => {}
             "learn-spelling" => {
                 if let Some((a, b, word)) = &menu.word
                     && self.can_apply_spelling_action(app, &menu_path, *a, *b, word)

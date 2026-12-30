@@ -17,6 +17,8 @@ use crate::app_drag::ActiveAppDragInfo;
 pub struct PerfWarnHooks {
     pub live_text_ignored: fn(Option<&Location<'_>>, &str),
     pub text_wrap_ignored: fn(&str, &Location<'_>),
+    #[cfg(debug_assertions)]
+    pub text_align_ignored: fn(&str, &Location<'_>),
     pub virtual_rows_append_broken: fn(&str, Option<&Location<'_>>, usize, &str, &str),
     pub reveal_selected_on_virtual_rows: fn(&str, Option<&Location<'_>>),
     pub memo_key_replaced: fn(&str, &str, &Location<'_>),
@@ -51,7 +53,9 @@ pub struct WebHooks {
 pub struct TextHooks {
     pub primary_extents: fn(rune_core::tok::TextStyle) -> Option<(f32, f32)>,
     pub add_font_checked: fn(std::sync::Arc<[u8]>) -> (Vec<String>, bool),
+    pub add_font_with_checked: fn(std::sync::Arc<[u8]>, crate::text::FontFace) -> (Vec<String>, bool),
     pub add_static_font_checked: fn(&'static [u8]) -> (Vec<String>, bool),
+    pub add_static_font_with_checked: fn(&'static [u8], crate::text::FontFace) -> (Vec<String>, bool),
 }
 
 static TEXT: OnceLock<TextHooks> = OnceLock::new();
@@ -71,8 +75,18 @@ pub fn add_font_checked(bytes: std::sync::Arc<[u8]>) -> (Vec<String>, bool) {
 }
 
 #[inline]
+pub fn add_font_with_checked(bytes: std::sync::Arc<[u8]>, face: crate::text::FontFace) -> (Vec<String>, bool) {
+    TEXT.get().map_or_else(|| (Vec::new(), false), |h| (h.add_font_with_checked)(bytes, face))
+}
+
+#[inline]
 pub fn add_static_font_checked(bytes: &'static [u8]) -> (Vec<String>, bool) {
     TEXT.get().map_or_else(|| (Vec::new(), false), |h| (h.add_static_font_checked)(bytes))
+}
+
+#[inline]
+pub fn add_static_font_with_checked(bytes: &'static [u8], face: crate::text::FontFace) -> (Vec<String>, bool) {
+    TEXT.get().map_or_else(|| (Vec::new(), false), |h| (h.add_static_font_with_checked)(bytes, face))
 }
 
 static PERF_WARN: OnceLock<PerfWarnHooks> = OnceLock::new();
@@ -97,6 +111,12 @@ pub fn live_text_ignored(site: Option<&Location<'_>>, reason: &str) {
 #[inline]
 pub fn text_wrap_ignored(method: &str, site: &Location<'_>) {
     if let Some(h) = PERF_WARN.get() { (h.text_wrap_ignored)(method, site); }
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+pub fn text_align_ignored(method: &str, site: &Location<'_>) {
+    if let Some(h) = PERF_WARN.get() { (h.text_align_ignored)(method, site); }
 }
 
 #[inline]
@@ -189,16 +209,38 @@ pub fn clipboard_hook_registered() -> bool {
     crate::el::used::clipboard_used() || PLATFORM.get().is_some_and(|h| (h.clipboard_hook_registered)())
 }
 
-#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-static MACOS_SHORTCUT_LABEL: OnceLock<fn(&crate::Shortcut, &str) -> Option<String>> = OnceLock::new();
+static SHORTCUT_LABEL: OnceLock<fn(&crate::Shortcut, &str) -> Option<String>> = OnceLock::new();
+static KEYBOARD_LAYOUT_GENERATION: OnceLock<fn() -> u64> = OnceLock::new();
 
-#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-pub fn register_macos_shortcut_label(hook: fn(&crate::Shortcut, &str) -> Option<String>) {
-    MACOS_SHORTCUT_LABEL.get_or_init(|| hook);
+pub fn register_shortcut_label(hook: fn(&crate::Shortcut, &str) -> Option<String>) {
+    SHORTCUT_LABEL.get_or_init(|| hook);
 }
 
-#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 #[inline]
-pub fn macos_shortcut_label(shortcut: &crate::Shortcut, name: &str) -> Option<String> {
-    MACOS_SHORTCUT_LABEL.get().and_then(|h| h(shortcut, name))
+pub fn shortcut_label(shortcut: &crate::Shortcut, name: &str) -> Option<String> {
+    SHORTCUT_LABEL.get().and_then(|h| h(shortcut, name))
+}
+
+pub fn register_keyboard_layout_generation(hook: fn() -> u64) {
+    KEYBOARD_LAYOUT_GENERATION.get_or_init(|| hook);
+}
+
+#[inline]
+pub fn keyboard_layout_generation() -> u64 {
+    KEYBOARD_LAYOUT_GENERATION.get().map_or(0, |h| h())
+}
+
+static FOCUS_CLAIMS_MENU_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the currently focused window's focused element opted into
+/// [`crate::El::claims_menu_keys`], read synchronously by native menu-equivalent dispatch.
+#[inline]
+pub fn set_focus_claims_menu_keys(claims: bool) {
+    FOCUS_CLAIMS_MENU_KEYS.store(claims, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether the focused window's focused element opted into [`crate::El::claims_menu_keys`].
+#[inline]
+pub fn focus_claims_menu_keys() -> bool {
+    FOCUS_CLAIMS_MENU_KEYS.load(std::sync::atomic::Ordering::Relaxed)
 }

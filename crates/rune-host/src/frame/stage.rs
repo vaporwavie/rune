@@ -16,7 +16,7 @@ pub use rune_present::timing::build::{
 pub use rune_present::timing::build::{ObserverSession, push_background_present_worker};
 #[allow(unused_imports)]
 pub use rune_present::timing::encoded::{
-    CompletedPresentTime, FrameExecPath, FramePacingCode,
+    CompletedPresentTime, FrameExecPath, FramePacingCode, PresentMarginTiming,
 };
 pub use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub use rune_present::timing::fast_paths::FrameFastPaths;
@@ -28,6 +28,7 @@ pub use rune_present::timing::fast_paths::PaintKeepMissReason;
 pub use rune_present::timing::fast_paths::PoseFastPathSnapshot;
 pub use rune_present::timing::fast_paths::RemountBlockerCounts;
 pub use rune_present::timing::fast_paths::RemountFastPathSnapshot;
+pub use rune_present::timing::fast_paths::SpatialFastPathSnapshot;
 pub use rune_present::timing::fast_paths::UploadFastPathSnapshot;
 pub use rune_present::timing::fast_paths::UploadRejectCounts;
 pub use rune_present::timing::gpu::{
@@ -43,6 +44,14 @@ pub use rune_present::timing::stage::{
     FrameStageScope, HostObservability, ObservationRegistration, ObservationSlot,
     OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, OnWindowPointer, SharedWindowPointer, StageGuard, StageRegistration,
     StageScopeGuard, WindowObservability, active, emit, mask_outer_scope, obs_active,
+};
+pub use rune_present::timing::touch::{
+    TouchEncodeSample, TouchEncodedTiming, TouchPresentStatus, TouchPresentTiming,
+};
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_present::timing::touch::{
+    DrawnTouchTiming, PendingTouchPresent, ResolvedTouchPresent, TouchLatencyTracker,
 };
 
 /// Installs Rune's text-stage and renderer pipeline/layer build-observation hooks, once per

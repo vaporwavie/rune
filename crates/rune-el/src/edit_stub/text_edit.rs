@@ -78,6 +78,7 @@ impl Hash for TextEdit {
 }
 
 impl Drop for TextEdit {
+    #[inline(never)]
     fn drop(&mut self) {
         rune_core::wipe(&mut self.text);
     }
@@ -389,6 +390,7 @@ impl TextEdit {
     pub fn redo(&mut self) {}
     pub const fn history_capacity(&self) -> usize { 0 }
     pub fn history_len(&self) -> (usize, usize) { (0, 0) }
+    pub fn history_group_id(&self) -> u64 { 0 }
     #[cfg(feature = "json")]
     pub fn history_json(&self, _max_steps: usize, _max_bytes: usize) -> Option<rune_json::Value> { None }
     #[cfg(feature = "json")]
@@ -398,6 +400,7 @@ impl TextEdit {
 
     pub fn paragraphs(&self) -> Vec<ParagraphInfo> { Vec::new() }
     pub fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> { None }
+    pub fn text_with_preedit(&self) -> Cow<'_, str> { Cow::Borrowed(&self.text) }
     pub fn is_composing(&self) -> bool { false }
     pub fn preedit_target(&self) -> Option<(usize, usize)> { None }
     pub fn preedit_clauses(&self) -> Vec<Clause> { Vec::new() }

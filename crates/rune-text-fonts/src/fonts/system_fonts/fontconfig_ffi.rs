@@ -4,22 +4,22 @@
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub(super) mod charset;
 mod samples;
 
 pub use samples::{SCRIPT_SAMPLES, script_sample};
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr, c_char, c_double, c_int, c_uint, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
-use rune_core::fx::FxHashMap;
-
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 use crate::fonts::locale::{FallbackKey, Language, Script};
 
-use samples::preferred_otlayout_tag;
+pub(crate) use samples::{default_script_lang, preferred_otlayout_tag};
 
 #[repr(C)]
 struct FcConfig(c_void);
@@ -363,8 +363,8 @@ fn fc_weight_to_css(fc: f32) -> f32 {
     (900.0 + (fc - 210.0) * 10.0).min(1000.0)
 }
 
-struct FcFaceEntry {
-    path: PathBuf,
+pub(super) struct FcFaceEntry {
+    pub(super) path: PathBuf,
     index: u32,
     weight: f32,
     weight_range: Option<(f32, f32)>,
@@ -372,17 +372,17 @@ struct FcFaceEntry {
     spacing: Option<i32>,
 }
 
-struct FcFamilyEntry {
+pub(super) struct FcFamilyEntry {
     name: String,
-    faces: Vec<FcFaceEntry>,
+    pub(super) faces: Vec<FcFaceEntry>,
 }
 
 /// Process-wide loaded Fontconfig configuration + indexed system font catalog.
 pub struct FontconfigSystem {
     lib: Option<&'static FcLib>,
     config: Option<NonNull<FcConfig>>,
-    families: Vec<FcFamilyEntry>,
-    by_lower: FxHashMap<String, usize>,
+    pub(super) families: Vec<FcFamilyEntry>,
+    by_lower: HashMap<String, usize>,
 }
 
 // SAFETY: `FontconfigSystem` is held behind `WarmSlot`'s `Mutex`, so all `FcConfig*` calls are
@@ -418,7 +418,7 @@ impl FontconfigSystem {
         // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
         let font_set = unsafe { (lib.config_get_fonts)(config.as_ptr(), FC_SET_SYSTEM) };
         let mut families: Vec<FcFamilyEntry> = Vec::new();
-        let mut by_lower: FxHashMap<String, usize> = FxHashMap::default();
+        let mut by_lower: HashMap<String, usize> = HashMap::new();
         if !font_set.is_null() {
             // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
             let nfont = unsafe { (*font_set).nfont }.max(0) as usize;
@@ -505,7 +505,7 @@ impl FontconfigSystem {
     }
 
     fn empty() -> Self {
-        Self { lib: None, config: None, families: Vec::new(), by_lower: FxHashMap::default() }
+        Self { lib: None, config: None, families: Vec::new(), by_lower: HashMap::new() }
     }
 
     pub fn estimated_heap_bytes(&self) -> usize {
@@ -682,7 +682,8 @@ impl FontconfigSystem {
         let Some(mut pat) = PatternGuard::new(lib) else {
             return Vec::new();
         };
-        let lang_guard = key.locale_str().and_then(|loc| LangSetGuard::new(lib, loc));
+        let lang = key.locale_str().or_else(|| default_script_lang(script));
+        let lang_guard = lang.and_then(|loc| LangSetGuard::new(lib, loc));
         let char_guard = script_sample(script).and_then(|s| CharSetGuard::from_sample(lib, s));
         if let Some(ref ls) = lang_guard {
             pat.add_langset(ls);

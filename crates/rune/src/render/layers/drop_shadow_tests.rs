@@ -8,11 +8,10 @@ use super::drop_shadow::{
     LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS, blur_dimensions,
     composite_source,
 };
-use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
-    Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer,
-    RendererFxAccessExt as _, pack_u64_f32,
+    Gpu, Instance, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, RendererFxAccessExt as _,
+    pack_u64_f32,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, Live, Pixels, Runtime, Shadow, Tx, el};
@@ -115,7 +114,7 @@ fn size_invariants_and_uniform_abi_preserved() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 104, "Node must remain <= 104 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
@@ -199,46 +198,6 @@ fn draw_record_reach_dedup_translate_and_visual_diff() {
 }
 
 #[test]
-fn retained_opacity_fallback_shifts_and_truncates_drop_shadow_indices() {
-    let mut rt = Runtime::new(
-        0.5f32,
-        |op: &f32, _: &mut Cx<f32>| {
-            let spec = RetainedLayerSpec::new(RetainedLayerId(77))
-                .with_opacity(*op)
-                .with_translation(Vec2::new(10.0, 6.0));
-            el().size(200.0, 200.0).child(
-                el().key("ret")
-                    .absolute(0.0, 0.0)
-                    .size(160.0, 160.0)
-                    .retained_layer(spec)
-                    .child(
-                        el().key("card")
-                            .absolute(20.0, 20.0)
-                            .size(80.0, 60.0)
-                            .fill(Color::BLACK)
-                            .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.5)),
-                    ),
-            )
-        },
-        (200.0, 200.0),
-        Env::new(true, 1.0),
-    );
-    rt.frame(0.0);
-    assert_eq!(rt.core().layer_drop_shadows().len(), 1, "drop shadow survives retained opacity fallback");
-    let ds = &rt.core().layer_drop_shadows()[0];
-    let marker = rt.instances[ds.layer_instance as usize];
-    assert_eq!(marker.kind(), Some(Kind::Layer), "shifted layer_instance points to opening Kind::Layer");
-    assert_eq!(marker.params[3], LAYER_DROP_SHADOW_PARAM);
-    assert_eq!(marker.uv, pack_u64_f32(ds.state_hash));
-    assert!(approx(ds.box_rect[0], 30.0, 1e-3) && approx(ds.box_rect[1], 26.0, 1e-3));
-
-    // Zero opacity truncates drop shadows inside the retained fallback subtree.
-    rt.update(|op, _| *op = 0.0);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.core().layer_drop_shadows().is_empty(), "opacity=0 retained fallback truncates drop shadows");
-}
-
-#[test]
 fn mixed_box_and_drop_shadow_list_springs_fades_and_slot_swap() {
     #[derive(Clone, Copy)]
     struct S {
@@ -307,7 +266,7 @@ fn mixed_box_and_drop_shadow_list_springs_fades_and_slot_swap() {
         assert_eq!(rt_drop_only.core().layer_drop_shadows().len(), 1);
         assert!(approx(rt_drop_only.core().layer_drop_shadows()[0].shadows[0].offset_px[1], dy, 1e-4));
         // Pure drop_shadow emits zero KIND_SHADOW box quads.
-        assert_eq!(rt_drop_only.instances.iter().filter(|i| i.params[1] == KIND_SHADOW).count(), 0);
+        assert_eq!(rt_drop_only.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Shadow)).count(), 0);
     }
 
     // Mixed list: slot 0 box_shadow + slot 1 drop_shadow both emit & spring on their own slots.
@@ -318,7 +277,7 @@ fn mixed_box_and_drop_shadow_list_springs_fades_and_slot_swap() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_SHADOW), "slot 0 box_shadow emits KIND_SHADOW");
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Shadow)), "slot 0 box_shadow emits KIND_SHADOW");
     assert_eq!(rt.core().layer_drop_shadows().len(), 1, "slot 1 drop_shadow emits LayerDropShadowDraw");
     assert_eq!(rt.core().layer_drop_shadows()[0].count, 1);
 
@@ -376,7 +335,7 @@ fn cpu_needs_gpu_classification_damage_hazards_and_captures() {
     assert_eq!(NeedsGpu::LayerDropShadow.name(), "LayerDropShadow");
     let mut painter = CpuPainter::new(1);
     let mut pixels = vec![0u8; 160 * 120 * 4];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (160, 120), [1.0; 4]);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (160, 120), [1.0; 4]).spatial_nodes(rt.spatial_nodes());
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::LayerDropShadow));
     assert_eq!(
         painter.paint(&scene, &mut CpuTarget::new(&mut pixels, 160, 120)).unwrap_err(),
@@ -438,6 +397,7 @@ fn gpu_disc_silhouette_matches_gaussian_reference_and_scale_settles() {
         (w as f32, h as f32),
         Env::new(true, 1.0),
     );
+    rt.set_dither(false);
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, w, h);

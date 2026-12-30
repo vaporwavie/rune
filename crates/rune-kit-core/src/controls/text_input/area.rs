@@ -51,6 +51,7 @@ pub struct TextArea {
     scroll_bar: AreaScrollBar,
     scroll_fade: Option<rune::ScrollFade>,
     stick_bottom: bool,
+    wrap_trailing_spaces: bool,
     invalid: bool,
     read_only: bool,
     required: Option<bool>,
@@ -64,7 +65,7 @@ pub struct TextArea {
 impl TextArea {
     pub fn new(edit: &TextEdit) -> TextArea {
         TextArea {
-            spec: rune::el::InputSpec::acquire_snapshot(edit),
+            spec: rune::el::InputSpec::acquire_snapshot_certified(edit),
             label: None,
             description: None,
             placeholder: String::new(),
@@ -77,6 +78,7 @@ impl TextArea {
             scroll_bar: AreaScrollBar::None,
             scroll_fade: None,
             stick_bottom: false,
+            wrap_trailing_spaces: false,
             invalid: false,
             read_only: false,
             required: None,
@@ -172,6 +174,10 @@ impl TextArea {
         /// # ;
         /// ```
         [vis] return_inserts_newline(on: bool);
+        /// Whether unmodified `Tab` / `Shift+Tab` indent or outdent rich list items and code blocks
+        /// instead of moving focus ([`El::indent_with_tab`](rune::El::indent_with_tab)). On by
+        /// default (`true`); set to `false` so `Tab` and `Shift+Tab` always move focus.
+        [vis] indent_with_tab(on: bool);
         /// The accessible name, as [`TextInput::label`](super::TextInput::label).
         [some_into] label(l: impl Into<String>) => label;
         /// Help or a validation error for the inner editor, separate from its name, as
@@ -318,6 +324,16 @@ impl TextArea {
         self
     }
 
+    /// Wrap overflowing trailing spaces, tabs, and ideographic spaces onto the next line instead
+    /// of letting them hang past the field edge, keeping the caret inside the viewport (matches
+    /// [`El::wrap_trailing_spaces`](rune::El::wrap_trailing_spaces) and CSS
+    /// `white-space: break-spaces`). Off by default.
+    #[inline]
+    pub fn wrap_trailing_spaces(mut self) -> Self {
+        self.wrap_trailing_spaces = true;
+        self
+    }
+
     edit_core_forwarders!();
     common_field_setters!("TextArea::new(&s.edit)");
     field_hook_forwarders!("TextArea::new(&s.edit)");
@@ -332,9 +348,12 @@ impl TextArea {
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
         let edit_focused = self.spec.edit.focused;
-        let raw = editor_input_spec(k, self.spec, style, ink, self.placeholder.clone(), hint)
+        let mut raw = editor_input_spec(k, self.spec, style, ink, self.placeholder.clone(), hint)
             .w_full()
             .wrap_anywhere();
+        if self.wrap_trailing_spaces {
+            raw = raw.wrap_trailing_spaces();
+        }
         let field = headless::TextField::wrap(raw)
             .label_opt(self.label)
             .placeholder_text(self.placeholder)

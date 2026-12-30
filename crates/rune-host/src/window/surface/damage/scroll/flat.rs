@@ -8,11 +8,14 @@
 
 use crate::render::{Instance, Kind, corner_extent, word};
 
-use super::super::diff::{area_u64, intersect_rect};
-use super::geom::{AA_MARGIN, all_finite, shift_rect_clamped, words};
+use super::super::diff::{area_u64, hash_words_masked, intersect_rect};
+use super::geom::{AA_MARGIN, all_finite, shift_rect_clamped};
 
 /// Maximum finite coordinate magnitude accepted for scroll opaque-rect matching.
 const MAX_SCROLL_FLAT_COORD: f32 = 1.0e6;
+
+/// Minimum shared inscribed opaque area (in device pixels) required for a `FlatResized` pair.
+pub(super) const MIN_FLAT_PAIR_AREA: u64 = 1024;
 
 /// Whether `inst` is a solid opaque `Kind::Rect` (unbordered, uniformly bordered, or per-side
 /// bordered) whose inscribed interior unconditionally shades exact opaque `fill`, failing closed
@@ -52,8 +55,8 @@ const MAX_SCROLL_FLAT_COORD: f32 = 1.0e6;
     }
 }
 
-/// FNV-1a hash of an opaque `Kind::Rect`'s style ignoring `rect` and `clip` so resizing panels
-/// whose clip moves alongside a sliding pane still pair as `FlatResized`.
+/// 4-way unrolled Fx hash of an opaque `Kind::Rect`'s style ignoring `rect` and `clip` so resizing
+/// panels whose clip moves alongside a sliding pane still pair as `FlatResized`.
 #[inline]
 #[doc(hidden)] pub fn hash_scroll_flat_style(i: &Instance) -> u64 {
     let skip = (0b1111u32 << word::RECT)
@@ -61,14 +64,7 @@ const MAX_SCROLL_FLAT_COORD: f32 = 1.0e6;
         | (1u32 << word::CLIP_Y0)
         | (1u32 << word::CLIP_X1)
         | (1u32 << word::CLIP_Y1);
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for (k, &w) in words(i).iter().enumerate() {
-        if (skip >> k) & 1 != 0 {
-            continue;
-        }
-        h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    hash_words_masked(i, skip)
 }
 
 /// Whether `old` and `new` are solid opaque `Kind::Rect`s sharing identical appearance (`fill`,
@@ -176,6 +172,14 @@ fn pick_larger(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]> {
     }
 }
 
+/// Whether `inst` is a solid opaque `Kind::Rect` whose largest inscribed opaque interior can
+/// reach [`MIN_FLAT_PAIR_AREA`], so it can participate in a `FlatResized` match.
+#[inline]
+pub(super) fn can_match_resized(inst: &Instance, size: (u32, u32)) -> bool {
+    let (h, v) = scroll_inscribed_opaque_hv(inst, size);
+    pick_larger(h, v).is_some_and(|r| area_u64(r) >= MIN_FLAT_PAIR_AREA)
+}
+
 /// Shared stationary opaque interior `[x0, y0, x1, y1)` for a `FlatResized` scroll pair.
 #[inline]
 #[doc(hidden)] pub fn scroll_shared_opaque_interior(
@@ -216,3 +220,7 @@ fn pick_larger(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]> {
         .and_then(|a| nv.and_then(|b| intersect_rect(a, b)));
     pick_larger(ih, iv)
 }
+
+#[cfg(test)]
+#[path = "flat_tests.rs"]
+mod tests;

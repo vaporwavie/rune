@@ -37,10 +37,12 @@ pub use batch::StagingWriteGuard;
 pub use buffer::GrowBuffer;
 pub use buffer::Readback;
 pub use buffer::padded_row_bytes;
+pub use buffer::try_unpad_rows;
 pub use buffer::unpad_rows;
 pub use direct::{
-    Direct, DirectCopyTextureRows, DirectTexture, DirectTextureRect, set_direct,
-    set_direct_copy_texture_rows, set_direct_texture, set_direct_texture_rect,
+    Direct, DirectCopyTextureRows, DirectTexture, DirectTextureRect, RowTransform,
+    pack_rows_transformed, set_direct, set_direct_copy_texture_rows, set_direct_texture,
+    set_direct_texture_rect,
 };
 pub use owned::{
     OwnedBuffer, OwnedTexture, encoder_key, flush_retired_for_encoder, retire_buffer,
@@ -78,12 +80,12 @@ const TEX_OFFSET_ALIGN: u64 = 512;
 /// on `wasm32` (where `rune_gpu::Buffer` is `!Send` and `on_submitted_work_done` still requires `Send`),
 /// while `map_buffer_on_submit` callbacks never retain `Inner` or its `rune_gpu::Device`.
 pub(crate) struct ReturnedQueue {
-    chunks: Mutex<Option<Vec<Chunk>>>,
+    chunks: Mutex<Option<trim::ReturnedState>>,
 }
 
 impl Default for ReturnedQueue {
     fn default() -> Self {
-        Self { chunks: Mutex::new(Some(Vec::new())) }
+        Self { chunks: Mutex::new(Some(trim::ReturnedState::default())) }
     }
 }
 
@@ -215,6 +217,8 @@ struct Inner {
     /// Mapped chunks holding pending writes.
     active: Vec<Chunk>,
     free: Vec<Chunk>,
+    /// Reusable drain buffer swapped with [`ReturnedQueue`] to retain `Vec` capacity.
+    returned_scratch: Vec<Chunk>,
     normal: ring::State,
     oversized_free: VecDeque<Chunk>,
     oversized: oversized::State,
@@ -255,7 +259,7 @@ impl KeepGen {
 /// Hands a chunk back when the GPU has finished copying out of it. Dropped without that (its
 /// encoder was dropped unsubmitted, or the device was lost), it counts a lost chunk.
 struct Return {
-    chunk: Option<Chunk>,
+    ticket: Option<u64>,
     atomics: Arc<StagingAtomics>,
     returned: Arc<ReturnedQueue>,
     track_oversized_in_flight: bool,
@@ -280,7 +284,10 @@ impl Drop for Return {
         if self.track_oversized_in_flight {
             self.atomics.oversized_in_flight.fetch_sub(1, Ordering::AcqRel);
         }
-        if self.chunk.is_some() { self.atomics.lost.fetch_add(1, Ordering::Relaxed); }
+        if let Some(id) = self.ticket.take() {
+            drop(self.returned.take_in_flight(id));
+            self.atomics.lost.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -314,6 +321,7 @@ impl Staging {
                 submit_cv: std::sync::Condvar::new(),
                 inner: Mutex::new(Inner {
                     device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
+                    returned_scratch: Vec::new(),
                     normal: ring::State::Burst, oversized_free: VecDeque::new(),
                     oversized: oversized::State::Cold,
                     pending: Vec::new(), pending_bytes: 0, staged_bytes: 0,
@@ -456,7 +464,10 @@ impl Staging {
     pub fn cpu_heap_bytes(&self) -> usize {
         let inner = {
             let s = self.lock();
-            let chunks = (s.active.capacity() + s.free.capacity() + s.oversized_free.capacity())
+            let chunks = (s.active.capacity()
+                + s.free.capacity()
+                + s.oversized_free.capacity()
+                + s.returned_scratch.capacity())
                 .saturating_mul(std::mem::size_of::<Chunk>());
             let pending = s
                 .pending
@@ -468,16 +479,7 @@ impl Staging {
                 .saturating_mul(std::mem::size_of::<rune_gpu::Texture>());
             chunks.saturating_add(pending).saturating_add(recorded_textures)
         };
-        let returned = self
-            .shared
-            .returned
-            .chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map_or(0, |v| {
-                v.capacity().saturating_mul(std::mem::size_of::<Chunk>())
-            });
+        let returned = self.shared.returned.heap_bytes();
         std::mem::size_of::<StagingShared>()
             .saturating_add(std::mem::size_of::<StagingAtomics>())
             .saturating_add(std::mem::size_of::<ReturnedQueue>())
@@ -643,7 +645,9 @@ impl Inner {
 
     /// Moves chunks the GPU is done with to the free lists, pushing overflow/evicted chunks to `retired`.
     fn receive(&mut self, atomics: &StagingAtomics, returned: &ReturnedQueue, retired: &mut Vec<Chunk>) {
-        for mut chunk in returned.take(atomics) {
+        let mut drained = std::mem::take(&mut self.returned_scratch);
+        returned.take(atomics, &mut drained);
+        for mut chunk in drained.drain(..) {
             let size = chunk.buffer.size();
             chunk.used = 0;
             if size <= KEEP_CHUNK_MAX {
@@ -660,6 +664,10 @@ impl Inner {
                 retired.push(chunk);
             }
         }
+        if drained.capacity() > KEEP_CHUNKS * 4 {
+            drained.shrink_to(KEEP_CHUNKS);
+        }
+        self.returned_scratch = drained;
     }
 
     fn encode(
@@ -723,8 +731,9 @@ impl Inner {
                 None
             };
             let buffer = chunk.buffer.clone();
+            let ticket = returned.park_in_flight(chunk, retired);
             let mut back = Return {
-                chunk: Some(chunk),
+                ticket,
                 atomics: Arc::clone(atomics),
                 returned: Arc::clone(returned),
                 track_oversized_in_flight: is_oversized,
@@ -733,12 +742,8 @@ impl Inner {
             };
             encoder.map_buffer_on_submit(&buffer, rune_gpu::MapMode::Write, .., move |mapped| {
                 let done_size = back.finish_in_flight();
-                if mapped.is_ok()
-                    && let Some(chunk) = back.chunk.take()
-                    && back.keep.is_none_or(|k| k.is_live(&back.atomics))
-                {
-                    let dropped = back.returned.push(&back.atomics, chunk, done_size, back.keep);
-                    drop(dropped);
+                if mapped.is_ok() && let Some(id) = back.ticket.take() {
+                    drop(back.returned.complete_in_flight(&back.atomics, id, done_size, back.keep));
                 }
             });
         }

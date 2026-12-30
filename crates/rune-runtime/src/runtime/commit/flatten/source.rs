@@ -263,12 +263,34 @@ impl Place {
     }
 }
 
-/// What a flatten writes: the path scratch, the layout engine, the node list and the memo
-/// bookkeeping, with the scale it measures at.
+/// Result returned when flattening or reusing a single element subtree finishes.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct DoneNode {
+    #[doc(hidden)] pub slot: SlotId,
+    #[doc(hidden)] pub dirty: bool,
+    #[doc(hidden)] pub count: usize,
+    #[doc(hidden)] pub reused: bool,
+    #[doc(hidden)] pub contents: bool,
+}
+
+/// Active retained-sibling miss range tracked while flattening its direct children.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct ActiveSiblingMiss {
+    #[doc(hidden)] pub key: memo_reuse::SiblingSpanKey,
+    #[doc(hidden)] pub end_idx: usize,
+    #[doc(hidden)] pub child_slots_start: usize,
+    #[doc(hidden)] pub node_count_start: usize,
+    #[doc(hidden)] pub frozen_before: usize,
+}
+
+/// What a flatten writes: the path scratch, the layout engine, the retained node tree, commit
+/// delta and undo journal, and the memo bookkeeping, with the scale it measures at.
 #[doc(hidden)] pub struct FlattenTarget<'a, 'm> {
     #[doc(hidden)] pub path_buf: &'a mut String,
     #[doc(hidden)] pub taffy: &'a mut LayoutEngine,
-    #[doc(hidden)] pub nodes: &'a mut Vec<Node>,
+    #[doc(hidden)] pub tree: &'a mut types::TreeState,
+    #[doc(hidden)] pub delta: &'a mut types::CommitDelta,
+    #[doc(hidden)] pub undo: &'a mut types::CommitUndo,
     #[doc(hidden)] pub scale: f32,
     #[doc(hidden)] pub memo_ctx: &'a mut memo_reuse::MemoFlattenCtx<'m>,
 }
@@ -282,12 +304,14 @@ impl Place {
 #[doc(hidden)] pub struct ColdMeta {
     #[doc(hidden)] pub custom_role: Option<&'static str>,
     #[doc(hidden)] pub trace_namespace: Option<(&'static str, &'static str)>,
+    #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
     #[doc(hidden)] pub memo: Option<(Rc<str>, u64)>,
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     #[doc(hidden)] pub ime_purpose: crate::ImePurpose,
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
+    #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
     #[doc(hidden)] pub mirror: bool,
     #[doc(hidden)] pub mirror_shadows: bool,
     #[doc(hidden)] pub pixel_aspect: Option<f32>,
@@ -316,7 +340,7 @@ impl Place {
     type Children;
 
     fn as_el(&self) -> &El;
-    fn new_scratch(&mut self) -> (Self::Scratch, Option<Box<InputSpec>>);
+    fn new_scratch(&mut self, in_secure: bool) -> (Self::Scratch, Option<Box<InputSpec>>);
     fn style<'a>(&'a self, s: &'a Self::Scratch) -> &'a CompactStyle;
     fn style_mut<'a>(&'a mut self, s: &'a mut Self::Scratch) -> &'a mut CompactStyle;
     fn replace_style(&mut self, s: &mut Self::Scratch, style: CompactStyle) -> CompactStyle;
@@ -327,7 +351,7 @@ impl Place {
     fn style_mut_and_vis<'a>(&'a mut self, s: &'a mut Self::Scratch) -> (&'a mut CompactStyle, &'a Visual);
     fn finish(self, s: Self::Scratch) -> FinishedWork<Self::Style, Self::Cold, Self::Children>;
     fn cold_is_empty(cold: &Self::Cold) -> bool;
-    fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold>;
+    fn pack_cold(cold: Self::Cold, meta: ColdMeta, allow_recycle: bool) -> crate::cold::Cold<NodeCold>;
     fn children_is_empty(children: &Self::Children) -> bool;
     fn recycle_empty_children(children: Self::Children);
     #[cfg(any(test, feature = "test-helpers"))]
@@ -350,7 +374,7 @@ impl Place {
     #[doc(hidden)] pub child_hover_within: Option<(Anim, Anim)>,
     #[doc(hidden)] pub can_reuse_live: bool,
     #[doc(hidden)] pub can_reuse_parked: bool,
-    #[doc(hidden)] pub active_miss: Option<(memo_reuse::SiblingSpanKey, usize, usize, usize)>,
+    #[doc(hidden)] pub active_miss: Option<ActiveSiblingMiss>,
 }
 
 #[doc(hidden)] pub fn try_begin_retained_siblings(
@@ -373,8 +397,8 @@ impl Place {
     }
     let (child_inherited, child_hover_within) = memo_reuse::inherited_for(
         Some(env.me),
-        t.nodes,
-        t.memo_ctx.tables,
+        t.tree.slots_slice(),
+        &t.tree.tables,
         env.motion,
         env.in_row,
         t.scale,
@@ -420,9 +444,13 @@ impl FlattenEl for El {
     type Children = (Option<crate::memo::BuiltRc>, Vec<El>);
 
     #[inline(always)] fn as_el(&self) -> &El { self }
-    #[inline(always)] fn new_scratch(&mut self) -> ((), Option<Box<InputSpec>>) {
+    #[inline(always)] fn new_scratch(&mut self, in_secure: bool) -> ((), Option<Box<InputSpec>>) {
         // Only a text field's element has to own its cold fields here; a memo placeholder shares them.
-        let input = if self.cold.input.is_some() { take_cold_input(&mut self.cold) } else { None };
+        let mut input = if self.cold.input.is_some() { take_cold_input(&mut self.cold) } else { None };
+        if in_secure && let Some(inp) = input.as_deref_mut() {
+            inp.secure = true;
+            inp.detach_edit();
+        }
         ((), input)
     }
     #[inline(always)] fn style<'a>(&'a self, _: &'a ()) -> &'a CompactStyle { &self.style }
@@ -445,7 +473,7 @@ impl FlattenEl for El {
         (key, handlers, text, vis, cold, style, (memo, children))
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_empty() }
-    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_owned(cold, meta) }
+    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta, allow_recycle: bool) -> crate::cold::Cold<NodeCold> { pack_cold_owned_with(cold, meta, allow_recycle) }
 
     #[inline(always)]
     fn children_is_empty((memo, children): &Self::Children) -> bool {
@@ -476,8 +504,10 @@ impl<'e> FlattenEl for &'e El {
     type Children = &'e El;
 
     #[inline(always)] fn as_el(&self) -> &El { self }
-    #[inline(always)] fn new_scratch(&mut self) -> (RefScratch<'e>, Option<Box<InputSpec>>) {
-        let input = self.cold.input.clone();
+    #[inline(always)] fn new_scratch(&mut self, in_secure: bool) -> (RefScratch<'e>, Option<Box<InputSpec>>) {
+        // Share the detached `TextEdit` snapshot for non-secure inputs so `edit.text`'s address,
+        // certified hash, and paragraph edit hint survive borrowed `memo`/`region` flattening.
+        let input = self.cold.input.as_deref().map(|inp| Box::new(inp.clone_for_flatten(in_secure)));
         (RefScratch { style: Cow::Borrowed(&self.style), vis: self.vis.clone(), text: self.text.clone() }, input)
     }
     #[inline(always)] fn style<'a>(&'a self, s: &'a RefScratch<'e>) -> &'a CompactStyle { &s.style }
@@ -494,7 +524,7 @@ impl<'e> FlattenEl for &'e El {
         (self.key.to_node_key(), self.handlers.clone(), s.text, s.vis, self.cold.get(), s.style, self)
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_none() }
-    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }
+    #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta, _allow_recycle: bool) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }
 
     #[inline(always)]
     fn children_is_empty(el: &Self::Children) -> bool {

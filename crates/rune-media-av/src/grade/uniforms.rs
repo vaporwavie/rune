@@ -144,11 +144,16 @@ pub(crate) fn ingest_uniforms(imported: &ImportedSurface, space: GradingSpace) -
     let bh_f = bh.max(1) as f32;
     let orient = imported.orient().0;
     let fmt_code: u32 = match imported.format() {
-        Format::Bgra | Format::Rgba16Float => 0,
+        Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => 0,
         Format::Nv12Video => 1,
         Format::Nv12Full => 2,
         Format::P010Video => 3,
         Format::P010Full => 4,
+        Format::AyuvVideo => 5,
+        Format::AyuvFull => 6,
+        Format::Y410Video => 7,
+        Format::Y410Full => 8,
+        _ => 0,
     };
     let color = imported.color();
     let matrix_flags: u32 = match color.matrix {

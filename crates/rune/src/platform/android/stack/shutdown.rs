@@ -21,6 +21,7 @@ impl PageStack {
     /// `Host::drop` runs after `take_bridge_for_shutdown`).
     pub(crate) fn shutdown(&mut self) {
         if self.slots.is_empty() && self.visible_stack.is_empty() {
+            self.cancel_active_share();
             self.pending_saved_states.clear();
             self.handle_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
             return;
@@ -48,6 +49,9 @@ impl PageStack {
                 page.cancel_frame_captures(crate::CaptureError::WindowClosed);
                 page.cancel_file_dialogs();
                 page.cancel_user_presence();
+                page.cancel_payments();
+                page.cancel_shares();
+                page.cancel_auth_sessions();
                 page.run_on_close(env.clone(), &wake);
                 page.mark_closed();
             }
@@ -59,13 +63,18 @@ impl PageStack {
                 page.cancel_frame_captures(crate::CaptureError::WindowClosed);
                 page.cancel_file_dialogs();
                 page.cancel_user_presence();
+                page.cancel_payments();
+                page.cancel_shares();
+                page.cancel_auth_sessions();
                 page.mark_closed();
             }
         }
+        self.cancel_active_share();
         #[cfg(target_os = "android")]
         {
             self.pending_pick_owner = None;
             self.pending_presence_owner = None;
+            self.pending_payment_owner = None;
         }
         self.slots.clear();
         self.pending_saved_states.clear();

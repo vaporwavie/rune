@@ -83,14 +83,16 @@ impl Easing {
         }
     }
 
-    /// When this timing function is [`Easing::Piecewise`] and progress `x` in `[0, 1)` sits
-    /// inside a constant-value span (including clamped leading/trailing spans or consecutive flat
-    /// stops with equal `y`), returns the phase `end` in `(x, 1.0]` where that span ends.
+    /// When this timing function is [`Easing::Piecewise`] or [`Easing::Steps`] and progress `x`
+    /// in `[0, 1)` sits inside a constant-value span (including clamped leading/trailing spans,
+    /// consecutive flat stops with equal `y`, or a discrete step), returns the phase `end` in
+    /// `(x, 1.0]` where that span ends.
     ///
-    /// Returns `None` for non-piecewise easings, non-finite or out-of-range `x`, empty or
-    /// malformed stop tables (non-finite or unsorted `x`), and non-flat segments.
+    /// Returns `None` for other easings, non-finite or out-of-range `x`, empty or malformed stop
+    /// tables (non-finite or unsorted `x`), and non-flat segments.
     pub fn flat_segment_end(&self, x: f64) -> Option<f64> {
         match self {
+            Easing::Steps(n, _) => steps_flat_end(x, *n),
             Easing::Piecewise(stops) => piecewise_flat_end(x, stops),
             _ => None,
         }
@@ -304,7 +306,14 @@ fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
             {
                 return (x.clamp(0.0, 1.0), 1.0);
             }
-            let x = x.clamp(stops[0][0], stops[stops.len() - 1][0]);
+            let first = stops[0];
+            let last = stops[stops.len() - 1];
+            if x < first[0] {
+                return (first[1], 0.0);
+            }
+            if x > last[0] {
+                return (last[1], 0.0);
+            }
             let i = stops.partition_point(|s| s[0] <= x).clamp(1, stops.len() - 1);
             let [x0, y0] = stops[i - 1];
             let [x1, y1] = stops[i];
@@ -319,6 +328,31 @@ fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
             (if y.is_finite() { y } else { y1 }, if slope.is_finite() { slope } else { 0.0 })
         }
     }
+}
+
+fn steps_flat_end(x: f64, n: u16) -> Option<f64> {
+    if !x.is_finite() || !(0.0..1.0).contains(&x) {
+        return None;
+    }
+    let n = n.max(1);
+    let nf = f64::from(n);
+    let n32 = f32::from(n);
+    let xf = x as f32;
+    if xf >= 1.0 {
+        return Some(1.0);
+    }
+    // Match `steps(x as f32, n, _)` so rounding `x` down to `f32` at a `k / n` boundary never
+    // sleeps through a full step while still displaying the previous step's value.
+    let step = f64::from((xf.max(0.0) * n32).floor());
+    let next = step + 1.0;
+    if next >= nf {
+        return Some(1.0);
+    }
+    let mut end = (next / nf).min(1.0);
+    if ((end as f32) * n32).floor() < next as f32 {
+        end = f64::from((end as f32).next_up()).min(1.0);
+    }
+    (end > x).then_some(end)
 }
 
 fn piecewise_flat_end(x: f64, stops: &[[f32; 2]]) -> Option<f64> {
@@ -435,6 +469,66 @@ mod tests {
     }
 
     #[test]
+    fn piecewise_clamped_regions_have_zero_slope() {
+        let easing = Easing::Piecewise(&[[0.25, 0.0], [0.75, 1.0]]);
+        assert_eq!(easing.eval_with_slope(0.0), (0.0, 0.0));
+        assert_eq!(easing.eval_with_slope(0.125), (0.0, 0.0));
+        assert_eq!(easing.eval_with_slope(0.25), (0.0, 2.0));
+        assert_eq!(easing.eval_with_slope(0.5), (0.5, 2.0));
+        assert_eq!(easing.eval_with_slope(0.75), (1.0, 2.0));
+        assert_eq!(easing.eval_with_slope(0.875), (1.0, 0.0));
+        assert_eq!(easing.eval_with_slope(1.0), (1.0, 0.0));
+        assert_eq!(easing.eval_with_slope(-0.5), (0.0, 0.0));
+        assert_eq!(easing.eval_with_slope(1.5), (1.0, 0.0));
+        assert_eq!(easing.eval_with_slope(f32::NEG_INFINITY), (0.0, 0.0));
+        assert_eq!(easing.eval_with_slope(f32::INFINITY), (1.0, 0.0));
+        assert_eq!(easing.eval_with_slope(f32::NAN), (0.0, 0.0));
+
+        // Multi-segment curve with clamped leading and trailing regions.
+        let multi = Easing::Piecewise(&[[0.25, 0.125], [0.5, 0.625], [0.75, 0.875]]);
+        assert_eq!(multi.eval_with_slope(0.125), (0.125, 0.0));
+        assert_eq!(multi.eval_with_slope(0.25), (0.125, 2.0));
+        assert_eq!(multi.eval_with_slope(0.375), (0.375, 2.0));
+        assert_eq!(multi.eval_with_slope(0.5), (0.625, 1.0));
+        assert_eq!(multi.eval_with_slope(0.625), (0.75, 1.0));
+        assert_eq!(multi.eval_with_slope(0.75), (0.875, 1.0));
+        assert_eq!(multi.eval_with_slope(0.875), (0.875, 0.0));
+
+        // Full-range endpoints keep one-sided slopes; strictly out-of-range inputs clamp flat.
+        let unit = Easing::Piecewise(&[[0.0, 0.0], [1.0, 1.0]]);
+        assert_eq!(unit.eval_with_slope(-0.5), (0.0, 0.0));
+        assert_eq!(unit.eval_with_slope(0.0), (0.0, 1.0));
+        assert_eq!(unit.eval_with_slope(1.0), (1.0, 1.0));
+        assert_eq!(unit.eval_with_slope(1.5), (1.0, 0.0));
+
+        // Single-stop stays flat; empty slice remains the identity-linear fallback.
+        let single = Easing::Piecewise(&[[0.5, 0.7]]);
+        assert_eq!(single.eval_with_slope(0.125), (0.7, 0.0));
+        assert_eq!(single.eval_with_slope(0.5), (0.7, 0.0));
+        assert_eq!(single.eval_with_slope(0.875), (0.7, 0.0));
+        let empty = Easing::Piecewise(&[]);
+        assert_eq!(empty.eval_with_slope(0.0), (0.0, 1.0));
+        assert_eq!(empty.eval_with_slope(0.5), (0.5, 1.0));
+        assert_eq!(empty.eval_with_slope(1.0), (1.0, 1.0));
+
+        // Duplicate-x vertical jumps never emit NaN and hold endpoint values outside the range.
+        let jump_only = Easing::Piecewise(&[[0.5, 0.25], [0.5, 0.75]]);
+        assert_eq!(jump_only.eval_with_slope(0.25), (0.25, 0.0));
+        assert_eq!(jump_only.eval_with_slope(0.5), (0.75, 0.0));
+        assert_eq!(jump_only.eval_with_slope(0.75), (0.75, 0.0));
+
+        let lead_jump = Easing::Piecewise(&[[0.25, 0.0], [0.25, 0.5], [0.75, 1.0]]);
+        assert_eq!(lead_jump.eval_with_slope(0.125), (0.0, 0.0));
+        assert_eq!(lead_jump.eval_with_slope(0.25), (0.5, 1.0));
+        assert_eq!(lead_jump.eval_with_slope(0.875), (1.0, 0.0));
+
+        let trail_jump = Easing::Piecewise(&[[0.25, 0.0], [0.75, 0.5], [0.75, 1.0]]);
+        assert_eq!(trail_jump.eval_with_slope(0.125), (0.0, 0.0));
+        assert_eq!(trail_jump.eval_with_slope(0.75), (1.0, 0.0));
+        assert_eq!(trail_jump.eval_with_slope(0.875), (1.0, 0.0));
+    }
+
+    #[test]
     fn piecewise_flat_segment_end_cases() {
         let lead = Easing::Piecewise(&[[0.0, 0.0], [0.20, 0.0], [1.0, 1.0]]);
         assert_eq!(lead.flat_segment_end(0.0), Some(f64::from(0.20f32)));
@@ -471,5 +565,30 @@ mod tests {
         assert_eq!(Easing::Piecewise(&[[0.0, f32::NAN], [1.0, 0.0]]).flat_segment_end(0.1), None);
         assert_eq!(Easing::LINEAR.flat_segment_end(0.0), None);
         assert_eq!(Easing::EASE_IN_OUT.flat_segment_end(0.0), None);
+    }
+
+    #[test]
+    fn steps_flat_segment_end_cases() {
+        for pos in [StepPosition::Start, StepPosition::End, StepPosition::None, StepPosition::Both] {
+            let e = Easing::Steps(8, pos);
+            assert_eq!(e.flat_segment_end(0.0), Some(0.125));
+            assert_eq!(e.flat_segment_end(0.05), Some(0.125));
+            assert_eq!(e.flat_segment_end(0.125), Some(0.25));
+            assert_eq!(e.flat_segment_end(0.9), Some(1.0));
+            assert_eq!(e.flat_segment_end(1.0), None);
+            assert_eq!(e.flat_segment_end(-0.1), None);
+            assert_eq!(e.flat_segment_end(f64::NAN), None);
+            assert_eq!(Easing::Steps(0, pos).flat_segment_end(0.25), Some(1.0));
+            assert_eq!(Easing::Steps(1, pos).flat_segment_end(0.25), Some(1.0));
+        }
+        // 13 / 22 rounds down in f32 so (f32(13/22) * 22.0).floor() == 12; the wake boundary
+        // must land on an f32 that already evaluates to step 13.
+        let e22 = Easing::Steps(22, StepPosition::End);
+        let end = e22.flat_segment_end(12.0 / 22.0).unwrap();
+        assert!(end > 12.0 / 22.0);
+        assert_eq!(e22.eval(end as f32), 13.0 / 22.0);
+        let at_edge = e22.flat_segment_end(13.0 / 22.0).unwrap();
+        assert!(at_edge > 13.0 / 22.0 && at_edge < 14.0 / 22.0);
+        assert_eq!(e22.eval(at_edge as f32), 13.0 / 22.0);
     }
 }

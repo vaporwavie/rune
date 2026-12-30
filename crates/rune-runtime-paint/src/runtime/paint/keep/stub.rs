@@ -30,6 +30,9 @@ use super::*;
 #[doc(hidden)] pub const RANGE_DROP: u8 = 1 << 4;
 
 
+#[inline(always)]
+#[doc(hidden)] pub fn clear_kept_copy_chain(_tree: &crate::runtime::types::TreeState, _recs: &mut [PaintRec], _start: usize) {}
+
 #[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
 
 #[derive(Clone, Copy)]
@@ -54,12 +57,19 @@ use super::*;
 #[doc(hidden)] pub struct PaintRec {
     #[doc(hidden)] pub id: NodeId,
     #[doc(hidden)] pub inh: u64,
-    #[doc(hidden)] pub end: u32,
+    #[doc(hidden)] pub parent_slot: u32,
+    #[doc(hidden)] pub subtree_len: u32,
     #[doc(hidden)] pub inst_start: u32,
     #[doc(hidden)] pub range_mask: u8,
 }
 
 impl PaintRec {
+    #[inline(always)]
+    #[doc(hidden)] pub const fn is_leaf(self) -> bool { false }
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_children(self) -> bool { false }
+    #[inline(always)]
+    #[doc(hidden)] pub const fn end_from(self, slot: usize) -> usize { slot.saturating_add(self.subtree_len as usize) }
     #[inline(always)]
     #[doc(hidden)] pub fn capture_slot(self) -> u8 {
         0
@@ -73,6 +83,8 @@ impl PaintRec {
     #[inline(always)]
     #[doc(hidden)] pub fn set_keep(&mut self, _keep: bool) {}
     #[inline(always)]
+    #[doc(hidden)] pub fn set_kept_copy(&mut self, _kept: bool) {}
+    #[inline(always)]
     #[doc(hidden)] pub fn has_marker(self) -> bool {
         false
     }
@@ -84,12 +96,14 @@ impl PaintRec {
     #[doc(hidden)] pub fn inst(self, _extras: &[[u32; 2]]) -> [u32; 2] {
         [0, 0]
     }
+    #[must_use]
     #[inline(always)]
     #[doc(hidden)] pub fn set_inst_end(
         &mut self,
         _extras: &mut Vec<[u32; 2]>,
         _new_end: u32,
-    ) {
+    ) -> bool {
+        false
     }
     #[inline(always)]
     #[doc(hidden)] pub fn shift_inst(
@@ -131,20 +145,6 @@ impl PaintRec {
     #[inline(always)]
     #[doc(hidden)] pub fn drop_hits(self, _extras: &[[u32; 2]]) -> [u32; 2] {
         [0, 0]
-    }
-    #[inline(always)]
-    #[doc(hidden)] pub fn rebase_retained_hit_ranges(
-        &self,
-        _extras: &mut [[u32; 2]],
-        _bases: [u32; 5],
-    ) {
-    }
-    #[inline(always)]
-    #[doc(hidden)] pub fn clamp_retained_hit_ends(
-        &self,
-        _extras: &mut [[u32; 2]],
-        _ends: [u32; 5],
-    ) {
     }
 }
 
@@ -200,7 +200,6 @@ impl UploadPrefixTracker {
     #[doc(hidden)] pub overlay: Vec<[f32; 4]>,
     #[doc(hidden)] pub help: Vec<(NodeId, [f32; 4], usize, Option<usize>)>,
     #[doc(hidden)] pub drop: Vec<(NodeId, [f32; 4], usize)>,
-    #[doc(hidden)] pub retained: super::retained::keep::RetainedKeepState,
     #[doc(hidden)] pub drawn_scale: Vec<f32>,
     #[doc(hidden)] pub seen: super::state::BitVec,
     #[doc(hidden)] pub images: Vec<crate::pixels::Held>,
@@ -262,10 +261,15 @@ impl PaintKeep {
         self.frame_unshifted_hits = 0;
         self.frame_exec_path = crate::frame::stage::FrameExecPath::Unknown;
     }
+    /// Always increments `shape_spliced_frames`; only writes `ShapeSplice` when no built/diagnostic
+    /// path claimed the frame (post-step `repaint_dirty_versioned_shapes` runs after `finish_frame_telemetry`).
     #[inline]
     #[doc(hidden)] pub fn record_shape_splice(&mut self) {
+        use crate::frame::stage::FrameExecPath as P;
         self.stats.shape_spliced_frames = self.stats.shape_spliced_frames.saturating_add(1);
-        self.frame_exec_path = crate::frame::stage::FrameExecPath::ShapeSplice;
+        if matches!(self.frame_exec_path, P::Unknown | P::IdlePaintSkip) {
+            self.frame_exec_path = P::ShapeSplice;
+        }
     }
     #[inline]
     #[doc(hidden)] pub fn record_double_build_shape(&mut self) {
@@ -296,9 +300,23 @@ impl PaintKeep {
         None
     }
     #[inline(always)]
+    #[doc(hidden)] pub fn note_commit_delta(
+        &mut self,
+        _prev_gen: u64,
+        _cur_gen: u64,
+        _slot_cap: usize,
+        _delta: &crate::runtime::types::CommitDelta,
+        _text_fill_gen: u64,
+    ) {
+    }
+    #[inline(always)]
     #[doc(hidden)] pub fn clear_same_id_topo(&mut self) {}
     #[inline(always)]
     #[doc(hidden)] pub fn on_identity_nodes_gen(&mut self, _before_gen: u64, _after_gen: u64) {}
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_dirty_slots(&mut self, _dirty: &[usize], _slot_cap: usize) {}
+    #[inline(always)]
+    #[doc(hidden)] pub fn clear_dirty_slots(&mut self) {}
     #[inline(always)]
     #[doc(hidden)] pub fn recorded_unboxed_shape(
         &self,
@@ -306,19 +324,6 @@ impl PaintKeep {
         _nodes_gen: u64,
     ) -> Option<bool> {
         None
-    }
-    #[inline(always)]
-    #[doc(hidden)] pub fn note_same_id_topo(
-        &mut self,
-        _prev_gen: u64,
-        _cur_gen: u64,
-        _len: usize,
-        _clean_epochs_proven: bool,
-        _skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
-        _reused: &[crate::runtime::memo_reuse::ReusedSpan],
-        _virtual_lists: &[usize],
-        _text_fill_gen: u64,
-    ) {
     }
     #[inline(always)]
     #[doc(hidden)] pub fn is_recording(&self) -> bool {
@@ -342,11 +347,13 @@ impl PaintKeep {
     #[inline(always)]
     #[doc(hidden)] pub fn node_for_instance(
         &self,
-        _nodes: &[Node],
+        _tree: &crate::runtime::types::TreeState,
         _instance_index: usize,
     ) -> Option<usize> {
         None
     }
+    #[inline(always)]
+    #[doc(hidden)] pub fn invalidate_clean_inst_spans_from(&mut self, _from: usize) {}
     #[inline(always)]
     #[doc(hidden)] pub fn invalidate(&mut self) {
         self.off_once = true;
@@ -360,7 +367,6 @@ impl PaintKeep {
         _live_side: (usize, usize, usize, usize),
         idle_rest: bool,
     ) {
-        self.retained.rest(idle_rest);
         crate::runtime::rest::shrink_vec(&mut self.moved, 0);
         if let Some(cp) = self.cycles.caret_pulse.as_mut() {
             crate::runtime::rest::shrink_vec(&mut cp.rects, 2);
@@ -368,11 +374,9 @@ impl PaintKeep {
     }
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
-        self.retained.retained_bytes().saturating_add(
-            self.moved
-                .capacity()
-                .saturating_mul(std::mem::size_of::<NodeId>()),
-        )
+        self.moved
+            .capacity()
+            .saturating_mul(std::mem::size_of::<NodeId>())
     }
     #[doc(hidden)] pub fn release_hidden(&mut self) {
         let frame = self.frame;

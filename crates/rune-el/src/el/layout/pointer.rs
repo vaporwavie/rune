@@ -54,6 +54,20 @@ impl El {
         self.cold_mut().window_drag_cold = WindowDrag::DragOnly;
         self
     }
+    /// Like [`El::window_drag`], except Windows answers `HTCLIENT` instead of native `HTCAPTION`
+    /// so pointer drags wait for the system `SM_CXDRAG` / `SM_CYDRAG` threshold before moving the
+    /// window.
+    ///
+    /// Double-press zoom or minimise, secondary-click window menus, touch slop, hit targets inside
+    /// the region, and macOS, Linux, and web behaviour match [`El::window_drag`]. Use this on
+    /// dense toolbars or main titlebars where a slight miss near a button must not grab the window
+    /// immediately on Windows; keep [`El::window_drag`] when native `HTCAPTION` hit-testing is
+    /// wanted.
+    pub fn window_drag_thresholded(mut self) -> Self {
+        self.flags.set_window_drag(WindowDrag::Thresholded);
+        self.cold_mut().window_drag_cold = WindowDrag::Thresholded;
+        self
+    }
     /// A part of a `.window_drag()` or `.window_drag_only()` band that keeps its presses: a press,
     /// double press or secondary click on it, or on a bare child of it, neither moves, zooms nor
     /// opens the menu of the window. Controls (`on_press`, `on_drag`, focusable elements, text
@@ -94,6 +108,17 @@ impl El {
     /// drawn rect, and hands what it composes to [`App::on_ime`](crate::App::on_ime). Put it on
     /// the caret you draw, only while the editor has the keyboard. A focused field's caret wins,
     /// and a focused secure field keeps the input method off.
+    ///
+    /// To coexist with focusable toolbar controls when the editor hears keys through unfocused
+    /// `AppSpec::on_key`, call [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only) on each
+    /// run of `view` (or [`El::keyboard_focus_only`] per control; opt controls that should still
+    /// take focus on click back in with [`El::focus_on_press`]). Pointer clicks then run
+    /// `on_press` without taking focus while `Tab`, modal focus,
+    /// [`Tx::focus`](crate::Tx::focus) and assistive technology still reach the toolbar; call
+    /// [`Tx::blur`](crate::Tx::blur) from a toolbar control's `on_press` (or on `Escape`) when a
+    /// keyboard-navigated press should hand typing back to the unfocused editor immediately.
+    /// Alternatively, make the editor surface itself [`El::focusable`] with [`El::on_key`] and
+    /// mark toolbar controls [`El::preserve_focus_on_press`].
     pub fn ime_cursor(mut self) -> Self {
         crate::el::used::mark_edit();
         self.flags.set(ElFlags::IME_CURSOR, true);
@@ -163,6 +188,48 @@ impl El {
         self
     }
 
+    /// Expand this element's pointer hit-test target outward by `points` on all four sides without
+    /// changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// Non-finite and negative values are clamped to `0.0`, and passing `0.0` does not allocate
+    /// cold handler storage when unset. The expanded rect is still clipped by ancestor clips and
+    /// scrollports, and is counted by `a11y_audit`'s `SmallTarget` check. When two elements'
+    /// hit-slop regions overlap, the topmost target in paint order wins (later sibling over earlier
+    /// sibling, child over parent, and raised layers above lower layers).
+    pub fn hit_slop(self, points: f32) -> Self {
+        self.hit_slop_edges(points, points, points, points)
+    }
+
+    /// Expand this element's pointer hit-test target outward by `x` points horizontally and `y`
+    /// points vertically without changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// See [`El::hit_slop`] for clamping, clipping, audit, and overlap rules.
+    pub fn hit_slop_xy(self, x: f32, y: f32) -> Self {
+        self.hit_slop_edges(y, x, y, x)
+    }
+
+    /// Expand this element's pointer hit-test target outward by `(top, right, bottom, left)`
+    /// points without changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// See [`El::hit_slop`] for clamping, clipping, audit, and overlap rules.
+    pub fn hit_slop_edges(mut self, top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        #[inline]
+        fn norm(v: f32) -> f32 {
+            if v.is_finite() && v > 0.0 { v } else { 0.0 }
+        }
+        let edges = [norm(top), norm(right), norm(bottom), norm(left)];
+        if edges == [0.0; 4] {
+            if self.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.hit_slop != [0.0; 4])
+                && let Some(r) = self.handlers.get_mut_if_some().and_then(|h| h.rare_mut_if_some())
+            {
+                r.hit_slop = [0.0; 4];
+            }
+            return self;
+        }
+        self.handlers.hit_slop = edges;
+        self
+    }
+
     /// Wheel, trackpad scroll, and canvas pinch/rotate hit-testing skips this element and falls
     /// through to whatever lies beneath it (mirroring [`El::hover_passes_below`]), while hover,
     /// secondary/extra mouse buttons, middle-click autoscroll, and edge drags remain blocked for
@@ -186,10 +253,10 @@ impl El {
 
     /// Observe the pointer moving over this element, in window points, without making a native
     /// overlay input region. [`El::on_pointer_move_local`] gives the element's own points.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move<S: 'static>(mut self, f: impl Fn(&mut S, PointerPress) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pointer_move = Some(Rc::new(move |s, p, _| f(downcast::<S>(s), p.window())));
+        self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
         self
@@ -209,20 +276,20 @@ impl El {
     /// })
     /// # ;
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move_local<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pointer_move = Some(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)));
+        self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move_local::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
         self
     }
     /// [`El::on_pointer_move_local`] for a component that doesn't read the app's state (a scroll
     /// bar that widens under the pointer), so it works in any app.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move_any(mut self, f: impl Fn(PointerEvent, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pointer_move = Some(Rc::new(move |_, p, tx| f(p, tx)));
+        self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move_any(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
         self
@@ -235,10 +302,10 @@ impl El {
     /// fire until capture releases (pure [`El::press_on_down`] triggers without drag handlers, such
     /// as menubar triggers, keep hover open for press-and-slide). For press-and-scrub gestures
     /// across segments (such as a chart scrubber), drive motion via [`El::on_drag`].
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_hover = Some(Rc::new(move |s, _| f(downcast::<S>(s))));
+        self.handlers.on_hover = Some(crate::el::handlers::zst_cache::cached_on_hover::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover = Some(std::panic::Location::caller()); }
         self
@@ -248,19 +315,19 @@ impl El {
     /// it leaves, descendants included (moving onto a child button is not a leave). It is not a
     /// hit target, so it never takes presses or hover from its children. A held press keeps the
     /// pointer inside until it releases.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_hover_change = Some(Rc::new(move |s, inside, tx| f(downcast::<S>(s), inside, tx)));
+        self.handlers.on_hover_change = Some(crate::el::handlers::zst_cache::cached_on_hover_change::<S, _>(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
         self
     }
     /// [`El::on_hover_change`] for a component that doesn't read the app's state.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_hover_change = Some(Rc::new(move |_, inside, tx| f(inside, tx)));
+        self.handlers.on_hover_change = Some(crate::el::handlers::zst_cache::cached_on_hover_change_any(f));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
         self
@@ -275,19 +342,19 @@ impl El {
     /// press.
     pub fn on_pressing_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pressing_change = Some(Rc::new(move |s, pressing, tx| f(downcast::<S>(s), pressing, tx)));
+        self.handlers.on_pressing_change = Some(crate::el::handlers::zst_cache::cached_on_pressing_change::<S, _>(f));
         self
     }
     /// [`El::on_pressing_change`] for a component that doesn't read the app's state.
     pub fn on_pressing_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        self.handlers.on_pressing_change = Some(Rc::new(move |_, pressing, tx| f(pressing, tx)));
+        self.handlers.on_pressing_change = Some(crate::el::handlers::zst_cache::cached_on_pressing_change_any(f));
         self
     }
     /// Delay [`Self::on_hover_change`]: `true` arrives once the pointer has rested inside for
     /// `enter`, and `false` once it has stayed out for `leave`. A pass shorter than the delay
-    /// reports nothing, and a held button never starts the wait (a press during it cancels it;
-    /// the wait starts again when the pointer next moves). Losing window focus ends a shown hover
+    /// reports nothing. A press cancels the wait; a held button blocks it except after moving off
+    /// a pure [`Self::press_on_down`] trigger (such as a menu bar title). Blur ends a shown hover
     /// and cancels a wait; the pointer's next move over the window, still unfocused, starts the
     /// wait again, so tooltips and hover cards open in a window behind another. A sidebar that
     /// peeks open when the pointer rests at the window's edge uses `hover_delays(40 ms, 0)`.

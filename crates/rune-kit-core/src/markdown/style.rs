@@ -1,5 +1,7 @@
 //! [`MarkdownStyle`]: how markdown looks, and its builders.
 
+use std::sync::OnceLock;
+
 use rune::Anim;
 
 use super::*;
@@ -7,6 +9,19 @@ use crate::tokens::palette::tint;
 
 mod builders;
 pub(in crate::markdown) mod hash;
+
+/// Bullet shape for an unordered list item at a given nesting level (see
+/// [`MarkdownStyle::list_marker_shapes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ListMarker {
+    /// A filled circle (default).
+    #[default]
+    Disc,
+    /// An outlined circle.
+    Circle,
+    /// A filled square.
+    Square,
+}
 
 /// How markdown looks. [`MarkdownStyle::from_kit`] takes every colour and font from the kit's
 /// tokens, [`MarkdownStyle::neutral`] needs no kit; each builder
@@ -23,6 +38,8 @@ pub struct MarkdownStyle {
     pub(super) code_block_fill: Color,
     pub(super) code_block_border: Color,
     pub(super) quote_rule: Color,
+    /// Rule and title colours for GitHub alerts: note, tip, important, warning, caution.
+    pub(super) alert_colors: [Color; 5],
     pub(super) quote: QuoteLook,
     pub(super) rule: Color,
     pub(super) body: TextStyle,
@@ -30,6 +47,17 @@ pub struct MarkdownStyle {
     pub(super) headings: [TextStyle; 6],
     /// Heading text colour for all levels (levels 1 to 3 use `text` and 4+ use `muted` by default).
     pub(super) heading_color: Option<Color>,
+    /// Per-level heading text colour overrides (levels 1 through 6), taking precedence over
+    /// `heading_color`.
+    pub(super) heading_level_colors: [Option<Color>; 6],
+    /// Optional 1 pt bottom rule `(color, pad)` under headings of levels 1 through 6.
+    pub(super) heading_rule: [Option<(Color, f32)>; 6],
+    /// Whether a heading opening the document keeps its top margin (`false` by default).
+    pub(super) lead_heading_margin: bool,
+    /// Optional line height in points for list item paragraphs (and markers/tasks).
+    pub(super) list_item_line_height: Option<f32>,
+    /// Optional background chip behind [`Markdown::code_link`] spans.
+    pub(super) linked_code_chip: Option<LinkedCodeChip>,
     pub(super) code_block: TextStyle,
     /// Code blocks' text where the highlighter leaves it (the body text colour by default).
     pub(super) code_text: Option<Color>,
@@ -39,12 +67,18 @@ pub struct MarkdownStyle {
     pub(super) shell: Option<ShellLook>,
     pub(super) link_hover: Option<Color>,
     pub(super) list_outside: bool,
+    /// Unordered list bullet shapes for nesting levels 1, 2 and 3+.
+    pub(super) list_marker_shapes: [ListMarker; 3],
     /// Nested lists' indent: bullets, then numbers (`None`: [`MarkdownStyle::list`]'s).
     pub(super) list_nested: Option<[f32; 2]>,
+    /// Space above and below a list nested inside a list item.
+    pub(super) list_nested_margin: [f32; 2],
     pub(super) table_align: bool,
     pub(super) inline_code_scale: f32,
     pub(super) inline_code_weight: f32,
     pub(super) inline_code_pad: f32,
+    /// Whether hyphenated names inside inline code avoid breaking after a hyphen.
+    pub(super) inline_code_keep_hyphens: bool,
     pub(super) shortcut_keycaps: bool,
     pub(super) shortcut_border: Option<Color>,
     pub(super) code_block_pad: [f32; 2],
@@ -54,12 +88,19 @@ pub struct MarkdownStyle {
     pub(super) strong_weight: f32,
     /// Strong (`**bold**`) text colour (the surrounding text's colour by default).
     pub(super) strong_color: Option<Color>,
+    /// Emphasis (`*italic*`) text colour (the surrounding text's colour by default).
+    pub(super) emphasis_color: Option<Color>,
+    /// Unordered list bullet marker colour ([`Self::muted`] by default).
+    pub(super) list_bullet_color: Option<Color>,
+    /// Ordered list number marker colour ([`Self::muted`] by default).
+    pub(super) list_number_color: Option<Color>,
     pub(super) table_outline: Option<Color>,
     pub(super) table_rule: Color,
     pub(super) table_col_rule: Option<Color>,
     pub(super) table_row_hover: Option<Color>,
     pub(super) hover_motion: Option<(Anim, Anim)>,
     pub(super) table_shrink: TableShrink,
+    pub(super) table_bleed: TableBleed,
     pub(super) table_head_fill: Color,
     pub(super) table_head_text: Color,
     pub(super) table_head_rule: Option<Color>,
@@ -98,6 +139,15 @@ pub struct MarkdownStyle {
     pub(super) prose_width: Option<f32>,
     /// Whether top-level blocks capped by `prose_width` stay centred in a wider column.
     pub(super) prose_center: bool,
+    /// Under `prose_center`, whether top-level non-prose blocks keep the full column.
+    pub(super) prose_center_wide_blocks: bool,
+    /// Maximum width of prose inside a centred `prose_width` (see
+    /// [`MarkdownStyle::prose_text_width`]).
+    pub(super) prose_text_width: Option<f32>,
+    /// Whether a table narrower than a centred prose measure hangs its frame into the start gutter
+    /// so its cell text, not its border, lines up with the prose (see
+    /// [`MarkdownStyle::table_hang_text`]).
+    pub(super) table_hang_text: bool,
     /// How far a wide code block's sides fade while it scrolls sideways.
     pub(super) wide_fade: f32,
     /// How far a wide table's sides fade while it scrolls sideways.
@@ -126,6 +176,9 @@ pub struct MarkdownStyle {
     pub(crate) diagram: DiagramPaint,
     #[cfg(feature = "mermaid")]
     pub(crate) diagram_flowchart: rune_mermaid::FlowchartGeometry,
+    /// Cached 128-bit `PairHasher` digest with `include_text_width == false`, cleared by every
+    /// mutator via [`Self::invalidate_digest`].
+    pub(super) cached_digest: OnceLock<(u64, u64)>,
 }
 
 /// A block quote's rule and text (see [`MarkdownStyle::quote`]).
@@ -134,6 +187,14 @@ pub(super) struct QuoteLook {
     pub(super) width: f32,
     pub(super) pad: f32,
     pub(super) text: Option<Color>,
+}
+
+/// Background chip behind a [`Markdown::code_link`] span (see [`MarkdownStyle::linked_code_chip`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LinkedCodeChip {
+    pub(super) fill: Color,
+    pub(super) vpad: f32,
+    pub(super) radius: f32,
 }
 
 /// Shell fences' frame and text (see [`MarkdownStyle::shell_code`]).
@@ -205,6 +266,7 @@ impl MarkdownStyle {
             code_block_fill: c.layer_01,
             code_block_border: c.border_muted,
             quote_rule: c.layer_03,
+            alert_colors: [c.info.fg, c.success.fg, link, c.warning.fg, c.danger.fg],
             quote: QuoteLook { width: 2.0, pad: 12.0, text: None },
             rule: c.border_base,
             body,
@@ -217,17 +279,25 @@ impl MarkdownStyle {
                 heading(13.0, 20.0),
             ],
             heading_color: None,
+            heading_level_colors: [None; 6],
+            heading_rule: [None; 6],
+            lead_heading_margin: false,
+            list_item_line_height: None,
+            linked_code_chip: None,
             code_block: TextStyle { size: k.text_size(13.0), line_height: k.text_size(20.0), ..k.ty.mono },
             code_text: None,
             plain_code_text: None,
             shell: None,
             link_hover: None,
             list_outside: false,
+            list_marker_shapes: [ListMarker::Disc; 3],
             list_nested: None,
+            list_nested_margin: [4.0, 4.0],
             table_align: true,
             inline_code_scale: 0.9,
             inline_code_weight: 400.0,
             inline_code_pad: 3.5,
+            inline_code_keep_hyphens: false,
             shortcut_keycaps: true,
             shortcut_border: k.forced.map(|_| c.text_base),
             code_block_pad: [12.0, 12.0],
@@ -236,12 +306,16 @@ impl MarkdownStyle {
             list_gap: 4.0,
             strong_weight: 670.0,
             strong_color: None,
+            emphasis_color: None,
+            list_bullet_color: None,
+            list_number_color: None,
             table_outline: Some(c.border_muted),
             table_rule: c.border_muted,
             table_col_rule: None,
             table_row_hover: None,
             hover_motion: k.motion.hover,
             table_shrink: TableShrink::Proportional,
+            table_bleed: TableBleed::Symmetric,
             table_head_fill: c.layer_01,
             table_head_text: c.text_base,
             table_head_rule: None,
@@ -274,6 +348,9 @@ impl MarkdownStyle {
             text_width: None,
             prose_width: None,
             prose_center: false,
+            prose_center_wide_blocks: false,
+            prose_text_width: None,
+            table_hang_text: false,
             wide_fade: 12.0,
             table_fade: 24.0,
             math_scale: 2.0,
@@ -333,7 +410,13 @@ impl MarkdownStyle {
             },
             #[cfg(feature = "mermaid")]
             diagram_flowchart: rune_mermaid::FlowchartGeometry::default(),
+            cached_digest: OnceLock::new(),
         }
+    }
+    /// Clears the cached style digest after mutating any field.
+    #[inline]
+    pub(super) fn invalidate_digest(&mut self) {
+        self.cached_digest = OnceLock::new();
     }
     /// Rune's neutral light or dark look ([`Kit::neutral`]'s tokens), for apps without a kit.
     pub fn neutral(dark: bool) -> MarkdownStyle {
@@ -382,6 +465,24 @@ impl MarkdownStyle {
         (base.max((marker_w + pad).ceil()), Some(sp))
     }
 
+    /// Resolved heading ink colour for heading `level` (1 to 6).
+    #[inline]
+    pub(super) fn heading_ink(&self, level: u8) -> Color {
+        let idx = (level.clamp(1, 6) - 1) as usize;
+        self.heading_level_colors[idx]
+            .or(self.heading_color)
+            .unwrap_or(if level >= 4 { self.muted } else { self.text })
+    }
+
+    /// Resolved body font for paragraphs and markers inside lists.
+    #[inline]
+    pub(super) fn list_body(&self) -> TextStyle {
+        match self.list_item_line_height {
+            Some(lh) => TextStyle { line_height: lh, ..self.body },
+            None => self.body,
+        }
+    }
+
     /// Resolved diagram palette, font, and layout limits (for runtime diagram renderers).
     #[inline]
     pub fn diagram_paint(&self) -> &DiagramPaint {
@@ -420,6 +521,8 @@ impl MarkdownStyle {
     }
 }
 
+#[cfg(test)]
+mod css_parity_tests;
 #[cfg(test)]
 mod list_marker_tests;
 #[cfg(test)]

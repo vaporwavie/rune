@@ -63,6 +63,9 @@ pub(crate) fn set_armed(enabled: bool) {
         let mut tracker = TRACKER.get();
         tracker.reset();
         TRACKER.set(tracker);
+        // Keep menu-tracking observers installed while the public-AppKit Ctrl+Tab bypass in
+        // `send_event` relies on `is_blocked`; `teardown()` removes them on exit.
+        #[cfg(feature = "apple-private-apis")]
         remove_menu_observers();
     }
 }
@@ -92,7 +95,7 @@ pub(crate) fn set_consumed(consumed: bool) {
     CONSUMED.set(consumed);
 }
 
-fn ensure_menu_observers() {
+pub(super) fn ensure_menu_observers() {
     let already = OBSERVERS.with(|o| o.try_borrow().is_ok_and(|g| g.is_some()));
     if already || !has_shared_application() {
         return;
@@ -157,10 +160,10 @@ fn key_rune_window_id(app: &NSApplication) -> Option<WindowId> {
     let key_window = app.key_window()?;
     let content_view = key_window.content_view()?;
     let rune_view = RuneView::downcast_ref(content_view.as_any_object())?;
-    Some(rune_view.window().id())
+    Some(rune_view.window()?.id())
 }
 
-fn is_blocked(app: &NSApplication) -> bool {
+pub(super) fn is_blocked(app: &NSApplication) -> bool {
     if MENU_TRACKING_DEPTH.get() > 0 {
         return true;
     }
@@ -171,10 +174,11 @@ fn is_blocked(app: &NSApplication) -> bool {
 }
 
 fn is_quit_key_event(event: &NSEvent) -> bool {
+    let Some(key_code) = event.key_code() else { return false };
     let chars = event
         .characters_ignoring_modifiers()
         .map(|s| s.to_string_utf8());
-    is_quit_key_chars(chars.as_deref(), event.key_code())
+    is_quit_key_chars(chars.as_deref(), key_code)
 }
 
 fn dispatch_pressed_sync(mtm: MainThreadMarker, window_id: WindowId) -> bool {
@@ -242,18 +246,19 @@ pub(crate) fn handle_send_event(
     mtm: MainThreadMarker,
     app: &NSApplication,
     event: &NSEvent,
+    event_type: NSEventType,
 ) -> bool {
     if !ARMED.get() {
         return false;
     }
     let mut tracker = TRACKER.get();
     let active = tracker.is_active();
-    let input = match event.event_type() {
+    let input = match event_type {
         NSEventType::KeyDown => {
             if is_command_only(event.modifier_flags().bits()) && is_quit_key_event(event) {
                 QuitKeyInput::QuitKeyDown {
                     window: key_rune_window_id(app),
-                    is_repeat: event.is_a_repeat(),
+                    is_repeat: event.is_a_repeat().unwrap_or(false),
                     blocked: is_blocked(app),
                 }
             } else if active {

@@ -120,6 +120,8 @@ pub struct Fvar<'a> {
     instance_size: u16,
 }
 
+const MAX_FVAR_AXES: u16 = 256;
+
 impl<'a> Fvar<'a> {
     /// Parses an `fvar` table (version 1.0).
     pub fn parse(data: &'a [u8]) -> Result<Self, FontError> {
@@ -136,7 +138,7 @@ impl<'a> Fvar<'a> {
         let axis_size = u16_at(data, 10).ok_or(err)?;
         let instance_count = u16_at(data, 12).ok_or(err)?;
         let instance_size = u16_at(data, 14).ok_or(err)?;
-        if axis_size < 20 {
+        if axis_size < 20 || axis_count > MAX_FVAR_AXES {
             return Err(err);
         }
         let min_inst = 4usize
@@ -275,18 +277,9 @@ impl<'a> Avar<'a> {
             if next_off > maps_tail.len() {
                 return Err(err);
             }
-            let mut prev_from: Option<i16> = None;
-            for i in 0..count {
-                let from = f2dot14_at(maps_tail, pairs_start + i * 4)
-                    .ok_or(err)?
-                    .to_raw();
-                if let Some(prev) = prev_from
-                    && from <= prev
-                {
-                    return Err(err);
-                }
-                prev_from = Some(from);
-            }
+            // macOS 15+ `PingFangUI.ttc` ships duplicate and non-monotonic `fromCoordinate` pairs
+            // in `avar` v1.0 axis 1 (`wght`) across all 32 faces; match `read-fonts` / FreeType /
+            // HarfBuzz piecewise scans (`map_axis` and `map_axis_fixed` already guard `denom == 0`).
             off = next_off;
         }
         let maps = slice_at(data, 8, off).ok_or(err)?;

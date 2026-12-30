@@ -245,7 +245,7 @@ if [ -z "$NDK_BIN" ]; then
   exit 1
 fi
 
-MIN_API=26
+MIN_API="${MIN_API:-26}"
 CC_PATH=""
 if [ -x "$NDK_BIN/${NDK_CLANG_PREFIX}${MIN_API}-clang" ]; then
   CC_PATH="$NDK_BIN/${NDK_CLANG_PREFIX}${MIN_API}-clang"
@@ -295,6 +295,10 @@ export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$CC_PATH"
 PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$ROOT/$EXAMPLE_DIR/Cargo.toml")"
 LIB_STEM="${PKG//-/_}"
 
+if [ -n "${CARGO_TARGET_DIR+x}" ] && [ -z "$CARGO_TARGET_DIR" ]; then
+  unset CARGO_TARGET_DIR
+fi
+
 echo "Building $PKG ($TARGET, $PROFILE)..."
 if [ "$PROFILE" = "release" ] && [ "$STRIP_MODE" = "none" ]; then
   CARGO_PROFILE_RELEASE_STRIP=none cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
@@ -302,7 +306,13 @@ else
   cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 fi
 
-SO_PATH="$ROOT/target/$TARGET/$PROFILE/lib${LIB_STEM}.so"
+# Cargo resolves a relative CARGO_TARGET_DIR against the invocation cwd, not --manifest-path.
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+case "$TARGET_DIR" in
+  /*) ;;
+  *) TARGET_DIR="${PWD%/}/$TARGET_DIR" ;;
+esac
+SO_PATH="$TARGET_DIR/$TARGET/$PROFILE/lib${LIB_STEM}.so"
 if [ ! -f "$SO_PATH" ]; then
   echo "expected shared library not found: $SO_PATH" >&2
   exit 1
@@ -313,7 +323,8 @@ python3 "$ROOT/scripts/check_android_so.py" \
   --clang "$CC_PATH" \
   --nm "$NDK_BIN/llvm-nm" \
   --readelf "$NDK_BIN/llvm-readelf" \
-  --require-symbol JNI_OnLoad
+  --require-symbol JNI_OnLoad \
+  --max-tls-keys 24
 
 OUT="$ROOT/target/android/$PKG/$ABI"
 rm -rf "$OUT"
@@ -378,7 +389,7 @@ if [ "$MINIFY" -eq 1 ]; then
     "$JAVA_BIN" -cp "$D8_JAR" com.android.tools.r8.R8 \
       --release \
       --lib "$ANDROID_JAR" \
-      --min-api 26 \
+      --min-api "$MIN_API" \
       --output "$OUT/dex" \
       "${R8_PG_ARGS[@]}" \
       "${D8_INPUTS[@]}"
@@ -389,7 +400,7 @@ if [ "$MINIFY" -eq 1 ]; then
 fi
 
 if [ "$USED_R8" -eq 0 ]; then
-  "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "${D8_INPUTS[@]}"
+  "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api "$MIN_API" --output "$OUT/dex" "${D8_INPUTS[@]}"
 fi
 
 echo "Packaging APK..."
@@ -421,9 +432,9 @@ else
   if [ "$UNSTRIPPED_SO_BYTES" -gt "$OVERSIZED_UNSTRIPPED_SO_BYTES" ]; then
     UNSTRIPPED_MIB="$((UNSTRIPPED_SO_BYTES / (1024 * 1024)))"
     if [ "$WAS_STRIPPED" -eq 1 ]; then
-      OVERSIZED_SUMMARY="before stripping (debug symbols were stripped from the packaged APK while the unstripped copy stays in target/ for lldb/ndk-stack). To cut target/ disk usage and link time while keeping app file:line host symbolication"
+      OVERSIZED_SUMMARY="before stripping (debug symbols were stripped from the packaged APK while the unstripped copy stays in the Cargo target directory for lldb/ndk-stack). To cut Cargo target directory disk usage and link time while keeping app file:line host symbolication"
     else
-      OVERSIZED_SUMMARY="and was packaged unstripped because llvm-strip was unavailable or failed. To shrink both target/ and the packaged APK while keeping app file:line host symbolication"
+      OVERSIZED_SUMMARY="and was packaged unstripped because llvm-strip was unavailable or failed. To shrink both the Cargo target directory and the packaged APK while keeping app file:line host symbolication"
     fi
     cat >&2 <<EOF
 note: $SO_PATH is ${UNSTRIPPED_MIB} MiB ${OVERSIZED_SUMMARY}, add to Cargo.toml:

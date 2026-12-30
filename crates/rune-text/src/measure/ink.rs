@@ -181,7 +181,7 @@ impl Cache {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
@@ -206,10 +206,11 @@ pub(crate) fn cache_len_for_test() -> usize {
 /// Cached per text and style for the thread's active measurement scope; the first call for each
 /// costs one shaping pass and a raster of each glyph at 8× size.
 pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
+    if crate::fonts::WEB_PLATFORM_TEXT { return None; }
     let style_key = StyleKey::from(style);
     let key = Cache::key(text, style_key);
     with_text(|t| {
-        let scope_before = if t.font_state.has_unresolved_fallback {
+        let scope_before = if t.font_state.has_unresolved_or_pending_fallback() {
             None
         } else {
             let scope = scope_of(t);
@@ -236,37 +237,40 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
             for item in line.items() {
                 let PositionedItem::GlyphRun(run) = item else { continue };
                 let face = crate::atlas::glyph_emit::face_of(&run, &mut coords);
+                if crate::fonts::WEB_PLATFORM_TEXT { continue; }
                 let shift_x = run.mono_shift_px();
                 let Ok(font) = FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
                 let Ok(head) = font.head() else { continue };
                 let scale = face.size / f32::from(head.units_per_em);
                 let location: Vec<F2Dot14> = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
                 let mut glyphs = run.positioned_glyphs();
-                while let Some((x, g)) = glyphs.next_with_pen() {
-                    let (pen_x, pen_y) = (x + (g.x + shift_x), face.baseline + g.y);
-                    let color = crate::raster::colr::rasterize_rgba(&font, g.id, face.size, &coords)
-                        .or_else(|| crate::raster::bitmap::rasterize_color_rgba(&font, g.id, face.size));
-                    if let Some((rgba, at)) = color {
-                        accumulate(&mut acc, pen_x, pen_y, at, &rgba, 4);
-                    } else if let Ok(gid) = u16::try_from(g.id) {
-                        path.clear();
-                        let mut pen = InkPen(&mut path);
-                        if font.outline_glyph_scaled(GlyphId::new(gid), &location, scale, &mut glyph_scratch, &mut pen).is_ok() && !path.is_empty() {
-                            let offset = Vector::new(pen_x.fract(), 0.0);
-                            let at = Mask::with_scratch(&path[..], &mut scratch)
-                                .format(Format::Alpha)
-                                .origin(Origin::BottomLeft)
-                                .offset(offset)
-                                .render_into_vec(&mut mask);
-                            accumulate(&mut acc, pen_x, pen_y, at, &mask, 1);
+                glyph_scratch.with_font_id(face.font.data.id(), face.font.index, |glyph_scratch| {
+                    while let Some((x, g)) = glyphs.next_with_pen() {
+                        let (pen_x, pen_y) = (x + (g.x + shift_x), face.baseline + g.y);
+                        let color = crate::raster::colr::rasterize_rgba(&font, g.id, face.size, &coords)
+                            .or_else(|| crate::raster::bitmap::rasterize_color_rgba(&font, g.id, face.size));
+                        if let Some((rgba, at)) = color {
+                            accumulate(&mut acc, pen_x, pen_y, at, &rgba, 4);
+                        } else if let Ok(gid) = u16::try_from(g.id) {
+                            path.clear();
+                            let mut pen = InkPen(&mut path);
+                            if font.outline_glyph_scaled(GlyphId::new(gid), &location, scale, glyph_scratch, &mut pen).is_ok() && !path.is_empty() {
+                                let offset = Vector::new(pen_x.fract(), 0.0);
+                                let at = Mask::with_scratch(&path[..], &mut scratch)
+                                    .format(Format::Alpha)
+                                    .origin(Origin::BottomLeft)
+                                    .offset(offset)
+                                    .render_into_vec(&mut mask);
+                                accumulate(&mut acc, pen_x, pen_y, at, &mask, 1);
+                            }
                         }
                     }
-                }
+                });
             }
         }
         let found = acc.done();
         if let Some(scope_before) = scope_before {
-            let unresolved_after = t.font_state.has_unresolved_fallback;
+            let unresolved_after = t.font_state.has_unresolved_or_pending_fallback();
             let scope_after = scope_of(t);
             if unresolved_after || scope_after != scope_before {
                 if !unresolved_after {

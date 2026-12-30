@@ -202,6 +202,14 @@ impl Default for D3D12_COMPUTE_PIPELINE_STATE_DESC {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+    pub Format: DXGI_FORMAT,
+    pub Support1: D3D12_FORMAT_SUPPORT1,
+    pub Support2: D3D12_FORMAT_SUPPORT2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct D3D12_FEATURE_DATA_ARCHITECTURE {
     pub NodeIndex: u32,
     pub TileBasedRenderer: BOOL,
@@ -227,6 +235,12 @@ pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS {
     pub CrossAdapterRowMajorTextureSupported: BOOL,
     pub VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation: BOOL,
     pub ResourceHeapTier: D3D12_RESOURCE_HEAP_TIER,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D12_FEATURE_DATA_SHADER_CACHE {
+    pub SupportFlags: D3D12_SHADER_CACHE_SUPPORT_FLAGS,
 }
 
 #[repr(C)]

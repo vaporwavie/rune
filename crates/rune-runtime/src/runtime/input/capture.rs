@@ -127,10 +127,12 @@ impl GestureOwners {
     #[doc(hidden)] pub hover_paused: bool,
     /// The host starts OS drags, so `drag_out` elements start one (headless tools act as one).
     #[doc(hidden)] pub os_drag: bool,
+    /// Whether built-in text drag-and-drop for `text_input` fields is enabled (default `true`).
+    #[doc(hidden)] pub text_drag_and_drop: bool,
     /// Distinct bits for currently held named mouse buttons (Primary..Forward), for
     /// `PointerEvent::pressing` and `El::on_any_press` chord suppression.
     buttons_down: u8,
-    #[doc(hidden)] pub hovered: Option<String>,
+    #[doc(hidden)] pub hovered: Option<NodePath>,
     /// Elements with `on_hover_change` that the pointer is inside.
     #[doc(hidden)] pub hover_within: Vec<String>,
     /// Hover waiting out layout motion under a still pointer.
@@ -145,7 +147,7 @@ impl GestureOwners {
     /// Elements with `hover_delays`: which heard the enter, and which wait out a delay.
     #[doc(hidden)] pub hover_delays: crate::runtime::hover_delay::HoverDelays,
     /// `on_hover_change` handlers of elements that left the tree, owed their queued leave.
-    hover_gone: Vec<(String, crate::el::WindowFocusFn)>,
+    hover_gone: Vec<(NodePath, crate::el::WindowFocusFn)>,
     /// Currently hovered link reported to a text node's `on_link_hover` handler.
     #[doc(hidden)] pub link_hover: Option<Box<HoveredLink>>,
     /// `on_link_hover` handlers of elements whose leave was queued when they left or switched.
@@ -262,6 +264,7 @@ impl PointerState {
             file_drag: Default::default(),
             app_drag: crate::runtime::app_drag::AppDragState::new(),
             os_drag: true,
+            text_drag_and_drop: true,
             buttons_down: 0,
             drag_out_request: None,
             drag_ends: Default::default(),
@@ -355,6 +358,14 @@ impl PointerState {
     #[inline]
     #[doc(hidden)] pub fn clear_buttons_down(&mut self) {
         self.buttons_down = 0;
+        self.other_buttons_down.clear();
+    }
+
+    /// Clears all held buttons except the primary mouse button (used when preserving an active
+    /// compositor-driven Wayland in-app payload drag across keyboard blur or `wl_touch.cancel`).
+    #[inline]
+    #[doc(hidden)] pub fn clear_non_primary_buttons_down(&mut self) {
+        self.buttons_down &= Self::BTN_PRIMARY;
         self.other_buttons_down.clear();
     }
 
@@ -564,7 +575,7 @@ impl PointerState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn push_hover_gone(&mut self, path: String, f: crate::el::WindowFocusFn) {
+    #[doc(hidden)] pub fn push_hover_gone(&mut self, path: NodePath, f: crate::el::WindowFocusFn) {
         self.hover_gone.push((path, f));
     }
 
@@ -721,16 +732,15 @@ impl PointerState {
         self.long_press.cancel_if_inside(tree, id);
         let path = self.press.path()?;
         let i = tree.find_path(path, |_| true)?;
-        let nodes = &tree.nodes;
-        let inside = std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
-            .any(|p| nodes[p].id == id);
+        let inside = std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p))
+            .any(|p| tree.node(p).id == id);
         if inside
-            && nodes[i].handlers.on_drag.is_none()
+            && tree.node(i).handlers.on_drag.is_none()
             && let Some(held) = self.press.held_mut()
         {
             held.hit = held.hit.step(HitEvent::Cancel);
             self.hover_dirty = true;
-            return held.touch.then_some(nodes[i].id);
+            return held.touch.then_some(tree.node(i).id);
         }
         None
     }

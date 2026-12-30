@@ -28,6 +28,7 @@ struct PackedLanes {
     l_layer: Vec<Layer>,
     l_more: Vec<u32>,
     l_pending: Vec<u32>,
+    l_pending_tail: Vec<u32>,
     l_curve: Vec<Curve>,
     extra: Vec<Extra>,
     pending: Vec<Pending>,
@@ -43,6 +44,7 @@ impl PackedLanes {
             l_layer: Vec::with_capacity(live_lanes),
             l_more: Vec::with_capacity(live_lanes),
             l_pending: Vec::with_capacity(live_lanes),
+            l_pending_tail: Vec::with_capacity(live_lanes),
             l_curve: Vec::with_capacity(live_lanes),
             extra: Vec::new(),
             pending: Vec::new(),
@@ -93,6 +95,7 @@ impl PackedLanes {
                 cur = p.next;
             }
             self.l_pending.push(p_head);
+            self.l_pending_tail.push(p_tail);
         }
         new_l0
     }
@@ -105,6 +108,7 @@ impl PackedLanes {
         store.l_layer = self.l_layer;
         store.l_more = self.l_more;
         store.l_pending = self.l_pending;
+        store.l_pending_tail = self.l_pending_tail;
         store.l_curve = self.l_curve;
         for free in &mut store.lane_free {
             *free = Vec::new();
@@ -270,6 +274,7 @@ impl AnimationStore {
             self.l_layer = Vec::new();
             self.l_more = Vec::new();
             self.l_pending = Vec::new();
+            self.l_pending_tail = Vec::new();
             self.l_curve = Vec::new();
             for free in &mut self.lane_free {
                 *free = Vec::new();
@@ -294,6 +299,10 @@ impl AnimationStore {
             self.ticked_starts = Vec::new();
             self.index = FxMap::default();
             self.node_head = FxMap::default();
+            debug_assert_eq!(self.prop_mask, 0);
+            debug_assert_eq!(self.prop_counts, [0; 128]);
+            self.prop_counts = [0; 128];
+            self.prop_mask = 0;
             self.events.shrink();
             self.compact_clocks();
             return Some(Vec::new());
@@ -315,6 +324,8 @@ impl AnimationStore {
         let mut t_held = Vec::with_capacity(live_tracks);
         let mut index = FxMap::with_capacity_and_hasher(live_tracks, Default::default());
         let mut node_head = FxMap::with_capacity_and_hasher(self.node_head.len(), Default::default());
+        let mut prop_counts = [0_u32; 128];
+        let mut prop_mask = 0_u128;
 
         for (old_t, &old) in self.t_meta.iter().enumerate() {
             let mut meta = old;
@@ -329,7 +340,11 @@ impl AnimationStore {
             let new_l0 = packed.copy_track(self, old_t);
             let prev_head = node_head.insert(meta.node.0, new_t).unwrap_or(NONE);
             meta.node_next = prev_head;
-            index.insert((meta.node.0, meta.prop.0), new_t);
+            if index.insert((meta.node.0, meta.prop.0), new_t).is_none() {
+                let b = (meta.prop.0 & 127) as usize;
+                prop_counts[b] += 1;
+                prop_mask |= 1_u128 << b;
+            }
             t_lane0.push(new_l0);
             t_n.push(self.t_n[old_t]);
             t_settle_at.push(self.t_settle_at[old_t]);
@@ -384,8 +399,12 @@ impl AnimationStore {
         self.t_held = t_held;
         self.track_free = Vec::new();
         self.active = Vec::new();
+        debug_assert_eq!(prop_counts, self.prop_counts);
+        debug_assert_eq!(prop_mask, self.prop_mask);
         self.index = index;
         self.node_head = node_head;
+        self.prop_counts = prop_counts;
+        self.prop_mask = prop_mask;
         self.events.shrink();
         self.compact_clocks();
         Some(remap)

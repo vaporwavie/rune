@@ -76,18 +76,23 @@ pub(crate) fn fallback_ghost_size(snapshot: &SortableState, is_custom: bool) -> 
         .map_or([0.0, 0.0], |r| [r[2], r[3]])
 }
 
+#[inline(never)]
 pub(crate) fn extract_ghost_payload(
-    items: impl IntoIterator<Item = super::items::SortableItem>,
+    items: &mut dyn Iterator<Item = super::items::SortableItem>,
     drag_id: &str,
 ) -> Option<GhostPayload> {
-    let item = items.into_iter().find(|it| it.id == drag_id)?;
-    match item.ghost {
-        Some(custom) => Some(GhostPayload { content: custom.into_el(), is_custom: true }),
-        None => Some(GhostPayload {
-            content: item.content.into_el(super::items::SortableHandle::inert()),
-            is_custom: false,
-        }),
+    for item in items {
+        if item.id == drag_id {
+            return Some(match item.ghost {
+                Some(custom) => GhostPayload { content: custom.into_el(), is_custom: true },
+                None => GhostPayload {
+                    content: item.content.into_el(super::items::SortableHandle::inert()),
+                    is_custom: false,
+                },
+            });
+        }
     }
+    None
 }
 
 /// Applies optional horizontal axis locking and viewport/list bounds clamping to a window-space
@@ -335,13 +340,13 @@ pub(crate) fn finalize_eager_ghost(
     (Some(el), pending)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_detached_ghost<S: 'static>(
+#[inline(never)]
+pub(crate) fn build_detached_ghost(
     list_key: &str,
     presentation: super::items::SortableDragPresentation,
     ghost_lock_x: Option<bool>,
     ghost_clamp_to_viewport: Option<bool>,
-    content: super::list::ListContent<S>,
+    content: super::list::ListContent,
     snapshot: &SortableState,
     k: &Kit,
 ) -> Option<El> {
@@ -362,12 +367,12 @@ pub(crate) fn build_detached_ghost<S: 'static>(
         (super::items::SortableDragPresentation::Ghost { opacity, .. }, super::list::ListContent::Flat(items))
             if !items.is_empty() =>
         {
-            extract_ghost_payload(items, drag_id).map(|p| (p.content, p.is_custom, opacity, false))
+            extract_ghost_payload(&mut items.into_iter(), drag_id).map(|p| (p.content, p.is_custom, opacity, false))
         }
         (super::items::SortableDragPresentation::Ghost { opacity, .. }, super::list::ListContent::Grouped(groups))
             if !groups.is_empty() =>
         {
-            extract_ghost_payload(groups.into_iter().flat_map(|g| g.items), drag_id)
+            extract_ghost_payload(&mut groups.into_iter().flat_map(|g| g.items), drag_id)
                 .map(|p| (p.content, p.is_custom, opacity, false))
         }
         _ => None,
@@ -391,6 +396,7 @@ pub(crate) fn build_detached_ghost<S: 'static>(
 
 pub(crate) struct ScrollWrapOptions {
     pub inline_ghost: bool,
+    pub horizontal: bool,
     pub no_scroll_anchor: bool,
     pub transparent_wrappers: bool,
     pub on_viewport_layout: Option<LayoutHandler>,
@@ -408,7 +414,11 @@ pub(crate) fn wrap_with_scroll(
     let list = list.drawn_rect_into(measure.list_rect());
     if let Some(spec) = scroll {
         let sk = scroll_viewport_key(list_key);
-        let mut viewport = col().key(sk).w_full().h_full().min_h(0.0).scroll(spec).child(list);
+        let mut viewport = if opts.horizontal {
+            rune::row().key(sk).w_full().min_w(0.0).scroll_x().child(list)
+        } else {
+            col().key(sk).w_full().h_full().min_h(0.0).scroll(spec).child(list)
+        };
         if opts.transparent_wrappers {
             viewport = viewport.role("none");
         }

@@ -407,7 +407,11 @@ impl Renderer {
             .saturating_mul(std::mem::size_of::<super::Instance>() as u64)
             .min(inst_alloc);
         ib.add_pinned(inst_alloc, inst_used, 1);
+        if let Some((alloc, used)) = self.uploads.chunk_buffer_residency() {
+            ib.add_pinned(alloc, used, 1);
+        }
         ib.add_pinned(self.globals.size(), self.globals.size(), 1);
+        ib.add_pinned(self.spatial_buf.size(), self.spatial_buf.size(), 1);
         if let Some(cq) = self.clear_quad.get() {
             ib.add_pinned(cq.size(), cq.size(), 1);
         }
@@ -423,7 +427,6 @@ impl Renderer {
             let (alloc, used, allocs) = fill.buffer_residency_usage();
             ib.add_pinned(alloc, used, allocs);
         }
-        self.add_pose_residency(ib);
     }
 
     /// Formats a per-owner residency report line block for `procwatch::alloc::sites` dumps.

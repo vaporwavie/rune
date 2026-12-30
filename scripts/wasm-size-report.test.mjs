@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
     analyzeWasm,
@@ -173,7 +173,21 @@ test('parses valid synthetic wasm sections, import offset, and per-crate aggrega
     assert.match(text, /Top crates \(by code bytes\):/);
     assert.match(text, /\brune\b/);
     assert.match(text, /\brune_text\b/);
+    assert.equal(report.text_full.bytes, 243);
+    assert.equal(report.text_full.functions, 2);
+    assert.deepEqual(report.text_full.crates.map((c) => c.crate), ['rune_text']);
+    assert.ok(text.includes('  text-full subtotal: 243 bytes (36.4% of code, 2 functions; rune_text 243)'));
     assert.match(text, /Top functions \(by code bytes\):/);
+
+    // Subtotal aggregates across all crates even when truncated by topCrates.
+    const truncated = analyzeWasm(strippedWasm, namedWasm, { topCrates: 1 });
+    assert.equal(truncated.crates.length, 1);
+    assert.equal(truncated.text_full.bytes, 243);
+
+    // Stripped wasm without a name section reports text_full as null and omits the line.
+    const strippedReport = analyzeWasm(strippedWasm);
+    assert.equal(strippedReport.text_full, null);
+    assert.ok(!formatTextReport(strippedReport).includes('text-full subtotal:'));
 
     const withTwiggy = formatTextReport(report, {
         twiggy: { top: '  100  50%  rune::draw\n', dominators: '  100  50%  rune::draw\n' },
@@ -755,4 +769,202 @@ test('analyzeWasm attributes v0-demangled wasm functions to real crates and stri
         report.top_functions.some((fn) => fn.name === '<[f32] as rune_math::SimdSlice>::sum'),
         'slice type [f32] must be preserved in top_functions',
     );
+});
+
+test('CLI runs --strip-name, --brotli-size, and reports when invoked via symlinked paths (#9717)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rune-wasm-symlink-cli-'));
+    try {
+        const namedWasm = buildSyntheticWasm({ includeNameSection: true });
+        const namedPath = join(dir, 'named.wasm');
+        const dstPath = join(dir, 'app_bg.wasm');
+        writeFileSync(namedPath, namedWasm);
+        // Mirror web-build.sh: dst already holds the unstripped wasm before --strip-name overwrites it.
+        writeFileSync(dstPath, namedWasm);
+
+        const scriptsDirLink = join(dir, 'scripts-link');
+        symlinkSync(dirname(CLI), scriptsDirLink, process.platform === 'win32' ? 'junction' : 'dir');
+        const cliViaDirLink = join(scriptsDirLink, 'wasm-size-report.mjs');
+
+        // 1. --strip-name via symlinked directory must overwrite dst with a name-stripped binary
+        execFileSync(process.execPath, [cliViaDirLink, '--strip-name', namedPath, dstPath], {
+            encoding: 'utf8',
+        });
+        const strippedBytes = new Uint8Array(readFileSync(dstPath));
+        const parsedStripped = parseWasm(strippedBytes);
+        assert.equal(parsedStripped.hasNameSection, false, 'custom(name) section must be stripped');
+        assert.ok(strippedBytes.length < namedWasm.length, 'stripped wasm must be smaller than named wasm');
+
+        // 2. --brotli-size via symlinked directory must print the compressed byte count
+        const brotliOut = execFileSync(
+            process.execPath,
+            [cliViaDirLink, '--brotli-size', dstPath],
+            { encoding: 'utf8' },
+        ).trim();
+        assert.match(brotliOut, /^[1-9]\d*$/, `expected positive integer brotli size, got ${JSON.stringify(brotliOut)}`);
+
+        // 3. --json size report via symlinked directory must emit non-empty JSON report
+        const jsonOut = execFileSync(
+            process.execPath,
+            [cliViaDirLink, '--wasm', dstPath, '--named', namedPath, '--json', '--no-twiggy'],
+            { encoding: 'utf8' },
+        );
+        const parsed = JSON.parse(jsonOut);
+        assert.equal(parsed.sizes.raw, strippedBytes.length);
+        assert.ok(parsed.crates.some((c) => c.crate === 'rune'));
+
+        // 4. Direct symlink to the script file (including a different filename) must also run CLI
+        const cliFileLink = join(dir, 'size-report-alias.mjs');
+        let createdFileLink = false;
+        try {
+            symlinkSync(CLI, cliFileLink);
+            createdFileLink = true;
+        } catch (err) {
+            if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+        }
+        if (createdFileLink) {
+            const textOut = execFileSync(
+                process.execPath,
+                [cliFileLink, '--wasm', dstPath, '--named', namedPath, '--no-twiggy'],
+                { encoding: 'utf8' },
+            );
+            assert.match(textOut, /=== Wasm Size Report:/);
+        }
+
+        // 5. Importing the module from another script invoked through a symlink must not trigger the CLI
+        const importerPath = join(dir, 'importer.mjs');
+        writeFileSync(
+            importerPath,
+            `import { WASM_MAGIC } from ${JSON.stringify(pathToFileURL(cliViaDirLink).href)};\n`
+            + 'process.stdout.write(`imported:${WASM_MAGIC.length}\\n`);\n',
+        );
+        const importOut = execFileSync(process.execPath, [importerPath], { encoding: 'utf8' });
+        assert.equal(importOut, 'imported:4\n');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('CLI supports --transfer-size and --raw-size with --strip and --metric', async () => {
+    const { measureBrotliSize, measureGzipSize, measureTransferSize } = await import('./wasm-size-report.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'rune-wasm-transfer-cli-'));
+    try {
+        const namedWasm = buildSyntheticWasm({ includeNameSection: true });
+        const strippedWasm = stripNameSection(namedWasm);
+        assert.ok(strippedWasm.length < namedWasm.length);
+        const namedPath = join(dir, 'named.wasm');
+        const badPath = join(dir, 'bad.wasm');
+        writeFileSync(namedPath, namedWasm);
+        writeFileSync(badPath, new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 0, 16, 4, 0x6e, 0x61, 0x6d, 0x65]));
+
+        const brNamed = measureBrotliSize(namedWasm);
+        const brStripped = measureBrotliSize(strippedWasm);
+        const gzNamed = measureGzipSize(namedWasm);
+        const gzStripped = measureGzipSize(strippedWasm);
+        assert.ok(brNamed > 0 && brStripped > 0 && gzNamed > 0 && gzStripped > 0);
+        assert.deepEqual(measureTransferSize(namedWasm), { metric: 'brotli', compressed: brNamed, raw: namedWasm.length });
+        assert.deepEqual(measureTransferSize(namedWasm, 'gzip'), { metric: 'gzip', compressed: gzNamed, raw: namedWasm.length });
+
+        const run = (args) => execFileSync(process.execPath, [CLI, ...args], { encoding: 'utf8' }).trim();
+        assert.equal(run(['--raw-size', namedPath]), String(namedWasm.length));
+        assert.equal(run(['--raw-size', '--strip', namedPath]), String(strippedWasm.length));
+        assert.equal(run(['--transfer-size', namedPath]), `brotli ${brNamed} ${namedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--strip', namedPath]), `brotli ${brStripped} ${strippedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--metric', 'brotli', namedPath]), `brotli ${brNamed} ${namedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--metric', 'gzip', namedPath]), `gzip ${gzNamed} ${namedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--strip', '--metric=gzip', namedPath]), `gzip ${gzStripped} ${strippedWasm.length}`);
+        assert.equal(run(['--transfer-size', '--metric', 'gzip', '--strip', namedPath]), `gzip ${gzStripped} ${strippedWasm.length}`);
+        assert.equal(run(['--transfer-size', namedPath, '--strip', '--metric', 'gzip']), `gzip ${gzStripped} ${strippedWasm.length}`);
+        assert.equal(run(['--brotli-size', namedPath]), String(brNamed));
+
+        for (const badArgs of [
+            ['--transfer-size'],
+            ['--transfer-size', '--metric'],
+            ['--transfer-size', '--metric', 'zstd', namedPath],
+            ['--transfer-size', '--metric=zstd', namedPath],
+            ['--transfer-size', '--unknown', namedPath],
+            ['--raw-size'],
+            ['--raw-size', '--unknown', namedPath],
+            ['--raw-size', namedPath, '--metric', 'invalid'],
+            ['--raw-size', namedPath, '--metric=gzip'],
+            ['--brotli-size', namedPath, '--metric', 'gzip'],
+        ]) {
+            const res = spawnSync(process.execPath, [CLI, ...badArgs], { encoding: 'utf8' });
+            assert.equal(res.status, 2, `expected exit 2 for ${badArgs.join(' ')}, got ${res.status}: ${res.stderr}`);
+        }
+
+        for (const malformedArgs of [
+            ['--transfer-size', '--strip', badPath],
+            ['--raw-size', '--strip', badPath],
+        ]) {
+            const res = spawnSync(process.execPath, [CLI, ...malformedArgs], { encoding: 'utf8' });
+            assert.equal(res.status, 1, `expected exit 1 for ${malformedArgs.join(' ')}, got ${res.status}: ${res.stderr}`);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('emits uncapped all_crates, shallow panic_fmt buckets, and packed .rs source_paths', async () => {
+    const { classifyPanicFmtSymbol, scanSourcePaths } = await import('./wasm-size-report.mjs');
+    assert.equal(classifyPanicFmtSymbol('core::panicking::panic_fmt'), 'panic');
+    assert.equal(classifyPanicFmtSymbol('core::result::unwrap_failed'), 'panic');
+    assert.equal(classifyPanicFmtSymbol('rune::platform::web::panic_hook::install'), 'panic');
+    assert.equal(classifyPanicFmtSymbol('<rune_text::Layout as core::fmt::Debug>::fmt'), 'debug_fmt');
+    assert.equal(classifyPanicFmtSymbol('core::fmt::builders::DebugStruct::field'), 'debug_fmt');
+    assert.equal(classifyPanicFmtSymbol('core::fmt::write'), 'fmt');
+    assert.equal(classifyPanicFmtSymbol('<alloc::string::String as core::fmt::Write>::write_str'), 'fmt');
+    assert.equal(classifyPanicFmtSymbol('rune::runtime::paint::draw'), null);
+
+    const p1 = 'crates/rune/src/lib.rs';
+    const p2 = 'crates/rune-runtime/src/paint.rs';
+    const p3 = '/rustc/abc/library/core/src/panicking.rs';
+    const p4 = 'my_app/src/main.rs';
+    const packed = new TextEncoder().encode(`value${p1}${p2}\0${p3}\0${p4}\0bare.rs\0${p1}`);
+    const scanned = scanSourcePaths([packed], packed.length);
+    assert.equal(scanned.count, 5);
+    assert.equal(scanned.unique_count, 4);
+    assert.equal(scanned.bytes, p1.length * 2 + p2.length + p3.length + p4.length);
+    assert.equal(scanned.rune_count, 3);
+    assert.equal(scanned.rune_bytes, p1.length * 2 + p2.length);
+
+    // 25 distinct crates plus panic/fmt symbols.
+    const names = [
+        'core::panicking::panic_fmt',
+        'rune::platform::web::panic_hook::install',
+        '<rune_text::Layout as core::fmt::Debug>::fmt',
+        'core::fmt::write',
+    ];
+    const bodySizes = [50, 30, 40, 60];
+    for (let i = 0; i < 22; i++) {
+        names.push(`extra_${String(i).padStart(2, '0')}::run`);
+        bodySizes.push(10);
+    }
+    const codePayload = [...encodeU32(bodySizes.length)];
+    for (const sz of bodySizes) {
+        codePayload.push(...encodeU32(sz), ...new Array(sz).fill(0x01));
+    }
+    const wasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        ...encodeSection(10, codePayload),
+        ...encodeSection(11, [...packed]),
+        ...encodeNameSection(names.map((n, idx) => [idx, n])),
+    ]);
+    const report = analyzeWasm(wasm, wasm, { file: 'app_bg.wasm' });
+    assert.equal(report.crates.length, 20);
+    assert.equal(report.all_crates.length, 25);
+    assert.equal(report.total_crates, 25);
+    assert.equal(report.panic_fmt.panic.bytes, 51 + 31);
+    assert.equal(report.panic_fmt.panic.functions, 2);
+    assert.equal(report.panic_fmt.debug_fmt.bytes, 41);
+    assert.equal(report.panic_fmt.debug_fmt.functions, 1);
+    assert.equal(report.panic_fmt.fmt.bytes, 41 + 61);
+    assert.equal(report.panic_fmt.fmt.functions, 2);
+    assert.equal(report.panic_fmt.total.bytes, 51 + 31 + 41 + 61);
+    assert.equal(report.panic_fmt.total.functions, 4);
+    assert.equal(report.source_paths.count, 5);
+    assert.equal(report.source_paths.rune_count, 3);
+
+    const text = formatTextReport(report);
+    assert.match(text, /Panic\/fmt: 184 bytes/);
+    assert.match(text, /Paths:\s+\d+ bytes in 5 \.rs paths .*3 Rune/);
 });

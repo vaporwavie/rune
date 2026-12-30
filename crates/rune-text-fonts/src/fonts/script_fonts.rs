@@ -27,7 +27,7 @@ struct ChosenScripts {
     map: ScriptFallbackMap,
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     /// Per-thread script fallback font map chosen via [`set_script_fonts`],
     /// `Tx::set_script_fallback`, or `Runtime::set_script_fallback`. Windows, overlays, and
     /// [`TextSystem`]s on this thread follow on their next layout while parallel test threads stay
@@ -299,7 +299,8 @@ pub const fn is_cjk_common_char(ch: char, uscript: UScript) -> bool {
                 | 0x3190..=0x319F
                 | 0x31C0..=0x31EF
                 | 0x3200..=0x33FF
-                | 0xFE30..=0xFE4F
+                | 0xFE10..=0xFE1F
+                | 0xFE30..=0xFE6F
                 | 0xFF01..=0xFF65
                 | 0xFFE0..=0xFFEF
         )

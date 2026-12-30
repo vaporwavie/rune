@@ -82,12 +82,31 @@ define_enum! {
 }
 
 define_enum! {
+    /// Readiness and lifecycle status of an `AVPlayerLooper` (`AVPlayerLooperStatus`).
+    pub struct AVPlayerLooperStatus(NSInteger) {
+        const Unknown = 0;
+        const Ready = 1;
+        const Failed = 2;
+        const Cancelled = 3;
+    }
+}
+
+define_enum! {
     /// Capture device hardware authorization state (`AVAuthorizationStatus`).
     pub struct AVAuthorizationStatus(NSInteger) {
         const NotDetermined = 0;
         const Restricted = 1;
         const Denied = 2;
         const Authorized = 3;
+    }
+}
+
+define_enum! {
+    /// Physical mounting position of a capture device (`AVCaptureDevicePosition`).
+    pub struct AVCaptureDevicePosition(NSInteger) {
+        const Unspecified = 0;
+        const Back = 1;
+        const Front = 2;
     }
 }
 

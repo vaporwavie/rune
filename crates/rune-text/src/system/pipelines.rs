@@ -162,6 +162,28 @@ impl TextSystem {
         self.raster.set_font_smoothing(&mut self.atlas, &mut self.smoothing, mode);
     }
 
+    /// Active numeric text raster tuning overrides layered on top of [`Self::font_smoothing`].
+    #[inline]
+    pub fn text_tuning(&self) -> TextTuning {
+        self.raster.text_tuning()
+    }
+
+    /// Updates numeric text raster tuning overrides (dilation weight, coverage gamma, and
+    /// DirectWrite contrast). Returns `true` when any sanitized value changed.
+    #[inline]
+    pub fn set_text_tuning(&mut self, tuning: TextTuning) -> bool {
+        self.raster.set_text_tuning(&mut self.atlas, tuning)
+    }
+
+    /// Re-resolves [`FontSmoothing::System`] when the host font-smoothing generation changed.
+    /// Returns `(gen_changed, mode_changed)`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn sync_system_font_smoothing_if_changed(&mut self) -> (bool, bool) {
+        self.raster
+            .sync_system_font_smoothing_if_changed(&mut self.atlas, &mut self.smoothing)
+    }
+
     /// Effective horizontal LCD subpixel order (without triggering a lazy OS probe).
     #[inline]
     pub fn subpixel_order(&self) -> SubpixelOrder {
@@ -287,6 +309,13 @@ impl TextSystem {
         self.raster.begin_text(&self.atlas, self.smoothing, node, moving)
     }
 
+    /// Whether text `node` is on its one-frame `RasterPath::Landing` transition this frame.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_landing_text(&self, node: u64) -> bool {
+        self.raster.is_landing_text(node)
+    }
+
     /// Draws the glyphs placed from here on `emit`'s way, until the next text.
     #[doc(hidden)]
     #[inline]
@@ -321,6 +350,28 @@ impl TextSystem {
     pub fn gpu_fills_reconstructed(&self) -> (Vec<(u16, [u32; 4], Vec<u8>)>, usize) {
         self.raster
             .gpu_fills_reconstructed(&self.atlas, &self.font_state.fonts)
+    }
+
+    /// Materializes CPU-readable glyph masks on demand for `Kind::Glyph` entries referenced by
+    /// `instances` (such as a layered tooltip slice), leaving unrelated GPU-only glyphs untouched.
+    ///
+    /// Any direct-outline quads whose CPU outline records were dropped are populated into
+    /// `scratch_outlines` without mutating `self.atlas` or `self.atlas.outlines`. Returns `false`
+    /// without mutating `self.atlas` or `instances` if any referenced glyph cannot be materialized.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn materialize_cpu_glyphs(
+        &mut self,
+        instances: &mut [rune_paint::Instance],
+        scratch_outlines: &mut outline::OutlineStore,
+    ) -> bool {
+        self.raster.materialize_cpu_glyphs(
+            &mut self.atlas,
+            &self.font_state.fonts,
+            instances,
+            scratch_outlines,
+        )
     }
 
     /// Each frame (and each timer poll, `frame` false): takes the masks offered, and starts a

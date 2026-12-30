@@ -1,4 +1,4 @@
-//! XInput2 extension (`"XInputExtension"`, 3 requests + XI2 device/raw/enter event types).
+//! XInput2 extension (`"XInputExtension"`, 4 requests + XI2 device/raw/enter event types).
 
 use core::ops::{BitOr, BitOrAssign};
 
@@ -146,18 +146,34 @@ pub struct ScrollClass {
     pub increment: Fp3232,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValuatorClass {
+    pub number: u16,
+    pub value: Fp3232,
+    pub mode: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceClassData {
+    Valuator(ValuatorClass),
     Scroll(ScrollClass),
     Other,
 }
 
 impl DeviceClassData {
     #[inline]
+    pub fn as_valuator(&self) -> Option<&ValuatorClass> {
+        match self {
+            Self::Valuator(v) => Some(v),
+            Self::Scroll(_) | Self::Other => None,
+        }
+    }
+
+    #[inline]
     pub fn as_scroll(&self) -> Option<&ScrollClass> {
         match self {
             Self::Scroll(s) => Some(s),
-            Self::Other => None,
+            Self::Valuator(_) | Self::Other => None,
         }
     }
 }
@@ -188,6 +204,11 @@ pub struct XIQueryVersionReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XIQueryDeviceReply {
     pub infos: Vec<XIDeviceInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XIListPropertiesReply {
+    pub properties: Vec<u32>,
 }
 
 // --- XI2 Events ---
@@ -272,11 +293,20 @@ pub struct HierarchyEvent {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangeReason(pub u8);
+
+impl ChangeReason {
+    pub const SLAVE_SWITCH: Self = Self(1);
+    pub const DEVICE_CHANGE: Self = Self(2);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceChangedEvent {
     pub sequence: u16,
     pub deviceid: DeviceId,
     pub time: Timestamp,
     pub sourceid: DeviceId,
+    pub reason: ChangeReason,
 }
 
 impl XcbConn {
@@ -334,6 +364,19 @@ impl XcbConn {
         wr_u16(&mut hdr, 4, deviceid);
         self.send_reply(&hdr, &[], parse_xi_query_device)
     }
+
+    /// XInput2 minor 56: `XIListProperties`.
+    pub fn xinput_xi_list_properties(
+        &self,
+        deviceid: DeviceId,
+    ) -> Result<ReplyCookie<'_, XIListPropertiesReply>, ConnectionError> {
+        let maj = self.ext_opcode(X11_EXTENSION_NAME)?;
+        let mut hdr = [0u8; 8];
+        hdr[0] = maj;
+        hdr[1] = 56;
+        wr_u16(&mut hdr, 4, deviceid);
+        self.send_reply(&hdr, &[], parse_xi_list_properties)
+    }
 }
 
 fn parse_xi_query_version(buf: &[u8]) -> Result<XIQueryVersionReply, ParseError> {
@@ -379,7 +422,17 @@ pub(crate) fn parse_xi_query_device(buf: &[u8]) -> Result<XIQueryDeviceReply, Pa
                 return Err(ParseError::InsufficientData);
             }
             let sourceid = rd_u16(buf, pos + 4)?;
-            let data = if ctype == 3 && clen_bytes >= 24 {
+            let data = if ctype == 2 && clen_bytes >= 44 {
+                // ValuatorClass (type == 2): number@6, value@28..36, mode@40
+                DeviceClassData::Valuator(ValuatorClass {
+                    number: rd_u16(buf, pos + 6)?,
+                    value: Fp3232 {
+                        integral: rd_i32(buf, pos + 28)?,
+                        frac: rd_u32(buf, pos + 32)?,
+                    },
+                    mode: rd_u8(buf, pos + 40)?,
+                })
+            } else if ctype == 3 && clen_bytes >= 24 {
                 // ScrollClass (type == 3): number@6, scroll_type@8, flags@12, increment@16..24
                 DeviceClassData::Scroll(ScrollClass {
                     number: rd_u16(buf, pos + 6)?,
@@ -399,4 +452,17 @@ pub(crate) fn parse_xi_query_device(buf: &[u8]) -> Result<XIQueryDeviceReply, Pa
         infos.push(XIDeviceInfo { deviceid, type_, attachment, enabled, name, classes });
     }
     Ok(XIQueryDeviceReply { infos })
+}
+
+pub(crate) fn parse_xi_list_properties(buf: &[u8]) -> Result<XIListPropertiesReply, ParseError> {
+    if buf.len() < 32 {
+        return Err(ParseError::InsufficientData);
+    }
+    let num_properties = usize::from(rd_u16(buf, 8)?);
+    let count = check_capacity(buf.len() - 32, num_properties, 4)?;
+    let mut properties = Vec::with_capacity(count);
+    for i in 0..count {
+        properties.push(rd_u32(buf, 32 + i * 4)?);
+    }
+    Ok(XIListPropertiesReply { properties })
 }

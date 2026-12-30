@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 
 use crate::runtime::RuntimeCore;
 use crate::runtime::paint::cache_layer::AnotherFrame;
@@ -18,6 +18,7 @@ struct SavedKeep {
 struct SavedFast {
     had_painted_loop: bool,
     node_unshiftable_shape: bool,
+    node_clip_culled_shape: bool,
     retained_unquantized_tri: bool,
     retained_unshiftable_shape: bool,
     had_unkeepable_image: bool,
@@ -39,6 +40,7 @@ struct SavedFast {
     raw_loop_wake: Option<(f64, f64)>,
     native_materials: bool,
     native_dot_cycles: bool,
+    native_carets: bool,
     wayland_blur_materials: bool,
     #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
     windows_acrylic_materials: bool,
@@ -52,12 +54,19 @@ struct SavedFast {
     native_views_len: usize,
     ca_dot_candidates_len: usize,
     host_dot_cycles_len: usize,
+    ca_caret_candidates_len: usize,
+    host_carets_len: usize,
+    gpu_caret_blink: bool,
+    caret_blink_wake_due: Option<f64>,
+    in_paint_build: bool,
+    ca_seq: u32,
     dot_cycle_ambient: Option<f64>,
     element_shaders_len: usize,
     layer_masks_len: usize,
     layer_motion_blurs_len: usize,
     layer_scroll_fade_blurs_len: usize,
     layer_drop_shadows_len: usize,
+    layer_render_effects_len: usize,
     backdrop_filters_len: usize,
     saved_effect_backdrops: Option<Vec<crate::render::EffectBackdropDraw>>,
     open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
@@ -83,6 +92,8 @@ struct SavedFast {
     offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
     unturned_drawn: Vec<([f32; 4], [f32; 4])>,
     self_origin_delta: Vec<([f32; 2], [f32; 2])>,
+    spatial_active_stack: Vec<(usize, u16)>,
+    spatial_pretagged: (u16, Range<usize>),
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
     pixel_probes: Option<Box<dyn crate::runtime::paint::state::PaintEngineSlot>>,
 }
@@ -108,6 +119,7 @@ impl Drop for PaintCarry<'_> {
         let paint = &mut self.core.paint;
         paint.native_materials = self.native_materials;
         paint.native_dot_cycles = self.native_dot_cycles;
+        paint.native_carets = self.native_carets;
         paint.wayland_blur_materials = self.wayland_blur_materials;
         #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
         {
@@ -122,6 +134,12 @@ impl Drop for PaintCarry<'_> {
         paint.native_views.truncate(self.native_views_len);
         paint.ca_dot_candidates.truncate(self.ca_dot_candidates_len);
         paint.host_dot_cycles.truncate(self.host_dot_cycles_len);
+        paint.ca_caret_candidates.truncate(self.ca_caret_candidates_len);
+        paint.host_carets.truncate(self.host_carets_len);
+        paint.gpu_caret_blink = self.gpu_caret_blink;
+        paint.caret_blink_wake_due = self.caret_blink_wake_due;
+        paint.in_paint_build.set(self.in_paint_build);
+        paint.ca_seq = self.ca_seq;
         paint.dot_cycle_ambient = self.dot_cycle_ambient;
         // A drag preview's layers stay in `instances`, so its element shaders, shader-clock wake,
         // icon aprons and compositor markers stay paired with them, and a preview still settling a
@@ -135,6 +153,7 @@ impl Drop for PaintCarry<'_> {
             paint.layer_motion_blurs.truncate(self.layer_motion_blurs_len);
             paint.layer_scroll_fade_blurs.truncate(self.layer_scroll_fade_blurs_len);
             paint.layer_drop_shadows.truncate(self.layer_drop_shadows_len);
+            paint.layer_render_effects.truncate(self.layer_render_effects_len);
             paint.backdrop_filters.truncate(self.backdrop_filters_len);
             if let Some(saved) = self.saved_effect_backdrops.take() {
                 paint.effect_backdrops = saved;
@@ -158,6 +177,8 @@ impl Drop for PaintCarry<'_> {
         paint.offset_snap_now = std::mem::take(&mut self.offset_snap_now);
         paint.unturned_drawn = std::mem::take(&mut self.unturned_drawn);
         paint.self_origin_delta = std::mem::take(&mut self.self_origin_delta);
+        paint.spatial.active_stack = std::mem::take(&mut self.spatial_active_stack);
+        paint.spatial.pretagged = std::mem::take(&mut self.spatial_pretagged);
         if let Some(saved) = self.saved_keep.take() {
             let k = paint.keep.or_insert();
             k.recording = saved.recording;
@@ -175,6 +196,7 @@ impl Drop for PaintCarry<'_> {
                 let f = paint.fast.or_insert();
                 f.had_painted_loop = saved.had_painted_loop;
                 f.node_unshiftable_shape = saved.node_unshiftable_shape;
+                f.node_clip_culled_shape = saved.node_clip_culled_shape;
                 f.retained_unquantized_tri = saved.retained_unquantized_tri;
                 f.retained_unshiftable_shape = saved.retained_unshiftable_shape;
                 f.had_unkeepable_image = saved.had_unkeepable_image;
@@ -182,6 +204,7 @@ impl Drop for PaintCarry<'_> {
             } else if let Some(f) = paint.fast.get_mut() {
                 f.had_painted_loop = false;
                 f.node_unshiftable_shape = false;
+                f.node_clip_culled_shape = false;
                 f.retained_unquantized_tri = false;
                 f.retained_unshiftable_shape = false;
                 f.had_unkeepable_image = false;
@@ -223,6 +246,7 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             self.paint.fast.get_mut().map(|f| SavedFast {
                 had_painted_loop: f.had_painted_loop,
                 node_unshiftable_shape: f.node_unshiftable_shape,
+                node_clip_culled_shape: f.node_clip_culled_shape,
                 retained_unquantized_tri: f.retained_unquantized_tri,
                 retained_unshiftable_shape: f.retained_unshiftable_shape,
                 had_unkeepable_image: f.had_unkeepable_image,
@@ -240,6 +264,7 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             raw_loop_wake,
             native_materials: std::mem::replace(&mut self.paint.native_materials, false),
             native_dot_cycles: std::mem::replace(&mut self.paint.native_dot_cycles, false),
+            native_carets: std::mem::replace(&mut self.paint.native_carets, false),
             wayland_blur_materials: std::mem::replace(&mut self.paint.wayland_blur_materials, false),
             #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: std::mem::replace(&mut self.paint.windows_acrylic_materials, false),
@@ -253,12 +278,19 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             native_views_len: self.paint.native_views.len(),
             ca_dot_candidates_len: self.paint.ca_dot_candidates.len(),
             host_dot_cycles_len: self.paint.host_dot_cycles.len(),
+            ca_caret_candidates_len: self.paint.ca_caret_candidates.len(),
+            host_carets_len: self.paint.host_carets.len(),
+            gpu_caret_blink: self.paint.gpu_caret_blink,
+            caret_blink_wake_due: self.paint.caret_blink_wake_due,
+            in_paint_build: self.paint.in_paint_build.get(),
+            ca_seq: self.paint.ca_seq,
             dot_cycle_ambient: self.paint.dot_cycle_ambient,
             element_shaders_len: self.paint.element_shaders.len(),
             layer_masks_len: self.paint.layer_masks.len(),
             layer_motion_blurs_len: self.paint.layer_motion_blurs.len(),
             layer_scroll_fade_blurs_len: self.paint.layer_scroll_fade_blurs.len(),
             layer_drop_shadows_len: self.paint.layer_drop_shadows.len(),
+            layer_render_effects_len: self.paint.layer_render_effects.len(),
             backdrop_filters_len: self.paint.backdrop_filters.len(),
             saved_effect_backdrops: (!keep_live_instances).then(|| std::mem::take(&mut self.paint.effect_backdrops)),
             open_sfb_exempt: std::mem::take(&mut self.paint.open_sfb_exempt),
@@ -281,6 +313,8 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             offset_snap_now: std::mem::take(&mut self.paint.offset_snap_now),
             unturned_drawn: std::mem::take(&mut self.paint.unturned_drawn),
             self_origin_delta: std::mem::take(&mut self.paint.self_origin_delta),
+            spatial_active_stack: std::mem::take(&mut self.paint.spatial.active_stack),
+            spatial_pretagged: std::mem::take(&mut self.paint.spatial.pretagged),
             #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
             pixel_probes: std::mem::take(&mut self.paint.pixel_probes),
             core: self,

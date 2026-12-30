@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::edit::ImeText;
+use crate::edit::{Ime, ImeText};
 use crate::runtime::selection::field_lines::{FieldLine, FieldLinesStamp};
 use crate::runtime::selection::field_lines_lazy::{FocusedFieldLinesOrLazy, WeakParagraphLayout};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, RuntimeCore};
@@ -85,6 +85,12 @@ pub(crate) enum SessionEffect {
     DismissResponder { id: SessionId },
     /// Apply updated `UITextInputTraits` on `id` and call `reloadInputViews`.
     ReloadTraits { id: SessionId, traits: TextTraits },
+    /// Immediately disable Writing Tools on `id` and detach its coordinator without calling
+    /// `reloadInputViews` (used when Writing Tools opts out during active composition).
+    DisableWritingTools { id: SessionId },
+    /// Immediately disable `supportsAdaptiveImageGlyph` on `id` without calling `reloadInputViews`
+    /// (used when `El::on_adaptive_glyph` is removed during active composition).
+    DisableAdaptiveImageGlyph { id: SessionId },
     /// Notify `id`'s `UITextInputDelegate` that document text or selection changed externally.
     NotifyDocumentChanged { id: SessionId },
 }
@@ -102,6 +108,9 @@ pub(crate) struct SyncOutput {
 pub(crate) struct ResponderOutcome {
     pub(crate) target: KeyboardTarget,
     pub(crate) edits: Vec<KeyboardEdit>,
+    /// Whether the shadow document's terminal sentinel changed synchronously when a deferred
+    /// trait transition unlocked (emit `NotifyDocumentChanged` before `ReloadTraits`).
+    pub(crate) notify_document_changed: bool,
     /// Deferred traits reload unlocked now that composition ended.
     pub(crate) reload_traits: Option<(SessionId, TextTraits)>,
 }
@@ -120,6 +129,8 @@ pub(crate) struct ActiveSession {
     pub(crate) traits: TextTraits,
     pending_traits: Option<TextTraits>,
     pub(crate) doc: TextDoc,
+    /// Oldest pre-reconcile shadow document awaiting UIKit's `*WillChange:` notification.
+    prev_doc: std::cell::RefCell<Option<TextDoc>>,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
     lines_lazy: Option<LazyFieldLines>,
@@ -128,6 +139,13 @@ pub(crate) struct ActiveSession {
 }
 
 impl ActiveSession {
+    /// Takes the pre-reconcile shadow document snapshot recorded before
+    /// [`SessionEffect::NotifyDocumentChanged`], if any.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn take_prev_doc(&self) -> Option<TextDoc> {
+        self.prev_doc.borrow_mut().take()
+    }
+
     fn reuse_ref(&self) -> Option<(FieldLinesStamp, &[u8])> {
         if let Some(lazy) = &self.lines_lazy {
             Some((lazy.stamp(), lazy.content_bytes()))
@@ -165,6 +183,19 @@ impl ActiveSession {
         match &self.lines_lazy {
             Some(lazy) => lazy.closest_position_to_point(&self.doc, point, clamp_range),
             None => geometry::closest_position_to_point(&self.doc, &self.lines, point, clamp_range),
+        }
+    }
+
+    /// Closest full-field UTF-8 byte offset to `point`, without clamping to `self.doc`'s current
+    /// paragraph window.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn closest_field_byte_to_point(&self, point: (f32, f32)) -> Option<usize> {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.closest_field_byte_to_point(&self.doc, point),
+            None => {
+                let full_bytes = self.lines_reuse.as_ref().map(|(_, b)| b.as_ref());
+                geometry::closest_field_byte_to_point(&self.doc, &self.lines, full_bytes, point)
+            }
         }
     }
 
@@ -273,6 +304,10 @@ pub(crate) fn sample_runtime_for(
             let autofill = rt.focused_editable_autofill();
             let autocapitalize = rt.focused_editable_autocapitalize();
             let autocorrect = rt.focused_editable_autocorrect();
+            let writing_tools = rt
+                .focused_editable_writing_tools()
+                .unwrap_or(crate::WritingTools::None);
+            let adaptive_glyph = !secure && rt.focused_editable_accepts_adaptive_glyph();
             let traits = TextTraits::from_field_with_overrides(
                 mode,
                 single_line,
@@ -282,7 +317,11 @@ pub(crate) fn sample_runtime_for(
                 autofill,
                 autocapitalize,
                 autocorrect,
-            );
+            )
+            .map(|t| {
+                t.with_writing_tools(mode, writing_tools)
+                    .with_adaptive_image_glyph(adaptive_glyph)
+            });
             let ime_text = if secure { None } else { rt.ime_text() };
             let preedit = if secure {
                 None
@@ -330,11 +369,20 @@ pub(crate) fn sample_runtime_for(
             }
         }
         KeyboardTarget::App { .. } => {
-            let traits = Some(TextTraits::for_app(rt.edit.ime_purpose));
-            let preedit = rt
-                .edit
-                .app_preedit()
-                .map(|s| (s.to_owned(), Some((s.len(), s.len()))));
+            let secure = rt.focused_ime_is_secure();
+            let purpose = if secure {
+                crate::ImePurpose::Password
+            } else {
+                rt.edit.ime_purpose
+            };
+            let traits = Some(TextTraits::for_app(purpose));
+            // `AppComposition` stores only preedit text, not cursor; pass `None` so `TextDoc`
+            // preserves any interior marked-text selection across frames.
+            let preedit = if secure {
+                None
+            } else {
+                rt.edit.app_preedit().map(|s| (s.to_owned(), None))
+            };
             let caret_rect = rt.ime_area.unwrap_or([0.0, 0.0, 2.0, 18.0]);
             SessionSnapshot {
                 target: Some(target),
@@ -351,6 +399,24 @@ pub(crate) fn sample_runtime_for(
             }
         }
     }
+}
+
+/// Moves a `PlainField` session's caret to a full-field UTF-8 byte offset.
+///
+/// In-window offsets update `doc` synchronously via [`TextDoc::set_selected_range`]. Offsets
+/// outside `doc`'s current paragraph window finish any open composition and emit
+/// [`Ime::Select`] directly so the next post-frame reconcile shifts the window to follow.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn select_caret_field_byte(doc: &mut TextDoc, field_byte: usize) -> Vec<KeyboardEdit> {
+    if doc.kind() != DocKind::PlainField {
+        return Vec::new();
+    }
+    if let Some(pos) = doc.offset_of(field_byte) {
+        return doc.set_selected_range(pos, pos);
+    }
+    let mut edits = doc.unmark_text();
+    edits.push(KeyboardEdit::Ime(Ime::Select(field_byte..field_byte)));
+    edits
 }
 
 fn doc_kind_for(target: &KeyboardTarget, traits: TextTraits) -> DocKind {
@@ -435,7 +501,7 @@ impl SessionManager {
                     .preedit
                     .as_ref()
                     .map(|(s, c)| (s.as_str(), *c));
-                let doc = TextDoc::new(
+                let mut doc = TextDoc::new(
                     kind,
                     traits.single_line,
                     traits.return_inserts_newline,
@@ -443,6 +509,9 @@ impl SessionManager {
                     preedit_ref,
                     snapshot.secure_nonempty,
                 );
+                if traits.delete_sentinel {
+                    let _ = doc.set_delete_sentinel(true);
+                }
                 let (lines, lines_lazy, lines_reuse) =
                     if traits.secure_text_entry || snapshot.lines_reused_from.is_some() {
                         (Vec::new(), None, None)
@@ -455,6 +524,7 @@ impl SessionManager {
                     traits,
                     pending_traits: None,
                     doc,
+                    prev_doc: std::cell::RefCell::new(None),
                     caret_rect: snapshot.caret_rect,
                     lines,
                     lines_lazy,
@@ -498,21 +568,50 @@ impl SessionManager {
             .preedit
             .as_ref()
             .map(|(s, c)| (s.as_str(), *c));
-        let doc_changed = cur.doc.reconcile(
+        let before_doc = cur.prev_doc.borrow().is_none().then(|| cur.doc.clone());
+        let reconciled = cur.doc.reconcile(
             next_traits.single_line,
             next_traits.return_inserts_newline,
             snapshot.ime_text.as_ref(),
             preedit_ref,
             snapshot.secure_nonempty,
         );
-        if doc_changed {
+        // Defer sentinel transitions while marked text is active so UIKit's composition offsets
+        // never shift out from under an open IME session (matching `pending_traits` below).
+        let sentinel_changed =
+            !cur.doc.is_composing() && cur.doc.set_delete_sentinel(next_traits.delete_sentinel);
+        if reconciled || sentinel_changed {
+            if let Some(prev) = before_doc {
+                *cur.prev_doc.borrow_mut() = Some(prev);
+            }
             out.effects
                 .push(SessionEffect::NotifyDocumentChanged { id: cur.id });
         }
 
         if next_traits != cur.traits {
             if cur.doc.is_composing() {
-                cur.pending_traits = Some(next_traits);
+                // Never retain an enabled Writing Tools trait across a mid-composition opt-out;
+                // detach any plain-field coordinator right away without reloading input views
+                // (which would abort the open IME composition).
+                if cur.traits.writing_tools_enabled() && !next_traits.writing_tools_enabled() {
+                    cur.traits.writing_tools_behavior = next_traits.writing_tools_behavior;
+                    cur.traits.allowed_writing_tools_result_options =
+                        next_traits.allowed_writing_tools_result_options;
+                    if cur.doc.kind() == DocKind::PlainField {
+                        out.effects
+                            .push(SessionEffect::DisableWritingTools { id: cur.id });
+                    }
+                }
+                if cur.traits.adaptive_image_glyph_enabled()
+                    && !next_traits.adaptive_image_glyph_enabled()
+                {
+                    cur.traits.supports_adaptive_image_glyph = false;
+                    if cur.doc.kind() == DocKind::PlainField {
+                        out.effects
+                            .push(SessionEffect::DisableAdaptiveImageGlyph { id: cur.id });
+                    }
+                }
+                cur.pending_traits = (next_traits != cur.traits).then_some(next_traits);
             } else {
                 cur.traits = next_traits;
                 cur.pending_traits = None;
@@ -560,11 +659,13 @@ impl SessionManager {
     {
         let cur = self.active.as_mut().filter(|s| s.id == id)?;
         let edits = f(&mut cur.doc);
+        let mut notify_document_changed = false;
         let reload_traits = if !cur.doc.is_composing()
             && let Some(pending) = cur.pending_traits.take()
             && pending != cur.traits
         {
             cur.traits = pending;
+            notify_document_changed = cur.doc.set_delete_sentinel(pending.delete_sentinel);
             Some((id, pending))
         } else {
             None
@@ -572,6 +673,7 @@ impl SessionManager {
         Some(ResponderOutcome {
             target: cur.target.clone(),
             edits,
+            notify_document_changed,
             reload_traits,
         })
     }

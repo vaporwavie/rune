@@ -32,14 +32,16 @@ macro_rules! canvas_handlers {
     (@state $(#[$meta:meta])* $name:ident -> $field:ident: $ev:ty) => {
         $(#[$meta])*
         pub fn $name<S: 'static>(mut self, f: impl Fn(&mut S, $ev, &mut Tx) -> bool + 'static) -> Self {
-            self.canvas_input().$field = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
+            struct Tag;
+            self.canvas_input().$field = Some(crate::el::handlers::zst_cache::cached_canvas_state::<Tag, S, $ev, _>(f));
             self
         }
     };
     (@any $(#[$meta:meta])* $name:ident -> $field:ident: $ev:ty) => {
         $(#[$meta])*
         pub fn $name(mut self, f: impl Fn($ev, &mut Tx) -> bool + 'static) -> Self {
-            self.canvas_input().$field = Some(Rc::new(move |_, e, tx| f(e, tx)));
+            struct Tag;
+            self.canvas_input().$field = Some(crate::el::handlers::zst_cache::cached_canvas_any::<Tag, $ev, _>(f));
             self
         }
     };
@@ -93,11 +95,12 @@ pub struct WheelEvent {
     pub cancelled: bool,
     /// The content is coasting after the fingers lifted (macOS momentum).
     pub momentum: bool,
+    momentum_known: bool,
     /// Point-precise deltas (a trackpad or a free-spinning wheel), rather than the line steps of
     /// a notched mouse wheel, which an app may want to smooth.
     pub precise: bool,
-    /// Whole notches of a mouse wheel on a platform whose browsers ease them (macOS, Windows,
-    /// and Linux): an unclaimed delta eases there as Chromium's does (`Runtime::set_wheel_glide`).
+    /// Mouse-wheel notch (including fractional steps from high-resolution or OS-accelerated wheels
+    /// when identified) on platforms whose browsers ease them (`Runtime::set_wheel_glide`).
     pub notch: bool,
     /// It came from a two-finger touchscreen pan rather than a mouse wheel or trackpad scroll.
     /// Touch pan deltas reach [`El::on_wheel`] handlers only (locked to the `Began` owner) and
@@ -123,6 +126,10 @@ pub struct WheelEvent {
     /// It came from a page-granularity wheel event (Windows
     /// `SPI_GETWHEELSCROLLLINES == WHEEL_PAGESCROLL` or browser `WheelEvent.DOM_DELTA_PAGE`).
     pub page: bool,
+    /// Whether the OS inverted this event's deltas from the device's physical movement (natural
+    /// scrolling): `NSEvent.isDirectionInvertedFromDevice` on macOS, Safari's
+    /// `webkitDirectionInvertedFromDevice` on the web, and `None` where the platform does not say.
+    pub inverted: Option<bool>,
     /// Timestamp of this wheel event in seconds on a steady clock, or `None` when constructed
     /// without an explicit timestamp before dispatch.
     ///
@@ -139,20 +146,19 @@ impl WheelEvent {
     /// A delta of (dx, dy) points. Hand it to [`crate::Runtime::wheel_event`] with
     /// [`WheelEvent::at`] in window points.
     pub fn new(dx: f32, dy: f32) -> Self { Self { dx, dy, ..Self::default() } }
+    /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), overriding timing inference.
+    ///
+    /// ```
+    /// use rune::{GesturePhase, WheelEvent};
+    /// let ev = WheelEvent::new(0.0, -4.0).phase(GesturePhase::Moved).momentum(true);
+    /// assert!(ev.momentum);
+    /// assert!(!WheelEvent::new(0.0, -4.0).momentum);
+    /// ```
+    pub fn momentum(mut self, momentum: bool) -> Self { self.momentum = momentum; self.momentum_known = true; self }
+    #[doc(hidden)] #[inline] pub fn explicit_momentum(self) -> Option<bool> { (self.momentum_known || self.momentum).then_some(self.momentum) }
     gesture_event_builders! {
         WheelEvent, "gesture", "0.0, 0.0";
         mods: Mods;
-        /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), such as macOS
-        /// trackpad inertia.
-        ///
-        /// ```
-        /// use rune::{GesturePhase, WheelEvent};
-        ///
-        /// let ev = WheelEvent::new(0.0, -4.0).phase(GesturePhase::Moved).momentum(true);
-        /// assert!(ev.momentum);
-        /// assert!(!WheelEvent::new(0.0, -4.0).momentum);
-        /// ```
-        momentum: bool;
         precise: bool;
         notch: bool;
         /// Marks this event as a two-finger touchscreen pan delta (`WheelEvent::touch`).
@@ -207,6 +213,9 @@ impl WheelEvent {
         /// assert!(!WheelEvent::new(0.0, -100.0).page);
         /// ```
         page: bool;
+        /// Sets whether the OS inverted this event's deltas from the device's movement
+        /// (`WheelEvent::inverted`, i.e. natural scrolling).
+        inverted: Option<bool>;
         /// Sets the event timestamp in seconds on a steady clock (`WheelEvent::time`).
         ///
         /// Leave `None` (the default) for the runtime to stamp the event on dispatch from the active
@@ -466,15 +475,11 @@ impl CanvasInput {
     }
 }
 
-fn state<S: 'static>(s: crate::states::States<'_>) -> &mut S {
-    s.cast::<S>().expect("handler registered for a different state type than the app's")
-}
-
 impl El {
     fn canvas_input(&mut self) -> &mut CanvasInput { rune_core::render_used::mark_layer_isolation(); self.handlers.gestures.get_or_insert_with(Default::default) }
 
     fn set_gesture_arena(mut self, setup: impl Fn(&mut crate::GestureArena) + 'static, handler: GestureArenaFn) -> Self {
-        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec { setup: Rc::new(move |arena, _, _| setup(arena)), handler }));
+        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec { setup: crate::el::handlers::zst_cache::cached_canvas_gesture_setup(setup), handler }));
         self
     }
 
@@ -638,7 +643,7 @@ impl El {
     /// A two-finger double tap over this element (macOS smart magnify), with the pointer in
     /// its own layout points (as [`WheelEvent::x`] and `y`): return true to take it.
     pub fn on_smart_magnify<S: 'static>(mut self, f: impl Fn(&mut S, f32, f32, &mut Tx) -> bool + 'static) -> Self {
-        self.canvas_input().smart_magnify = Some(Rc::new(move |s, x, y, tx| f(state::<S>(s), x, y, tx)));
+        self.canvas_input().smart_magnify = Some(crate::el::handlers::zst_cache::cached_on_smart_magnify::<S, _>(f));
         self
     }
 
@@ -764,7 +769,7 @@ impl El {
         setup: impl Fn(&mut crate::GestureArena) + 'static,
         f: impl Fn(&mut S, crate::ArenaOutput, &mut Tx) + 'static,
     ) -> Self {
-        self.set_gesture_arena(setup, Rc::new(move |s, out, tx| f(state::<S>(s), out, tx)))
+        self.set_gesture_arena(setup, crate::el::handlers::zst_cache::cached_on_gesture_arena::<S, _>(f))
     }
 
     /// [`El::on_gesture_arena`] for a component that doesn't read the app's state, so it works in
@@ -774,7 +779,7 @@ impl El {
         setup: impl Fn(&mut crate::GestureArena) + 'static,
         f: impl Fn(crate::ArenaOutput, &mut Tx) + 'static,
     ) -> Self {
-        self.set_gesture_arena(setup, Rc::new(move |_, out, tx| f(out, tx)))
+        self.set_gesture_arena(setup, crate::el::handlers::zst_cache::cached_on_gesture_arena_any(f))
     }
 
     /// Key releases. A release goes to the focused element's handler, then each ancestor's up
@@ -783,7 +788,7 @@ impl El {
     /// logical, as `on_key` sees it: Space is `Key::Text(" ")`. A canvas that pans while Space
     /// is held starts on Space's press in `on_key` and stops here.
     pub fn on_key_up<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus.key_up = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
+        rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus.key_up = Some(crate::el::handlers::zst_cache::cached_on_key_up::<S, _>(f));
         self
     }
 }

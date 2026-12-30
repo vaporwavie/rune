@@ -152,7 +152,7 @@ use super::*;
 /// Queued in-app drag actions drained on the next frame.
 #[doc(hidden)] pub enum AppDragAction {
     Start {
-        path: String,
+        path: types::NodePath,
         payload: DragPayload,
     },
     HoverMove {
@@ -168,10 +168,10 @@ use super::*;
         outside: bool,
         screen: Option<(i32, i32)>,
         source_window: AppDragWindowId,
-        source_path: String,
+        source_path: types::NodePath,
     },
     End {
-        path: String,
+        path: types::NodePath,
         outcome: PayloadDragOutcome,
     },
 }
@@ -262,17 +262,22 @@ impl RuntimeCore {
     /// Logical `[x, y, w, h]` of `node_idx` from the latest paint (falling back to layout target).
     #[doc(hidden)] pub fn source_drag_rect(&self, node_idx: usize) -> Option<[f32; 4]> {
         if let Some(d) = self.paint.drawn.get(node_idx).copied() && (d[2] > 0.0 || d[3] > 0.0) {
-            return Some(d);
+            return Some(self.spatial_offset_xywh(node_idx, d));
         }
-        let n = self.tree.nodes.get(node_idx)?;
-        let (w, h) = ((n.target[2] - n.target[0]).max(0.0), (n.target[3] - n.target[1]).max(0.0));
-        (w > 0.0 || h > 0.0).then_some([n.target[0], n.target[1], w, h])
+        let _ = self.tree.get_node(node_idx)?;
+        let t = self.node_target(node_idx);
+        let (w, h) = ((t[2] - t[0]).max(0.0), (t[3] - t[1]).max(0.0));
+        (w > 0.0 || h > 0.0).then_some([t[0], t[1], w, h])
     }
 
     /// Reconciles cross-window drag outcomes and stale hovers at the start of a frame.
     /// Zero lock acquisition when this window is neither dragging nor hovering a drop target.
     #[doc(hidden)] pub fn sync_remote_app_drag(&mut self) {
-        if self.scroll.drag_edge.active() && !global::is_globally_active() && self.pointer.press.held().is_none() {
+        if self.scroll.drag_edge.active()
+            && !global::is_globally_active()
+            && self.pointer.file_drag_pos().is_none()
+            && self.pointer.press.held().is_none()
+        {
             self.stop_drag_edge_scroll();
         }
         if self.pointer.app_drag.is_idle() && !self.pointer.app_drag.has_hover() {
@@ -292,7 +297,7 @@ impl RuntimeCore {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.leave_after_release(false);
                     self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                        path: String::from(source_path),
+                        path: source_path,
                         outcome,
                     })));
                 }
@@ -305,7 +310,10 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn has_app_drag_pending(&self) -> bool {
         if self.pointer.app_drag.preview.has_stale_drawn()
-            || (self.scroll.drag_edge.active() && !global::is_globally_active() && self.pointer.press.held().is_none())
+            || (self.scroll.drag_edge.active()
+                && !global::is_globally_active()
+                && self.pointer.file_drag_pos().is_none()
+                && self.pointer.press.held().is_none())
         {
             return true;
         }
@@ -418,7 +426,7 @@ impl RuntimeCore {
                 for effect in effects {
                     if let AppDragEffect::Finish { source_path, .. } = effect {
                         self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                            path: String::from(source_path),
+                            path: source_path,
                             outcome,
                         })));
                     }

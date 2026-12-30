@@ -14,8 +14,18 @@
 
 use std::collections::HashSet;
 
+mod brace;
 #[cfg(feature = "runtime")]
 mod decimal_offset;
+
+#[cfg(feature = "runtime")]
+use brace::BraceCache;
+#[cfg(any(feature = "codegen", test))]
+pub(crate) use brace::find_matching_brace;
+pub(crate) use brace::find_matching_branch_brace;
+#[cfg(feature = "runtime")]
+use brace::is_syntax_char;
+use brace::{parse_double_brace, skip_apostrophe};
 
 #[cfg(feature = "runtime")]
 use crate::Decimal;
@@ -25,13 +35,18 @@ use decimal_offset::subtract_decimal_offset;
 use crate::format::{Formats, PluralCategory};
 
 /// Maximum nesting depth for ICU `{...}` blocks.
-const MAX_DEPTH: usize = 32;
+pub(crate) const MAX_DEPTH: usize = 32;
 
 /// A typed argument passed to [`crate::I18n::format_args`] or [`crate::LocaleFormats::format_icu`].
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug)]
 pub enum Arg<'a> {
-    /// Plain string value for `{name}` / `{{name}}`.
+    /// Plain string value for `{name}` / `{{name}}`. In `plural` and `selectordinal`, plain ASCII
+    /// integers (optional leading `-` followed by ASCII digits) pick exact `=N` and CLDR branches,
+    /// keeping the text as given for `#` when no `offset:` is applied (and formatting the
+    /// offset-adjusted value when `offset:` is non-zero). Other text, including grouped or decimal
+    /// strings whose separators are ambiguous across locales, falls back to `other`; pass
+    /// [`Arg::Decimal`] for decimal counts.
     Text(&'a str),
     /// Signed integer formatted with the locale's digits and grouping, also usable in `plural` and
     /// `selectordinal`.
@@ -251,6 +266,7 @@ fn eval_into(
     }
     let in_plural = plural_hash.is_some();
     let bytes = src.as_bytes();
+    let mut brace_cache = BraceCache::default();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -269,9 +285,19 @@ fn eval_into(
                     i = next;
                     continue;
                 }
-                if let Some(next) = eval_brace_block(src, i, formats, args, plural_hash, depth, out) {
+                if let Some(next) = eval_brace_block(
+                    src,
+                    i,
+                    formats,
+                    args,
+                    plural_hash,
+                    depth,
+                    &mut brace_cache,
+                    out,
+                ) {
                     i = next;
                 } else {
+                    brace_cache.arm();
                     out.push('{');
                     i += 1;
                 }
@@ -299,6 +325,7 @@ fn eval_brace_block(
     args: &[(&str, Arg<'_>)],
     plural_hash: Option<&str>,
     depth: usize,
+    brace_cache: &mut BraceCache,
     out: &mut String,
 ) -> Option<usize> {
     let bytes = src.as_bytes();
@@ -351,15 +378,32 @@ fn eval_brace_block(
         plural_hash.is_some()
     };
 
-    let mut branches: Vec<(&str, &str)> = Vec::new();
+    let arg = find_arg(args, arg_name);
+    let mut key_buf = StackBuf([0; 40], 0);
+    let key_owned: String;
+    let (select_key, plural_plan) = match kind {
+        BlockKind::Select => {
+            let key = match arg {
+                Some(Arg::Select(s) | Arg::Text(s)) => Some(s),
+                Some(Arg::Int(n) | Arg::PluralSigned(n)) => Some(write_key(&mut key_buf, n)),
+                Some(Arg::Plural(n)) => Some(write_key(&mut key_buf, n)),
+                Some(Arg::Decimal(d)) => { key_owned = d.to_string(); Some(key_owned.as_str()) }
+                None => None,
+            };
+            (key, None)
+        }
+        BlockKind::Plural | BlockKind::SelectOrdinal => (
+            None,
+            Some(resolve_plural(arg, offset, kind == BlockKind::SelectOrdinal, formats)),
+        ),
+    };
+
+    // Scan to `}` before emitting so malformed trailing branches still return `None`.
+    let (mut exact_body, mut cat_body, mut other_body) = (None, None, None);
     let end_pos = loop {
         pos = skip_ws(bytes, pos);
-        if pos >= bytes.len() {
-            return None;
-        }
-        if bytes[pos] == b'}' {
-            break pos + 1;
-        }
+        if pos >= bytes.len() { return None; }
+        if bytes[pos] == b'}' { break pos + 1; }
         let sel_start = pos;
         while pos < bytes.len()
             && !bytes[pos].is_ascii_whitespace()
@@ -368,154 +412,185 @@ fn eval_brace_block(
             pos += 1;
         }
         let selector = &src[sel_start..pos];
-        if selector.is_empty() {
-            return None;
-        }
+        if selector.is_empty() { return None; }
         pos = skip_ws(bytes, pos);
-        if bytes.get(pos) != Some(&b'{') {
-            return None;
+        if bytes.get(pos) != Some(&b'{') { return None; }
+        let close = brace_cache.find_branch(src, pos, child_in_plural)?;
+        let body = &src[pos + 1..close];
+        if let Some((exact, category, _)) = &plural_plan {
+            if exact_body.is_none() && matches_exact(*exact, selector) { exact_body = Some(body); }
+            if cat_body.is_none() && selector == category.suffix() { cat_body = Some(body); }
+        } else if exact_body.is_none() && select_key == Some(selector) {
+            exact_body = Some(body);
         }
-        let close = find_matching_branch_brace(src, pos, child_in_plural)?;
-        branches.push((selector, &src[pos + 1..close]));
+        if other_body.is_none() && selector == "other" { other_body = Some(body); }
         pos = close + 1;
     };
 
-    let arg = find_arg(args, arg_name);
-    match kind {
-        BlockKind::Select => {
-            let key_owned: String;
-            let key: Option<&str> = match arg {
-                Some(Arg::Select(s) | Arg::Text(s)) => Some(s),
-                Some(Arg::Int(n) | Arg::PluralSigned(n)) => {
-                    key_owned = n.to_string();
-                    Some(key_owned.as_str())
+    if let Some(body) = exact_body.or(cat_body).or(other_body) {
+        let hash_owned: String;
+        let next_hash = match plural_plan {
+            Some((_, _, hash_val)) => Some(if body.as_bytes().contains(&b'#') {
+                match hash_val {
+                    PluralHash::Str(s) => s,
+                    PluralHash::Int(eff) => { hash_owned = format_i128(formats, eff); hash_owned.as_str() }
+                    PluralHash::Decimal(d) => { hash_owned = formats.format_decimal(d); hash_owned.as_str() }
+                    PluralHash::Adjusted(d) => { hash_owned = formats.format_decimal(&d); hash_owned.as_str() }
                 }
-                Some(Arg::Plural(n)) => {
-                    key_owned = n.to_string();
-                    Some(key_owned.as_str())
-                }
-                Some(Arg::Decimal(d)) => {
-                    key_owned = d.to_string();
-                    Some(key_owned.as_str())
-                }
-                None => None,
-            };
-            let chosen = key
-                .and_then(|k| branches.iter().find(|(s, _)| *s == k).map(|(_, b)| *b))
-                .or_else(|| branches.iter().find(|(s, _)| *s == "other").map(|(_, b)| *b));
-            if let Some(body) = chosen {
-                // Preserve enclosing `plural_hash` so `#` inside nested `select` still works.
-                eval_into(body, formats, args, plural_hash, depth + 1, out);
-            }
-        }
-        BlockKind::Plural | BlockKind::SelectOrdinal => {
-            let is_ordinal = kind == BlockKind::SelectOrdinal;
-            let (exact_body, category, hash_str) =
-                resolve_plural_branch(arg, offset, is_ordinal, formats, &branches);
-            let chosen = exact_body
-                .or_else(|| {
-                    let suffix = category.suffix();
-                    branches.iter().find(|(s, _)| *s == suffix).map(|(_, b)| *b)
-                })
-                .or_else(|| branches.iter().find(|(s, _)| *s == "other").map(|(_, b)| *b));
-            if let Some(body) = chosen {
-                eval_into(body, formats, args, Some(&hash_str), depth + 1, out);
-            }
-        }
+            } else {
+                // Keep `Some` so `in_plural` quoting stays active; `body` has no `#` byte.
+                ""
+            }),
+            // Preserve enclosing `plural_hash` so `#` inside nested `select` still works.
+            None => plural_hash,
+        };
+        eval_into(body, formats, args, next_hash, depth + 1, out);
     }
 
     Some(end_pos)
 }
 
+/// 40-byte stack buffer (fits `i128::MIN` / `u128::MAX`) for integer `select` keys.
 #[cfg(feature = "runtime")]
-fn resolve_plural_branch<'a>(
-    arg: Option<Arg<'_>>,
-    offset: u64,
-    is_ordinal: bool,
-    formats: &Formats,
-    branches: &[(&str, &'a str)],
-) -> (Option<&'a str>, PluralCategory, String) {
-    match arg {
-        Some(Arg::Plural(n)) => {
-            let exact = find_exact_u64(branches, n);
-            let eff = i128::from(n) - i128::from(offset);
-            let abs = reduce_u128_for_plural(eff.unsigned_abs());
-            let cat = if is_ordinal { formats.ordinal(abs) } else { formats.plural(abs) };
-            (exact, cat, format_i128(formats, eff))
-        }
-        Some(Arg::Int(n) | Arg::PluralSigned(n)) => {
-            let exact = find_exact_i64(branches, n);
-            let eff = i128::from(n) - i128::from(offset);
-            let abs = reduce_u128_for_plural(eff.unsigned_abs());
-            let cat = if is_ordinal { formats.ordinal(abs) } else { formats.plural(abs) };
-            (exact, cat, format_i128(formats, eff))
-        }
-        Some(Arg::Decimal(d)) => {
-            let text = d.to_string();
-            let exact = find_exact_decimal(branches, &text);
-            if offset == 0 {
-                let cat = if is_ordinal {
-                    reduce_integral_decimal_for_ordinal(&text)
-                        .map_or(PluralCategory::Other, |n| formats.ordinal(n))
-                } else {
-                    formats.plural_decimal(d)
-                };
-                (exact, cat, formats.format_decimal(d))
-            } else if let Some(adjusted) = subtract_decimal_offset(&text, offset) {
-                let adj_text = adjusted.to_string();
-                let cat = if is_ordinal {
-                    reduce_integral_decimal_for_ordinal(&adj_text)
-                        .map_or(PluralCategory::Other, |n| formats.ordinal(n))
-                } else {
-                    formats.plural_decimal(&adjusted)
-                };
-                (exact, cat, formats.format_decimal(&adjusted))
-            } else {
-                let cat = if is_ordinal {
-                    PluralCategory::Other
-                } else {
-                    formats.plural_decimal(d)
-                };
-                (exact, cat, formats.format_decimal(d))
-            }
-        }
-        Some(Arg::Text(s) | Arg::Select(s)) => (None, PluralCategory::Other, s.to_owned()),
-        None => (None, PluralCategory::Other, String::new()),
+struct StackBuf([u8; 40], usize);
+
+#[cfg(feature = "runtime")]
+impl core::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.1.checked_add(s.len()).filter(|&e| e <= self.0.len()).ok_or(core::fmt::Error)?;
+        self.0[self.1..end].copy_from_slice(s.as_bytes());
+        self.1 = end;
+        Ok(())
     }
 }
 
 #[cfg(feature = "runtime")]
-fn find_exact_u64<'a>(branches: &[(&str, &'a str)], n: u64) -> Option<&'a str> {
-    branches.iter().find_map(|(sel, body)| {
-        let num = sel.strip_prefix('=')?;
-        let parsed = num.parse::<u64>().ok().or_else(|| (num.parse::<i64>() == Ok(0)).then_some(0))?;
-        (parsed == n).then_some(*body)
-    })
+fn write_key(buf: &mut StackBuf, value: impl core::fmt::Display) -> &str {
+    buf.1 = 0;
+    core::fmt::Write::write_fmt(buf, format_args!("{value}")).ok();
+    core::str::from_utf8(&buf.0[..buf.1]).unwrap_or("")
 }
 
 #[cfg(feature = "runtime")]
-fn find_exact_i64<'a>(branches: &[(&str, &'a str)], n: i64) -> Option<&'a str> {
-    branches.iter().find_map(|(sel, body)| {
-        let num = sel.strip_prefix('=')?;
-        (num.parse::<i64>().ok()? == n).then_some(*body)
-    })
+#[derive(Clone, Copy)]
+enum ExactTarget { None, U64(u64), I64(i64) }
+
+#[cfg(feature = "runtime")]
+fn matches_exact(target: ExactTarget, sel: &str) -> bool {
+    let Some(num) = sel.strip_prefix('=') else { return false };
+    match target {
+        ExactTarget::None => false,
+        ExactTarget::U64(n) => {
+            num.parse::<u64>().ok().or_else(|| (num.parse::<i64>() == Ok(0)).then_some(0)) == Some(n)
+        }
+        ExactTarget::I64(n) => num.parse::<i64>().ok() == Some(n),
+    }
 }
 
 #[cfg(feature = "runtime")]
-fn find_exact_decimal<'a>(branches: &[(&str, &'a str)], text: &str) -> Option<&'a str> {
-    let (neg, sig) = split_integral_decimal(text)?;
-    let mag = sig.parse::<u64>().ok()?;
-    branches.iter().find_map(|(sel, body)| {
-        let num = sel.strip_prefix('=')?;
-        let matched = if neg {
-            num.parse::<i64>().ok().is_some_and(|v| v < 0 && v.unsigned_abs() == mag)
-        } else if let Ok(v) = num.parse::<u64>() {
-            v == mag
+enum PluralHash<'a> { Int(i128), Decimal(&'a Decimal), Adjusted(Decimal), Str(&'a str) }
+
+#[cfg(feature = "runtime")]
+fn resolve_plural<'a>(
+    arg: Option<Arg<'a>>,
+    offset: u64,
+    is_ordinal: bool,
+    formats: &Formats,
+) -> (ExactTarget, PluralCategory, PluralHash<'a>) {
+    let int_plan = |exact, eff: i128| {
+        let abs = reduce_u128_for_plural(eff.unsigned_abs());
+        let cat = if is_ordinal { formats.ordinal(abs) } else { formats.plural(abs) };
+        (exact, cat, PluralHash::Int(eff))
+    };
+    match arg {
+        Some(Arg::Plural(n)) => int_plan(ExactTarget::U64(n), i128::from(n) - i128::from(offset)),
+        Some(Arg::Int(n) | Arg::PluralSigned(n)) => {
+            int_plan(ExactTarget::I64(n), i128::from(n) - i128::from(offset))
+        }
+        Some(Arg::Decimal(d)) => {
+            let text = d.to_string();
+            let exact = split_integral_decimal(&text)
+                .and_then(|(neg, sig)| sig.parse::<u64>().ok().map(|m| (neg, m)))
+                .map_or(ExactTarget::None, |(neg, m)| {
+                    if !neg {
+                        ExactTarget::U64(m)
+                    } else if m > 0 && m <= i64::MIN.unsigned_abs() {
+                        ExactTarget::I64((m as i64).wrapping_neg())
+                    } else {
+                        ExactTarget::None
+                    }
+                });
+            let ord = |s: &str| {
+                reduce_integral_decimal_for_ordinal(s)
+                    .map_or(PluralCategory::Other, |n| formats.ordinal(n))
+            };
+            if offset == 0 {
+                let cat = if is_ordinal { ord(&text) } else { formats.plural_decimal(d) };
+                (exact, cat, PluralHash::Decimal(d))
+            } else if let Some(adj) = subtract_decimal_offset(&text, offset) {
+                let cat = if is_ordinal { ord(&adj.to_string()) } else { formats.plural_decimal(&adj) };
+                (exact, cat, PluralHash::Adjusted(adj))
+            } else {
+                let cat = if is_ordinal { PluralCategory::Other } else { formats.plural_decimal(d) };
+                (exact, cat, PluralHash::Decimal(d))
+            }
+        }
+        Some(Arg::Text(s)) => resolve_text_plural(s, offset, is_ordinal, formats),
+        Some(Arg::Select(s)) => (ExactTarget::None, PluralCategory::Other, PluralHash::Str(s)),
+        None => (ExactTarget::None, PluralCategory::Other, PluralHash::Str("")),
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn resolve_text_plural<'a>(
+    s: &'a str,
+    offset: u64,
+    is_ordinal: bool,
+    formats: &Formats,
+) -> (ExactTarget, PluralCategory, PluralHash<'a>) {
+    let fallback = (ExactTarget::None, PluralCategory::Other, PluralHash::Str(s));
+    let (neg, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return fallback;
+    }
+    let sig = digits.trim_start_matches('0');
+    let (neg, sig) = if sig.is_empty() { (false, "0") } else { (neg, sig) };
+    let exact_and_val = if !neg {
+        sig.parse::<u64>().ok().map(|n| (ExactTarget::U64(n), i128::from(n)))
+    } else {
+        sig.parse::<u64>().ok().and_then(|m| {
+            (m <= i64::MIN.unsigned_abs()).then(|| {
+                let n = (m as i64).wrapping_neg();
+                (ExactTarget::I64(n), i128::from(n))
+            })
+        })
+    };
+    let pick_cat = |abs: u64| if is_ordinal { formats.ordinal(abs) } else { formats.plural(abs) };
+    if let Some((exact, val)) = exact_and_val {
+        let eff = val - i128::from(offset);
+        let cat = pick_cat(reduce_u128_for_plural(eff.unsigned_abs()));
+        let hash = if offset == 0 { PluralHash::Str(s) } else { PluralHash::Int(eff) };
+        return (exact, cat, hash);
+    }
+    // Plain ASCII integer outside `i64::MIN..=u64::MAX`: cannot match any `=N` selector.
+    if offset == 0 {
+        let Some(abs) = reduce_integral_decimal_for_ordinal(sig) else { return fallback };
+        return (ExactTarget::None, pick_cat(abs), PluralHash::Str(s));
+    }
+    if let Some(adj) = subtract_decimal_offset(s, offset) {
+        let cat = if is_ordinal {
+            reduce_integral_decimal_for_ordinal(&adj.to_string())
+                .map_or(PluralCategory::Other, |n| formats.ordinal(n))
         } else {
-            mag == 0 && matches!(num.parse::<i64>(), Ok(0))
+            formats.plural_decimal(&adj)
         };
-        matched.then_some(*body)
-    })
+        (ExactTarget::None, cat, PluralHash::Adjusted(adj))
+    } else {
+        fallback
+    }
 }
 
 #[cfg(feature = "runtime")]
@@ -594,54 +669,6 @@ fn emit_simple_arg(name: &str, formats: &Formats, args: &[(&str, Arg<'_>)], out:
     }
 }
 
-/// Checks if `&src[open..]` is a Rune `{{name}}` placeholder (whitespace-trimmed identifier with no
-/// nested braces or commas).
-fn parse_double_brace(src: &str, open: usize) -> Option<(&str, usize)> {
-    let rest = src.get(open..)?;
-    if !rest.starts_with("{{") {
-        return None;
-    }
-    let inner_start = open + 2;
-    let rel_close = src[inner_start..].find('}')?;
-    let close = inner_start + rel_close;
-    if !src[close..].starts_with("}}") {
-        return None;
-    }
-    let inner = &src[inner_start..close];
-    if inner.contains('{') || inner.contains(',') {
-        return None;
-    }
-    let name = inner.trim();
-    (!name.is_empty()).then_some((name, close + 2))
-}
-
-fn is_syntax_char(byte: u8, in_plural: bool) -> bool {
-    matches!(byte, b'{' | b'}') || (in_plural && byte == b'#')
-}
-
-/// Advances past an ICU `DOUBLE_OPTIONAL` apostrophe sequence starting at `i` (without emitting).
-fn skip_apostrophe(src: &str, i: usize, in_plural: bool) -> usize {
-    let bytes = src.as_bytes();
-    match bytes.get(i + 1).copied() {
-        Some(b'\'') => i + 2,
-        Some(next) if is_syntax_char(next, in_plural) => {
-            let mut j = i + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'\'' {
-                    if bytes.get(j + 1) == Some(&b'\'') {
-                        j += 2;
-                    } else {
-                        return j + 1;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            bytes.len()
-        }
-        _ => i + 1,
-    }
-}
 
 /// Emits an ICU `DOUBLE_OPTIONAL` apostrophe sequence starting at `i` into `out` and returns the
 /// next byte index.
@@ -680,104 +707,6 @@ fn emit_apostrophe(src: &str, i: usize, in_plural: bool, out: &mut String) -> us
     }
 }
 
-#[derive(Clone, Copy)]
-enum BraceKind {
-    BranchBody { in_plural: bool },
-    Arg { child_in_plural: Option<bool> },
-}
-
-fn parse_block_header(src: &str, open_brace: usize) -> Option<(BlockKind, usize)> {
-    let bytes = src.as_bytes();
-    if bytes.get(open_brace) != Some(&b'{') || bytes.get(open_brace + 1) == Some(&b'{') {
-        return None;
-    }
-    let mut pos = skip_ws(bytes, open_brace + 1);
-    let arg_start = pos;
-    while pos < bytes.len()
-        && !bytes[pos].is_ascii_whitespace()
-        && !matches!(bytes[pos], b',' | b'{' | b'}')
-    {
-        pos += 1;
-    }
-    if pos == arg_start {
-        return None;
-    }
-    pos = skip_ws(bytes, pos);
-    if bytes.get(pos) != Some(&b',') {
-        return None;
-    }
-    pos = skip_ws(bytes, pos + 1);
-    let kind_start = pos;
-    while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
-        pos += 1;
-    }
-    let kind = BlockKind::parse(&src[kind_start..pos])?;
-    pos = skip_ws(bytes, pos);
-    (bytes.get(pos) == Some(&b',')).then_some((kind, pos + 1))
-}
-
-/// Finds the `}` matching an ICU block `{` at `open_brace`.
-#[cfg(any(feature = "codegen", test))]
-pub(crate) fn find_matching_brace(src: &str, open_brace: usize, in_plural: bool) -> Option<usize> {
-    let (start, child_in_plural) = match parse_block_header(src, open_brace) {
-        Some((kind, body_start)) => (body_start, Some(kind.is_plural_like() || in_plural)),
-        None => (open_brace.checked_add(1)?, None),
-    };
-    find_matching_brace_from(src, open_brace, start, BraceKind::Arg { child_in_plural })
-}
-
-/// Finds the `}` matching a branch-body `{` at `open`.
-pub(crate) fn find_matching_branch_brace(src: &str, open: usize, in_plural: bool) -> Option<usize> {
-    let start = open.checked_add(1)?;
-    find_matching_brace_from(src, open, start, BraceKind::BranchBody { in_plural })
-}
-
-fn find_matching_brace_from(
-    src: &str,
-    open_brace: usize,
-    start: usize,
-    initial: BraceKind,
-) -> Option<usize> {
-    let bytes = src.as_bytes();
-    if bytes.get(open_brace) != Some(&b'{') {
-        return None;
-    }
-    let mut stack = vec![initial];
-    let mut i = start;
-    while i < bytes.len() {
-        match (bytes[i], *stack.last()?) {
-            (b'\'', BraceKind::BranchBody { in_plural }) => i = skip_apostrophe(src, i, in_plural),
-            (b'{', BraceKind::BranchBody { in_plural }) => {
-                if let Some((_, next)) = parse_double_brace(src, i) {
-                    i = next;
-                } else if let Some((kind, body_start)) = parse_block_header(src, i) {
-                    let child = Some(kind.is_plural_like() || in_plural);
-                    stack.push(BraceKind::Arg { child_in_plural: child });
-                    i = body_start;
-                } else {
-                    stack.push(BraceKind::Arg { child_in_plural: None });
-                    i += 1;
-                }
-            }
-            (b'{', BraceKind::Arg { child_in_plural }) => {
-                stack.push(match child_in_plural {
-                    Some(in_plural) => BraceKind::BranchBody { in_plural },
-                    None => BraceKind::Arg { child_in_plural: None },
-                });
-                i += 1;
-            }
-            (b'}', _) => {
-                stack.pop();
-                if stack.is_empty() {
-                    return Some(i);
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
 
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {

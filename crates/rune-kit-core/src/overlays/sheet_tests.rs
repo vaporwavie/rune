@@ -13,21 +13,21 @@ use super::{
 use crate::{Button, Kit, root};
 
 thread_local! {
-    static VIEW_BUILDS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static VIEW_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
-struct App {
-    sheet: SheetState,
+pub(super) struct App {
+    pub(super) sheet: SheetState,
     desktop: SheetDesktopPresentation,
     with_trigger: bool,
     show_close_btn: Option<bool>,
     reduced: bool,
-    closes: usize,
+    pub(super) closes: usize,
     detents: Vec<SheetDetent>,
 }
 
 impl App {
-    fn new(detent: SheetDetent) -> Self {
+    pub(super) fn new(detent: SheetDetent) -> Self {
         let mut sheet = SheetState::new();
         drop(sheet.open_at(detent));
         Self {
@@ -42,7 +42,7 @@ impl App {
     }
 }
 
-fn view(s: &App, cx: &mut Cx<App>) -> El {
+pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
     VIEW_BUILDS.with(|c| c.set(c.get() + 1));
     if s.reduced {
         cx.reduced_motion(true);
@@ -82,7 +82,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     root(base, layer)
 }
 
-fn settle(rt: &mut Runtime<App>) {
+pub(super) fn settle(rt: &mut Runtime<App>) {
     rt.frame(0.0);
     rt.settle_all();
     rt.frame(1.0 / 60.0);
@@ -309,7 +309,7 @@ fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
         .unwrap_or_else(|| panic!("missing element key {key:?}"))
 }
 
-fn assert_near(actual: f32, expected: f32, msg: &str) {
+pub(super) fn assert_near(actual: f32, expected: f32, msg: &str) {
     assert!((actual - expected).abs() < 0.5, "{msg}: expected {expected}, got {actual}");
 }
 
@@ -885,4 +885,49 @@ fn sheet_snap_back_preserves_release_velocity_across_immediate_rebuild() {
     settle(&mut rt_slow);
     assert_near(rt_fast.presented(&sheet_key("details")).unwrap().0[1], y_rest, "fast settles to rest");
     assert_near(rt_slow.presented(&sheet_key("details")).unwrap().0[1], y_rest, "slow settles to rest");
+}
+
+#[test]
+fn sheet_latches_keyboard_inset_only_while_open_as_sheet() {
+    let mut app = App::new(SheetDetent::Medium);
+    app.sheet = SheetState::new();
+    app.with_trigger = true;
+    let mut rt = Runtime::new(app, view, (390.0, 844.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(!rt.state.sheet.is_open());
+    assert!(!rt.core().keyboard_inset_read(), "closed sheet must not latch keyboard_inset_read");
+    assert!(!rt.core().app_handles_keyboard());
+
+    // Opening on a narrow viewport renders SheetPresentation::Sheet and latches.
+    rt.update(|s, _| drop(s.sheet.open_at(SheetDetent::Medium)));
+    settle(&mut rt);
+    assert!(rt.core().keyboard_inset_read(), "open mobile sheet must latch keyboard_inset_read");
+    assert!(rt.core().app_handles_keyboard());
+
+    // Closing releases the latch on the next commit.
+    rt.update(|s, _| drop(s.sheet.close()));
+    settle(&mut rt);
+    assert!(!rt.core().keyboard_inset_read(), "closing sheet must release keyboard_inset_read");
+    assert!(!rt.core().app_handles_keyboard());
+
+    // Open desktop Dialog presentation does not read keyboard_inset.
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    rt.update(|s, _| {
+        s.desktop = SheetDesktopPresentation::Dialog;
+        drop(s.sheet.open_at(SheetDetent::Medium));
+    });
+    settle(&mut rt);
+    assert!(!rt.core().keyboard_inset_read(), "open desktop dialog must not latch keyboard_inset_read");
+    assert!(!rt.core().app_handles_keyboard());
+
+    // Open desktop Popover presentation does not read keyboard_inset either.
+    rt.update(|s, _| s.desktop = SheetDesktopPresentation::Popover);
+    settle(&mut rt);
+    assert!(!rt.core().keyboard_inset_read(), "open desktop popover must not latch keyboard_inset_read");
+
+    // Narrowing back to Sheet presentation while open latches again.
+    rt.set_viewport((390.0, 844.0), 1.0);
+    settle(&mut rt);
+    assert!(rt.core().keyboard_inset_read());
+    assert!(rt.core().app_handles_keyboard());
 }

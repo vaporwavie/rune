@@ -53,6 +53,13 @@ impl Layers {
                     }
                     edges = [edges[0] - dl, edges[1] - dt, edges[2] + dr, edges[3] + db];
                 }
+                if (k != start || include_self_blur) && layer.render_effect.is_some() {
+                    let [rl, rt, rr, rb] = layer.render_effect_reach;
+                    if !rl.is_finite() || !rt.is_finite() || !rr.is_finite() || !rb.is_finite() {
+                        return None;
+                    }
+                    edges = [edges[0] - rl, edges[1] - rt, edges[2] + rr, edges[3] + rb];
+                }
                 if let Some(lt) = layer.turn {
                     if !lt.is_finite() {
                         return None;
@@ -122,6 +129,8 @@ impl Layers {
                     l.motion_blur.and_then(|m| pending.motion_blurs.get(m)).map_or(0, |d| (d.state_hash >> 32) as u32),
                     l.drop_shadow.and_then(|d| pending.drop_shadows.get(d)).map_or(0, |d| d.state_hash as u32),
                     l.drop_shadow.and_then(|d| pending.drop_shadows.get(d)).map_or(0, |d| (d.state_hash >> 32) as u32),
+                    l.render_effect.and_then(|d| pending.render_effects.get(d)).map_or(0, |d| d.state_hash as u32),
+                    l.render_effect.and_then(|d| pending.render_effects.get(d)).map_or(0, |d| (d.state_hash >> 32) as u32),
                     l.scroll_fade_blur.and_then(|s| pending.scroll_fade_blurs.get(s)).map_or(0, |d| d.state_hash as u32),
                     l.scroll_fade_blur.and_then(|s| pending.scroll_fade_blurs.get(s)).map_or(0, |d| (d.state_hash >> 32) as u32),
                     u32::from(l.fade_stops.is_some()),
@@ -199,6 +208,7 @@ impl Layers {
                         || p.shader.is_some()
                         || p.motion_blur.is_some()
                         || p.drop_shadow.is_some()
+                        || p.render_effect.is_some()
                         || p.scroll_fade_blur.is_some()))
             {
                 return true;
@@ -223,12 +233,18 @@ impl Layers {
             || l.fade_stops.is_some()
             || l.motion_blur.is_some()
             || l.drop_shadow.is_some()
+            || l.render_effect.is_some()
+            || !l.filter.is_linear()
+            || l.mips
             || is_sfb;
         if !has_any {
             return Some((0, 0));
         }
         let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+        if !l.filter.is_linear() || l.mips {
+            mix_words(&mut h1, &mut h2, &[7, u32::from(l.filter.as_u8()), u32::from(l.mips)]);
+        }
         if let Some(shader_idx) = l.shader {
             let draw = pending.shaders.get(shader_idx)?;
             if !draw.logical_size.iter().all(|v| v.is_finite())
@@ -331,6 +347,24 @@ impl Layers {
             ];
             mix_words(&mut h1, &mut h2, &words);
         }
+        if let Some(re_idx) = l.render_effect {
+            let draw = pending.render_effects.get(re_idx)?;
+            if !l.render_effect_reach.iter().all(|v| v.is_finite())
+                || !draw.box_rect.iter().all(|v| v.is_finite())
+            {
+                return None;
+            }
+            let br = f32x4_bits(draw.box_rect);
+            let reach = f32x4_bits(l.render_effect_reach);
+            let words = [
+                9,
+                draw.state_hash as u32,
+                (draw.state_hash >> 32) as u32,
+                br[0], br[1], br[2], br[3],
+                reach[0], reach[1], reach[2], reach[3],
+            ];
+            mix_words(&mut h1, &mut h2, &words);
+        }
         if let Some(ds_idx) = l.drop_shadow {
             let draw = pending.drop_shadows.get(ds_idx)?;
             if !l.drop_shadow_reach.iter().all(|v| v.is_finite())
@@ -383,10 +417,11 @@ impl Layers {
     }
 
     /// Snapshots active non-in-place layers (turned, `free`, blurred, element-shaded, masked,
-    /// motion-blurred, drop-shadowed, scroll-fade-blurred, or per-layer `fade_stops`) after
-    /// `prepare_layers` settles dispositions so GPU partial damage can allow disjoint dirty rects
-    /// and covered self-contained/pointwise updates while failing closed on any unsafe overlap,
-    /// pending compile, or non-finite geometry.
+    /// motion-blurred, drop-shadowed, scroll-fade-blurred, per-layer `fade_stops`, or tiled
+    /// `Disposition::Tiled` backing) after `prepare_layers` settles dispositions so GPU partial
+    /// damage allows disjoint dirty rects and covered self-contained/pointwise updates while
+    /// requiring full-rect coverage on `Tiled <-> Inline` backing transitions (preventing mixed
+    /// LCD inline vs. grayscale offscreen rasterization) and failing closed on unsafe overlaps.
     pub(crate) fn record_hazards(
         &self,
         hazards: &mut crate::hash_bits::LayerHazards,
@@ -413,25 +448,25 @@ impl Layers {
                 Some(
                     d @ (Disposition::Render { .. }
                     | Disposition::Cached { .. }
+                    | Disposition::Tiled { .. }
                     | Disposition::ScrollFadeBlur { .. }
                     | Disposition::BlurAtlas { .. }),
                 ) => d,
-                Some(
-                    Disposition::Inline
-                    | Disposition::InlineCutout(_)
-                    | Disposition::Skip
-                    | Disposition::Tiled { .. },
-                )
+                Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip)
                 | None => continue,
             };
+            let is_tiled = matches!(disp, Disposition::Tiled { .. });
             let is_sfb = matches!(disp, Disposition::ScrollFadeBlur { .. });
             let has_effect = is_sfb
                 || l.shader.is_some()
                 || l.mask.is_some()
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
-                || l.fade_stops.is_some();
-            if !has_effect && l.turn.is_none() && !l.free && l.blur == 0.0 {
+                || l.render_effect.is_some()
+                || l.fade_stops.is_some()
+                || !l.filter.is_linear()
+                || l.mips;
+            if !is_tiled && !has_effect && l.turn.is_none() && !l.free && l.blur == 0.0 {
                 continue;
             }
             let Some(effect_sig) = self.layer_effect_sig(pending, page_bindings, image_content_gen, i, l, is_sfb) else {
@@ -501,10 +536,18 @@ impl Layers {
                         content_size: [f32_bits(t.content_size[0]), f32_bits(t.content_size[1])],
                     }
                 }
-                Disposition::Inline
-                | Disposition::InlineCutout(_)
-                | Disposition::Skip
-                | Disposition::Tiled { .. } => continue,
+                // Dedicated `Tiled` variant keyed by `ActiveTiledLayer::node` so unchanged-envelope
+                // tiled frames stay equal without hashing child instances, overlapping layers
+                // swapping `Tiled <-> Inline` never alias, and `Tiled` never collides with
+                // `LayerContentSig::Cached` for any `u64` node ID or `Target::identity`.
+                Disposition::Tiled { .. } => {
+                    let Some(t) = self.tiled.get(i) else {
+                        hazards.non_finite = true;
+                        continue;
+                    };
+                    LayerContentSig::Tiled { node: t.node }
+                }
+                Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip => continue,
             };
             let partial_mode = if is_sfb
                 || l.turn.is_some()
@@ -512,6 +555,7 @@ impl Layers {
                 || l.blur > 0.0
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
+                || l.render_effect.is_some()
                 || self.has_non_pointwise_ancestor(l.parent)
             {
                 LayerPartialMode::DisjointOnly
@@ -541,3 +585,7 @@ impl Layers {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "hazards_tests.rs"]
+mod tests;

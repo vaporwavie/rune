@@ -20,7 +20,8 @@ use rune_win32::Win32::{
 use rune_win32::core::{BOOL, BSTR};
 
 use crate::long_text::{
-    Text, Unit, bounding_boxes, drawn_state, is_visual_line_end, long_text, spelling_in_range,
+    Text, Unit, bounding_boxes, drawn_state, highlight_in_range, is_visual_line_end, long_text,
+    spelling_in_range,
 };
 use crate::text::{TextRange as Range, TextRangePropertyValue, WeakPosition};
 use crate::{
@@ -35,7 +36,7 @@ use super::context::Context;
 use super::document_search::{style_id_for_node, style_id_for_range};
 use super::node::com_out_ptr;
 use super::text_move::{
-    State, long_endpoint, position_from_endpoint, runs, set_endpoint_position, set_long_endpoint,
+    State, long_endpoint, position_from_endpoint, runs, set_long_endpoint,
     uia_catch, upgrade_range,
 };
 use super::util::{
@@ -229,8 +230,7 @@ impl PlatformRange {
             let end = text.clamp(end).max(start);
             let (target_node, target_tree) = node.locate();
             let data = data(node, start, end);
-            drop(tree);
-            context.do_action(ActionRequest { action, target_tree, target_node, data });
+            context.submit_action(tree, ActionRequest { action, target_tree, target_node, data });
             Ok(())
         })
     }
@@ -297,11 +297,14 @@ impl PlatformRange {
             let context = self.upgrade_context()?;
             if context.is_placeholder.load(Ordering::SeqCst) { return Err(element_not_enabled()); }
             let tree = context.read_tree();
-            let range = self.upgrade_for_read(&tree)?;
+            let (range, healed) = {
+                let st = self.read_state();
+                super::text_move::upgrade_range_checked(runs(&st)?, &tree)?
+            };
+            if healed { *self.write_state() = State::Runs(range.downgrade()); }
             if range.node().is_disabled() { return Err(element_not_enabled()); }
             let request = f(range, &tree);
-            drop(tree);
-            context.do_action(request);
+            context.submit_action(tree, request);
             Ok(())
         })
     }
@@ -337,11 +340,11 @@ impl PlatformRange {
                     }
                     UIA_AnnotationTypesAttributeId => {
                         let state = drawn_state(&node, text);
-                        let value = match spelling_in_range(&state.lines, text.len(), start, end) {
-                            None => TextRangePropertyValue::Mixed,
-                            Some(is_err) => TextRangePropertyValue::Single(
-                                is_err.then_some(AnnotationTypes(AnnotationType_SpellingError)),
-                            ),
+                        let err = spelling_in_range(&state.lines, text.len(), start, end);
+                        let hl = highlight_in_range(&state.lines, text.len(), start, end);
+                        let value = match (err, hl) {
+                            (Some(is_err), Some(is_hl)) => TextRangePropertyValue::Single(annotation_types(is_err, is_hl)),
+                            _ => TextRangePropertyValue::Mixed,
                         };
                         Variant::from(value)
                     }
@@ -352,6 +355,10 @@ impl PlatformRange {
         }
         self.read(|range| attribute_value_for_range(&range, id))
     }
+}
+
+fn annotation_types(is_err: bool, is_hl: bool) -> Option<AnnotationTypes> {
+    AnnotationTypes::from_pair(is_err.then_some(AnnotationType_SpellingError), is_hl.then_some(AnnotationType_Highlighted))
 }
 
 pub(super) fn attribute_value_for_range(range: &Range<'_>, id: UIA_TEXTATTRIBUTE_ID) -> ComResult<VARIANT> {
@@ -373,10 +380,10 @@ pub(super) fn attribute_value_for_range(range: &Range<'_>, id: UIA_TEXTATTRIBUTE
                     value.into()
                 }
                 UIA_AnnotationTypesAttributeId => {
-                    let mut found: Option<bool> = None;
+                    let mut found: Option<(bool, bool)> = None;
                     let mixed = range
                         .traverse_text(|node, _| {
-                            let cur = node.data().is_spelling_error();
+                            let cur = (node.data().is_spelling_error(), node.is_marked_text());
                             match found {
                                 Some(prev) if prev != cur => Some(()),
                                 None => { found = Some(cur); None }
@@ -387,12 +394,10 @@ pub(super) fn attribute_value_for_range(range: &Range<'_>, id: UIA_TEXTATTRIBUTE
                     let value = if mixed {
                         TextRangePropertyValue::Mixed
                     } else {
-                        let is_err = found.unwrap_or_else(|| {
-                            range.start().inner_node().data().is_spelling_error()
+                        let (is_err, is_hl) = found.unwrap_or_else(|| {
+                            (range.start().inner_node().data().is_spelling_error(), range.start().inner_node().is_marked_text())
                         });
-                        TextRangePropertyValue::Single(
-                            is_err.then_some(AnnotationTypes(AnnotationType_SpellingError)),
-                        )
+                        TextRangePropertyValue::Single(annotation_types(is_err, is_hl))
                     };
                     Variant::from(value)
                 }
@@ -503,13 +508,12 @@ impl PlatformRange {
         self.with_tree(|tree| {
             let other_range = other.upgrade_for_read(tree)?;
             let mut state = self.write_state();
-            let mut range = upgrade_range(runs(&state)?, tree)?;
+            let range = upgrade_range(runs(&state)?, tree)?;
             if range.node().id() != other_range.node().id() {
                 return Err(invalid_arg());
             }
             let pos = position_from_endpoint(&other_range, other_endpoint)?;
-            set_endpoint_position(&mut range, endpoint, pos)?;
-            *state = State::Runs(range.downgrade());
+            *state = super::embedded::set_run_endpoint_state(tree, range, endpoint, pos)?;
             Ok(())
         })
     }
@@ -635,7 +639,12 @@ unsafe fn range_void(this: *mut c_void, f: impl FnOnce(&PlatformRange) -> ComRes
 
 unsafe extern "system" fn range_clone(this: *mut c_void, ret_val: *mut *mut c_void) -> HResult {
     // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
-    unsafe { range_out(this, ret_val, ptr::null_mut(), |me| Ok(me.clone().into_com().into_raw())) }
+    unsafe {
+        range_out(this, ret_val, ptr::null_mut(), |me| {
+            me.upgrade_context().ok();
+            Ok(me.clone().into_com().into_raw())
+        })
+    }
 }
 
 unsafe extern "system" fn range_compare(this: *mut c_void, other: *mut c_void, ret_val: *mut BOOL) -> HResult {

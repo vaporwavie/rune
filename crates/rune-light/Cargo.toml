@@ -7,6 +7,19 @@ description = "Real-time lighting for Rune UIs: SDF soft shadows, bevel normals,
 autotests = false
 
 [features]
+default = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"]
+# Windows: interoperate with Rune's direct native DX12 backend and embed `light_dx12.dxbc`.
+dx12-backend = ["rune-gpu/dx12-backend"]
+# macOS and iOS: interoperate with Rune's native Metal backend.
+metal-backend = ["rune-gpu/metal-backend"]
+# Runtime WGSL shader compiler support on direct native backends. Off (`default-features = false`),
+# lean direct-backend builds emit pre-hashed `"b3:<64-hex>"` sentinels resolved from the precompiled
+# shader archives (`light_native*.metallib`, `light_dx12.dxbc`, `light_vulkan.spv`).
+wgsl-compiler = ["rune-gpu/wgsl-compiler"]
+# macOS and iOS: runtime WGSL->MSL translation on Rune's native Metal backend (preserves
+# `RUNE_DISABLE_METALLIB=1` and MSL < 3.0 fallback). Off (with `metal-backend` on), Apple builds
+# emit pre-hashed `"b3:<64-hex>"` sentinels resolved from `light_native*.metallib`.
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
 # Live GPU resource counters (`Device::get_internal_counters`) for the bind-group test and `frame_bench`.
 test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 
@@ -21,7 +34,7 @@ rune = { workspace = true, default-features = true }
 rune-fx = { workspace = true }
 rune-gpu = { workspace = true, features = ["test-shader-archives"] }
 rune-core = { workspace = true }
-rune-wgsl = { workspace = true }
+rune-wgsl = { workspace = true, features = ["hlsl", "msl", "spv"] }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rune-window = { workspace = true, features = ["macos"] }
 

@@ -3,6 +3,45 @@
 
 use super::*;
 
+const CLICK_THROUGH_FALSE: u8 = 1;
+const CLICK_THROUGH_TRUE: u8 = 2;
+
+/// Desired vs last committed click-through state guarded by a monotonic generation counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct ClickThroughState {
+    generation: u64,
+    committed_gen: u64,
+    desired: u8,
+    committed: u8,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl ClickThroughState {
+    #[doc(hidden)] pub const fn generation(self) -> u64 { self.generation }
+}
+
+const fn encode_click_through_slot(click_through: bool) -> u8 {
+    if click_through { CLICK_THROUGH_TRUE } else { CLICK_THROUGH_FALSE }
+}
+
+const fn decode_click_through_slot(raw: u8) -> Option<bool> {
+    match raw {
+        CLICK_THROUGH_FALSE => Some(false),
+        CLICK_THROUGH_TRUE => Some(true),
+        _ => None,
+    }
+}
+
+/// Resolves an optional macOS `NSWindow.CollectionBehavior` mask for runtime application on an
+/// ordinary window (`None` restores `NSWindowCollectionBehavior::Default`, i.e. `0`).
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)] pub const fn resolve_window_collection_behavior(behavior: Option<usize>) -> usize {
+    match behavior {
+        Some(bits) => crate::window::spec::options::sanitize_collection_behavior(bits),
+        None => 0,
+    }
+}
+
 impl NativeWindow {
     #[doc(hidden)] pub fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
         if self.closed.load(Ordering::Acquire) {
@@ -55,6 +94,235 @@ impl WindowHandle {
         self.send(move |slot| WakeEvent::ExcludeFromCapture(slot, exclude));
         #[cfg(target_arch = "wasm32")]
         let _ = exclude;
+    }
+    /// Sets or clears this window's macOS `NSWindow.collectionBehavior` bit mask at runtime,
+    /// retained across native recreation and overriding
+    /// [`MacWindowOptions::collection_behavior`](crate::MacWindowOptions::collection_behavior).
+    ///
+    /// Passing `Some(bits)` replaces the existing mask (clearing `CanJoinAllSpaces` when both
+    /// `CanJoinAllSpaces` (`1 << 0`) and `MoveToActiveSpace` (`1 << 1`) are set). Passing `None`
+    /// restores `NSWindowCollectionBehavior::Default` (`0`) for ordinary windows, or Rune's
+    /// default panel mask for non-activating panels.
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply before first
+    /// order-in. Ignored when closed and on non-macOS, headless, and web runs.
+    pub fn set_collection_behavior(&self, behavior: Option<usize>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_closed() {
+                return;
+            }
+            *crate::sync::lock_unpoisoned(&self.native.collection_behavior) = Some(behavior);
+            self.send(move |slot| WakeEvent::CollectionBehavior(slot, behavior));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = behavior;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)] pub fn collection_behavior_override(&self) -> Option<Option<usize>> {
+        *crate::sync::lock_unpoisoned(&self.native.collection_behavior)
+    }
+    fn read_click_through_state(&self) -> ClickThroughState {
+        *crate::sync::lock_unpoisoned(&self.native.click_through_state)
+    }
+    #[doc(hidden)] pub fn record_click_through_pending(&self, click_through: bool) -> ClickThroughState {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        st.generation = st.generation.wrapping_add(1);
+        st.desired = encode_click_through_slot(click_through);
+        self.native.click_through.store(click_through, Ordering::Release);
+        *st
+    }
+    fn record_click_through_committed(&self, click_through: bool) {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        let slot = encode_click_through_slot(click_through);
+        st.generation = st.generation.wrapping_add(1);
+        st.committed_gen = st.generation;
+        st.desired = slot;
+        st.committed = slot;
+        self.native.click_through.store(click_through, Ordering::Release);
+    }
+    fn commit_click_through(&self, expected_gen: u64, click_through: bool) -> Option<ClickThroughState> {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        if expected_gen >= st.committed_gen {
+            st.committed = encode_click_through_slot(click_through);
+            st.committed_gen = expected_gen;
+        }
+        if st.generation == expected_gen {
+            self.native.click_through.store(click_through, Ordering::Release);
+            None
+        } else {
+            Some(*st)
+        }
+    }
+    #[doc(hidden)] pub fn fail_click_through(&self, expected_gen: u64) -> Option<ClickThroughState> {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        if st.generation != expected_gen {
+            return Some(*st);
+        }
+        if st.desired != st.committed {
+            st.desired = st.committed;
+            st.generation = st.generation.wrapping_add(1);
+        }
+        self.native.click_through.store(
+            decode_click_through_slot(st.committed).unwrap_or(false),
+            Ordering::Release,
+        );
+        None
+    }
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn mark_click_through_committed(&self, click_through: bool) {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        st.committed = encode_click_through_slot(click_through);
+        st.committed_gen = st.generation;
+    }
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn seed_click_through(&self, default: bool) -> bool {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        if let Some(existing) = decode_click_through_slot(st.desired) {
+            return existing;
+        }
+        let slot = encode_click_through_slot(default);
+        st.generation = st.generation.wrapping_add(1);
+        st.committed_gen = st.generation;
+        st.desired = slot;
+        st.committed = slot;
+        self.native.click_through.store(default, Ordering::Release);
+        default
+    }
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn resolve_click_through(&self, fallback: bool) -> bool {
+        decode_click_through_slot(self.read_click_through_state().desired).unwrap_or(fallback)
+    }
+    fn converge_click_through_with(
+        &self,
+        mut st: ClickThroughState,
+        fallback: bool,
+        mut apply: impl FnMut(bool) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        loop {
+            let target = decode_click_through_slot(st.desired).unwrap_or(fallback);
+            match apply(target) {
+                Ok(()) => match self.commit_click_through(st.generation, target) {
+                    None => return Ok(target),
+                    Some(latest) => st = latest,
+                },
+                Err(err) => match self.fail_click_through(st.generation) {
+                    None => return Err(err),
+                    Some(latest) => st = latest,
+                },
+            }
+        }
+    }
+    /// Publishes `click_through` before invoking `apply` (without holding a lock across `apply`),
+    /// converges onto any newer generation written in flight, and on a stable-generation failure
+    /// restores the last committed state (never an uncommitted concurrent write) and returns `Err`.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn apply_click_through_with(
+        &self,
+        click_through: bool,
+        apply: impl FnMut(bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let initial = self.record_click_through_pending(click_through);
+        self.converge_click_through_with(initial, click_through, apply).map(|_| ())
+    }
+    /// Applies the latest recorded click-through state (or `fallback` when unset), retrying until
+    /// the generation stops advancing so a stale wake cannot overwrite a concurrent setter.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn sync_click_through_with(
+        &self,
+        fallback: bool,
+        apply: impl FnMut(bool) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        self.converge_click_through_with(self.read_click_through_state(), fallback, apply)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn apply_cursor_hittest(&self, window: &Window, click_through: bool) -> Result<(), String> {
+        let hittest = appearance::accepts_pointer_hittest_for(
+            click_through,
+            self.native.concealed.load(Ordering::Acquire),
+            self.opacity(),
+        );
+        window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
+        self.reapply_win32_styles(window);
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[doc(hidden)] pub fn apply_click_through_to_window(&self, window: &Window, click_through: bool) -> Result<(), String> {
+        self.apply_click_through_with(click_through, |target| self.apply_cursor_hittest(window, target))
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub fn sync_click_through_to_window(&self, window: &Window, fallback: bool) -> Result<bool, String> {
+        self.sync_click_through_with(fallback, |target| self.apply_cursor_hittest(window, target))
+    }
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn should_queue_click_through_off_thread(&self) -> bool {
+        *crate::sync::lock_unpoisoned(&self.native.owner_thread) != Some(std::thread::current().id())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[doc(hidden)] pub fn queue_click_through_with(&self, click_through: bool, dispatch: impl FnOnce() -> bool) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("window is closed".into());
+        }
+        let st = self.record_click_through_pending(click_through);
+        if dispatch() {
+            Ok(())
+        } else {
+            let _superseded = self.fail_click_through(st.generation);
+            Err("window is closed".into())
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn queue_click_through(&self, click_through: bool) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.queue_click_through_with(click_through, || self.try_send(move |slot| WakeEvent::ClickThrough(slot, click_through))) }
+        #[cfg(target_arch = "wasm32")]
+        { self.queue_click_through_with(click_through, || true) }
+    }
+    /// Disables (`true`) or enables (`false`) pointer hit-testing for this window, retained across
+    /// native recreation.
+    ///
+    /// Applies synchronously when the native window is already attached (on Windows, calls from
+    /// outside the owning event-loop thread publish the latest state and queue a wake so an older
+    /// posted update cannot overtake a newer inline UI-thread call). Before native creation (or
+    /// while temporarily hidden/released under `keep_running`), records the latest requested state
+    /// and queues application so it takes effect before initial order-in on macOS and once the
+    /// host runs. Returns `Err("window is closed")` after the handle permanently closes (and on
+    /// unsupported mobile winit paths).
+    pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("window is closed".into());
+        }
+        if self.native.non_winit.load(Ordering::Acquire) {
+            self.record_click_through_committed(click_through);
+            return Ok(());
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = click_through;
+            Err("window is closed".into())
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            if let Ok(window) = self.window() {
+                #[cfg(target_os = "windows")]
+                if self.should_queue_click_through_off_thread() {
+                    return self.queue_click_through(click_through);
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let res = self.apply_click_through_to_window(&window, click_through);
+                    if res.is_ok() && self.native.panel.load(Ordering::Acquire) {
+                        let _sent = self.try_send(move |slot| WakeEvent::ClickThrough(slot, click_through));
+                    }
+                    return res;
+                }
+                #[cfg(not(target_os = "macos"))]
+                return self.apply_click_through_to_window(&window, click_through);
+            }
+            self.queue_click_through(click_through)
+        }
     }
     /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
     /// shown, retained across native window recreation and overriding any creation-time
@@ -126,6 +394,23 @@ impl WindowHandle {
     pub fn place(&self, display: crate::DisplayTarget, placement: crate::OverlayPlacement) {
         let place = crate::windows::PlaceRequest::new(display, placement);
         self.send(move |slot| WakeEvent::Place(slot, Box::new(place)));
+    }
+    /// Enters (`true`) or exits (`false`) borderless full screen on the window's current display.
+    /// Retained across native window recreation. Adopted macOS panels ignore it.
+    pub fn set_full_screen(&self, full_screen: bool) {
+        let target = if full_screen {
+            crate::window::wake::FullScreenTarget::Enter(None)
+        } else {
+            crate::window::wake::FullScreenTarget::Exit
+        };
+        self.send(move |slot| WakeEvent::FullScreen(slot, target));
+    }
+    /// Enters borderless full screen on `display`. If `display` is disconnected or unknown when
+    /// applied, falls back to the primary or compositor-chosen display (matching
+    /// [`DisplayTarget`](crate::DisplayTarget)). Retained across native window recreation.
+    pub fn set_full_screen_on(&self, display: crate::DisplayTarget) {
+        let target = crate::window::wake::FullScreenTarget::Enter(Some(Box::new(display)));
+        self.send(move |slot| WakeEvent::FullScreen(slot, target));
     }
     /// Sets which edge or corner of this window stays fixed when Rune resizes it
     /// ([`App::resize_anchor`](crate::App::resize_anchor),
@@ -207,23 +492,45 @@ impl WindowHandle {
     /// Show/recreate, or hide while keeping state. A launcher takes keys and reveals cached
     /// pixels; an ordinary window shows without requesting focus.
     pub fn set_visible(&self, visible: bool) {
+        self.record_queued_visibility(visible);
         let request = if visible { WindowRequest::Show } else { WindowRequest::Hide };
         self.send(move |slot| WakeEvent::Window(slot, request));
     }
     pub fn show(&self) { self.set_visible(true); }
     pub fn hide(&self) { self.set_visible(false); }
+    /// Releases the initial presentation hold configured by
+    /// [`WindowOptions::defer_first_present`](crate::WindowOptions::defer_first_present),
+    /// revealing the window and scheduling a redraw with the latest application state.
+    ///
+    /// Safe to call from any thread, before the event loop starts, or from `on_created`.
+    /// No-op when no hold is active, the window was already released or hidden, or on platforms
+    /// without deferred first presentation (web, iOS, Android).
+    pub fn release_first_present(&self) { self.send(WakeEvent::ReleaseFirstPresent); }
     /// [`hide`](Self::hide), with the native window off the screen before this returns, so a
     /// screen grab made next in the same handler doesn't see it. Call it on the UI thread.
     ///
     /// On Windows the window hides with DWM's fade turned off (`DWMWA_TRANSITIONS_FORCEDISABLED`
     /// around `ShowWindow(SW_HIDE)`) and this returns after `DwmFlush`, once DWM has composed a
-    /// frame without it; it blocks for up to one refresh. Elsewhere it is [`hide`](Self::hide).
-    /// Either way the window's host still takes the hide on its next turn (keys released, frames
-    /// stopped), as with [`hide`](Self::hide).
+    /// frame without it; it blocks for up to one refresh. On macOS (when called on the UI thread)
+    /// the window (or its adopting `NSPanel`) detaches from any AppKit parent window and calls
+    /// `orderOut:` before returning. Elsewhere (or off the UI thread on macOS) it is
+    /// [`hide`](Self::hide). Either way the window's host still takes the hide on its next turn
+    /// (keys released, frames stopped), as with [`hide`](Self::hide), and earlier queued
+    /// [`show`](Self::show) calls are fenced so they cannot re-show it.
     pub fn hide_now(&self) {
         #[cfg(target_os = "windows")]
-        if let Ok(window) = self.window() { crate::platform::win32::hide_now(&window); }
-        self.hide();
+        let synced = self.window().ok().is_some_and(|window| crate::platform::win32::hide_now(&window));
+        #[cfg(target_os = "macos")]
+        let synced = crate::platform::macos::is_main_thread()
+            && self.window().ok().is_some_and(|window| crate::platform::macos::transient::hide_now(&window));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let synced = false;
+        if synced {
+            self.record_sync_hide();
+            self.send(|slot| WakeEvent::Window(slot, WindowRequest::Hide));
+        } else {
+            self.hide();
+        }
     }
     /// Focus/activate an already-visible window, restoring it if minimized.
     /// On Wayland this requests attention; use [`activate`](Self::activate) for compositor-authorized focus.
@@ -232,12 +539,16 @@ impl WindowHandle {
     /// A default close destroys its host; use App::keep_running to reopen.
     /// Windows added with `App::window` always reopen. Requests made before the loop runs
     /// apply once the window's host starts.
-    pub fn open(&self) { self.send(|slot| WakeEvent::Window(slot, WindowRequest::Open(None))); }
+    pub fn open(&self) {
+        self.record_queued_open();
+        self.send(|slot| WakeEvent::Window(slot, WindowRequest::Open(None)));
+    }
     /// Show, restore and focus the window with an activation token another process forwarded
     /// (`XDG_ACTIVATION_TOKEN` on Wayland, `DESKTOP_STARTUP_ID` on X11), so the compositor
     /// lets it take focus (see [`AppHandle::activate`](crate::AppHandle::activate)).
     /// An empty token or a platform without activation tokens behaves like [`open`](Self::open).
     pub fn activate(&self, token: impl Into<String>) {
+        self.record_queued_open();
         let token = Some(token.into()).filter(|t| !t.is_empty());
         self.send(move |slot| WakeEvent::Window(slot, WindowRequest::Open(token)));
     }
@@ -292,6 +603,92 @@ impl WindowHandle {
             let window = self.window()?;
             let handle = window.display_handle().map_err(|e| e.to_string())?;
             Ok(f(handle))
+        }
+    }
+}
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+thread_local! {
+    static BOUND_CAPTURE: RefCell<Option<Vec<(BoundSink, usize, WakeEvent)>>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn should_capture_bound(event: &WakeEvent) -> bool {
+    matches!(
+        event,
+        WakeEvent::Window(_, _)
+            | WakeEvent::Focus(_)
+            | WakeEvent::ReleaseFirstPresent(_)
+            | WakeEvent::Position(_, _)
+            | WakeEvent::LogicalPosition(_, _)
+            | WakeEvent::OuterFrame(_, _, _)
+            | WakeEvent::Place(_, _)
+            | WakeEvent::Frame(_, _)
+    )
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(super) fn send_bound(sink: &BoundSink, slot: usize, event: WakeEvent) -> bool {
+    if should_capture_bound(&event) {
+        let mut pending = Some(event);
+        let captured = BOUND_CAPTURE
+            .try_with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if let Some(queue) = guard.as_mut()
+                    && let Some(ev) = pending.take()
+                {
+                    queue.push((sink.clone(), slot, ev));
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+        if captured {
+            return true;
+        }
+        return pending.is_none_or(|ev| sink.try_send(ev));
+    }
+    sink.try_send(event)
+}
+
+/// Captures `WindowHandle` visibility, focus, and placement requests sent on the current thread
+/// so a synchronous turn (such as `Windows::reopen`) can apply them before inspecting live window
+/// state. Any events not taken via [`Self::take`] are forwarded to their original sinks on drop.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)]
+pub struct BoundRequestCapture {
+    prev: Option<Vec<(BoundSink, usize, WakeEvent)>>,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl BoundRequestCapture {
+    #[doc(hidden)]
+    pub fn start() -> Self {
+        let prev = BOUND_CAPTURE.with(|cell| cell.borrow_mut().replace(Vec::new()));
+        Self { prev }
+    }
+
+    #[doc(hidden)]
+    pub fn take(&self) -> Vec<(BoundSink, usize, WakeEvent)> {
+        BOUND_CAPTURE.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        })
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl Drop for BoundRequestCapture {
+    fn drop(&mut self) {
+        let remaining = BOUND_CAPTURE
+            .try_with(|cell| std::mem::replace(&mut *cell.borrow_mut(), self.prev.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        for (sink, slot, event) in remaining {
+            send_bound(&sink, slot, event);
         }
     }
 }

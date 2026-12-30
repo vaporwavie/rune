@@ -11,6 +11,7 @@ pub use hoist::{
 
 use super::super::variant;
 use super::super::{Instance, Kind, shader_consts, unpack_clip_radii};
+use crate::upload::occlude::all_instance_floats_finite;
 
 /// Most runs a non-Vulkan span is split into (`few_pipeline_runs`), and fewest instances per run.
 pub const MAX_RUNS: usize = 64;
@@ -111,6 +112,10 @@ pub enum RunKind {
     /// `Kind::Triangle` (`variant::PINNED_SLOT_TRIANGLE`): routes to `PinnedTriangle` when built
     /// and the contiguous triangle run reaches [`MIN_TRIANGLE_PINNED_RUN`].
     Triangle,
+    /// Small (`< LARGE_IMAGE_MIN_AREA`) two-colour `Kind::Gradient` (`PINNED_SLOT_GRADIENT`).
+    Gradient,
+    /// Large (`>= LARGE_IMAGE_MIN_AREA`) two-colour `Kind::Gradient`.
+    GradientLarge,
     /// Any other known non-glyph `Kind` (never writes `lcd_cov`): uses single-source `self.pipeline`.
     Other,
     /// Unrecognised / non-integer `params[1]`: conservatively routes to the pass's fallback pipeline.
@@ -130,6 +135,7 @@ pub enum RunPipeline {
     PinnedImage,
     PinnedImageFast,
     PinnedTriangle,
+    PinnedGradient,
     General,
     Lcd,
 }
@@ -210,13 +216,10 @@ fn is_exact_int_coord(v: f32) -> bool {
 /// (`fade == [0; 4]`) — eligible for `rect_fast.wgsl`.
 #[inline]
 pub fn is_fast_rect(inst: &Instance) -> bool {
-    if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] {
+    if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] || !all_instance_floats_finite(inst) {
         return false;
     }
-    if !inst.radii.iter().all(|&r| r.is_finite() && r >= 0.0) {
-        return false;
-    }
-    if !inst.uv.iter().all(|&v| v.is_finite()) {
+    if !inst.radii.iter().all(|&r| r >= 0.0) {
         return false;
     }
     // Reject slanted rects (`uv[2] == 0 && uv[3] < 0`) and per-side borders (`uv != 0 && uv[2] >= 0`).
@@ -224,15 +227,7 @@ pub fn is_fast_rect(inst: &Instance) -> bool {
     if inst.uv != [0.0; 4] && inst.uv[2] >= 0.0 {
         return false;
     }
-    inst.rect.iter().all(|&v| v.is_finite())
-        && inst.rect[2] >= 0.0
-        && inst.rect[3] >= 0.0
-        && inst.fill.iter().all(|&v| v.is_finite())
-        && inst.border.iter().all(|&v| v.is_finite())
-        && inst.params.iter().all(|&v| v.is_finite())
-        && inst.params[0] >= 0.0
-        && inst.params[2] >= 0.0
-        && inst.clip.iter().all(|&v| v.is_finite())
+    inst.rect[2] >= 0.0 && inst.rect[3] >= 0.0 && inst.params[0] >= 0.0 && inst.params[2] >= 0.0
 }
 
 /// Tail check for [`is_opaque_flat_rect`] assuming [`is_fast_rect`] already holds.
@@ -375,16 +370,10 @@ impl RunKind {
                 (false, false) => Self::Image,
             },
             Some(Kind::Triangle) => Self::Triangle,
+            Some(Kind::Gradient) => if is_large_tile(instance) { Self::GradientLarge } else { Self::Gradient },
             Some(
-                Kind::Inset
-                | Kind::Gradient
-                | Kind::Segment
-                | Kind::Layer
-                | Kind::LayerEnd
-                | Kind::Dashed
-                | Kind::Radial
-                | Kind::Effect
-                | Kind::BackdropBlur,
+                Kind::Inset | Kind::Segment | Kind::Layer | Kind::LayerEnd
+                | Kind::Dashed | Kind::Radial | Kind::Effect | Kind::BackdropBlur,
             ) => Self::Other,
             None => Self::Unknown,
         }
@@ -436,6 +425,7 @@ impl RunKind {
             },
             Self::Image | Self::ImageLarge => if pinned[variant::PINNED_SLOT_IMAGE] { RunPipeline::PinnedImage } else { RunPipeline::General },
             Self::Triangle => if pinned[variant::PINNED_SLOT_TRIANGLE] { RunPipeline::PinnedTriangle } else { RunPipeline::General },
+            Self::Gradient | Self::GradientLarge => if pinned[variant::PINNED_SLOT_GRADIENT] { RunPipeline::PinnedGradient } else { RunPipeline::General },
             Self::Other => RunPipeline::General,
             Self::Unknown => fallback_pipeline(lcd_pass),
         }
@@ -449,13 +439,10 @@ impl RunKind {
         match self {
             Self::FastImageLarge => pinned[variant::PINNED_SLOT_IMAGE_FAST] || pinned[variant::PINNED_SLOT_IMAGE],
             Self::ImageLarge => pinned[variant::PINNED_SLOT_IMAGE],
+            Self::GradientLarge => pinned[variant::PINNED_SLOT_GRADIENT],
             Self::RectLarge => count_rects && pinned[variant::PINNED_SLOT_RECT],
             Self::RectFastLarge => count_rects && (pinned[variant::PINNED_SLOT_RECT_FAST] || pinned[variant::PINNED_SLOT_RECT]),
-            Self::RectOpaqueFlatLarge => count_rects && (
-                pinned[variant::PINNED_SLOT_RECT_OPAQUE]
-                    || pinned[variant::PINNED_SLOT_RECT_FAST]
-                    || pinned[variant::PINNED_SLOT_RECT]
-            ),
+            Self::RectOpaqueFlatLarge => count_rects && (pinned[variant::PINNED_SLOT_RECT_OPAQUE] || pinned[variant::PINNED_SLOT_RECT_FAST] || pinned[variant::PINNED_SLOT_RECT]),
             _ => false,
         }
     }
@@ -504,7 +491,7 @@ pub fn pinned_mask(pinned: &[Option<rune_gpu::RenderPipeline>]) -> [bool; varian
 
 #[inline]
 pub fn has_draw_pinned(ready: [bool; variant::PINNED_SLOTS]) -> bool {
-    ready.iter().enumerate().any(|(slot, &on)| on && slot != variant::PINNED_SLOT_LAYER)
+    ready.iter().enumerate().any(|(slot, &on)| on && slot != variant::PINNED_SLOT_LAYER && slot != variant::PINNED_SLOT_LAYER_OPAQUE)
 }
 
 /// Splits `span` into contiguous runs that resolve to the same [`RunPipeline`], preserving exact
@@ -627,7 +614,7 @@ pub fn few_pipeline_runs(
             let has_image_pinned =
                 pinned[variant::PINNED_SLOT_IMAGE] || pinned[variant::PINNED_SLOT_IMAGE_FAST];
             let has_atlas_glyph = pinned[variant::PINNED_SLOT_GLYPH_ATLAS];
-            let large_tiles = if has_image_pinned || has_atlas_glyph {
+            let large_tiles = if has_image_pinned || has_atlas_glyph || pinned[variant::PINNED_SLOT_GRADIENT] {
                 kinds[start..end]
                     .iter()
                     .filter(|k| k.is_large_pinned_tile(pinned, has_atlas_glyph))
@@ -710,8 +697,8 @@ fn try_collect_hybrid_runs(
             (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedRectOpaque) => true,
             (
                 HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy,
-                RunPipeline::PinnedRect | RunPipeline::PinnedRectFast,
-            ) => slice.iter().any(|k| k.is_large_rect()),
+                RunPipeline::PinnedRect | RunPipeline::PinnedRectFast | RunPipeline::PinnedGradient,
+            ) => slice.iter().any(|k| k.is_large_rect() || *k == RunKind::GradientLarge),
             (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedShadow) => true,
             (HybridTier::Full, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= glyph_min,
             (HybridTier::LongGlyphs, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= MIN_RUN,
@@ -748,6 +735,22 @@ pub fn emit_span_draws(
     mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
 ) -> bool {
     if span.is_empty() { return false; }
+    if force_split && lcd_pass {
+        let ready = pinned.filter(|&r| has_draw_pinned(r)).unwrap_or([false; variant::PINNED_SLOTS]);
+        let bucket = |i: usize| match kinds.get(i) { Some(RunKind::LcdGlyph) => 0u8, Some(RunKind::LcdOutlineGlyph) => 1, _ => 2 };
+        for (run, slot) in pipeline_runs(kinds, span, ready, true) {
+            if slot != RunPipeline::Lcd { emit(run, slot); continue; }
+            let (mut at, end) = (run.start as usize, run.end as usize);
+            while at < end {
+                let b = bucket(at);
+                let mut cur = at + 1;
+                while cur < end && bucket(cur) == b { cur += 1; }
+                emit(at as u32..cur as u32, RunPipeline::Lcd);
+                at = cur;
+            }
+        }
+        return true;
+    }
     let Some(ready) = pinned.filter(|&r| has_draw_pinned(r)) else {
         let fallback = span_fallback(kinds, span.clone(), lcd_pass);
         emit(span, fallback);

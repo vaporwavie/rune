@@ -6,8 +6,9 @@ import { createServer } from 'node:http';
 import { resolve, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
-import { inputSmoke } from './web-input-smoke.mjs';
-import { clockSmoke } from './web-clock-smoke.mjs';
+import { inputSmoke, RUNE_CANVAS_SELECTOR } from './web-input-smoke.mjs';
+import { clockSmoke, cpuClickClockSmoke } from './web-clock-smoke.mjs';
+import { SPLIT_SYNC_LOADS_GLOBAL, assertNoSyncLoads } from './web-chunk-loader.mjs';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const CHANNELS_BY_COLOR_TYPE = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
@@ -176,11 +177,27 @@ export function assertRenderedPng(png, label = 'screenshot') {
     );
 }
 
+/**
+ * Reads `window.__runeSplitSyncLoads()` from a Playwright `page` and fails if any synchronous
+ * early-call chunk load exceeded `options.maxSyncLoads` (default `0`).
+ */
+export async function checkPageSyncLoads(page, options = {}) {
+    const records = await page.evaluate((globalName) => {
+        const fn = window[globalName];
+        return typeof fn === 'function' ? fn() : [];
+    }, SPLIT_SYNC_LOADS_GLOBAL);
+    assertNoSyncLoads(records, options);
+    return records;
+}
+
 async function main() {
     const { chromium, webkit } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
     const engine = process.env.WEB_ENGINE || 'chromium';
-    const root = resolve(process.argv[2] || 'target/web');
-    const output = resolve(process.argv[3] || 'target/web-proof');
+    const rawArgs = process.argv.slice(2);
+    const noSyncLoads = rawArgs.includes('--no-sync-loads') || process.env.WEB_NO_SYNC_LOADS === '1';
+    const positional = rawArgs.filter((arg) => arg !== '--no-sync-loads');
+    const root = resolve(positional[0] || 'target/web');
+    const output = resolve(positional[1] || 'target/web-proof');
     await mkdir(output, { recursive: true });
     const server = createServer(async (request, response) => {
         const path = resolve(root, '.' + new URL(request.url, 'http://localhost').pathname.replace(/\/$/, '/index.html'));
@@ -228,8 +245,9 @@ async function main() {
         } else {
         if (!process.env.WEB_INPUT_ONLY) {
         await page.waitForFunction(() => window.__proof?.submits > 0, { timeout: 30000 });
+        if (noSyncLoads) await checkPageSyncLoads(page, { label: 'web-smoke startup' });
         await page.waitForTimeout(1000); // Let the initial appearance finish before measuring idle.
-        assert.deepEqual(await page.locator('canvas').evaluate(c => [c.width, c.height]), [1170, 2280]);
+        assert.deepEqual(await page.locator(RUNE_CANVAS_SELECTOR).evaluate(c => [c.width, c.height]), [1170, 2280]);
         const beforeIdle = await page.evaluate(() => window.__proof.submits);
         const beforeIdleRaf = await page.evaluate(() => window.__proof.rafs);
         await page.waitForTimeout(600);
@@ -240,7 +258,7 @@ async function main() {
         const cdp = engine === 'chromium' ? await context.newCDPSession(page) : null;
         const touch = async (type, y) => cdp ? cdp.send('Input.dispatchTouchEvent', {
             type, touchPoints: type === 'touchEnd' ? [] : [{ x: 180, y }],
-        }) : page.locator('canvas').dispatchEvent(({ touchStart: 'pointerdown', touchMove: 'pointermove', touchEnd: 'pointerup' })[type],
+        }) : page.locator(RUNE_CANVAS_SELECTOR).dispatchEvent(({ touchStart: 'pointerdown', touchMove: 'pointermove', touchEnd: 'pointerup' })[type],
             { pointerType: 'touch', pointerId: 1, isPrimary: true, clientX: 180, clientY: y, buttons: type === 'touchEnd' ? 0 : 1 });
         await touch('touchStart', 180);
         for (let i = 1; i <= 10; i++) {
@@ -303,7 +321,7 @@ async function main() {
         await linked.close();
         await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
         await page.setViewportSize({ width: 430, height: 540 });
-        await page.waitForFunction(() => document.querySelector('canvas')?.height === 1620);
+        await page.waitForFunction(selector => document.querySelector(selector)?.height === 1620, RUNE_CANVAS_SELECTOR);
         await page.waitForTimeout(400);
         const lightShot = await page.screenshot({ path: `${output}/web-light-keyboard-size.png` });
         assertRenderedPng(lightShot, 'web-light-keyboard-size.png');
@@ -321,9 +339,9 @@ async function main() {
         await page.waitForFunction(() => window.__imageProof?.jpeg && window.__imageProof?.png);
         assert.deepEqual(await page.evaluate(() => window.__imageProof), { jpeg: { width: 12, height: 6 }, png: { width: 12, height: 6 } });
         // The cursor over them is the PNG at 2x, which the browser decodes and sizes in points.
-        const cursor = () => page.evaluate(() => getComputedStyle(document.querySelector('canvas')).cursor);
+        const cursor = () => page.evaluate(selector => getComputedStyle(document.querySelector(selector)).cursor, RUNE_CANVAS_SELECTOR);
         await page.mouse.move(76, 114);
-        await page.waitForFunction(() => getComputedStyle(document.querySelector('canvas')).cursor.includes('image-set('));
+        await page.waitForFunction(selector => getComputedStyle(document.querySelector(selector)).cursor.includes('image-set('), RUNE_CANVAS_SELECTOR);
         const css = await cursor();
         assert.match(css, /image-set\(url\("blob:[^"]+"\) 2(x|dppx)\) 1 2, auto$/, css);
         const size = await page.evaluate(async (url) => {
@@ -334,7 +352,7 @@ async function main() {
         }, css.match(/blob:[^"]+/)[0]);
         assert.deepEqual(size, [12, 6]);
         await page.mouse.move(300, 700);
-        await page.waitForFunction(() => getComputedStyle(document.querySelector('canvas')).cursor === 'auto');
+        await page.waitForFunction(selector => getComputedStyle(document.querySelector(selector)).cursor === 'auto', RUNE_CANVAS_SELECTOR);
         // Inter's full faces load from beside app.js once the first frame is up.
         await page.waitForFunction(() => performance.getEntriesByType('resource').filter(e => /\/Inter-\w+\.ttf$/.test(e.name) && e.responseEnd > 0).length === 3);
         assert.deepEqual(await page.evaluate(() => performance.getEntriesByType('resource')
@@ -342,7 +360,7 @@ async function main() {
         console.log(JSON.stringify({ ok: true, checks: ['image bytes', 'image cursor', 'full Inter faces'] }));
         assert.deepEqual(await page.evaluate(() => window.__proof.gpuErrors), []);
         assert.deepEqual(errors.filter(e => !e.includes('404')), []);
-        if (engine === 'chromium') { await clockSmoke(browser, url); console.log(JSON.stringify({ ok: true, checks: ['page clock'] })); }
+        if (engine === 'chromium') { await clockSmoke(browser, url); await cpuClickClockSmoke(browser, url); console.log(JSON.stringify({ ok: true, checks: ['page clock', 'cpu click page clock'] })); }
         }
     } finally {
         await browser.close();

@@ -8,6 +8,15 @@ description = "First-party windowing foundation for Rune: DPI geometry, cursors,
 [features]
 default = []
 macos = []
+# macOS: opt-in non-public AppKit/CoreGraphics APIs and `HIServices.framework` cursor assets
+# (private `NSCursor` resize/help/zoom/busy selectors, `HIServices` cursor PDFs,
+# `CGSMainConnectionID` / `CGSSetWindowBackgroundBlurRadius` for `Window::set_blur`, and
+# `-[NSView _wantsKeyDownForEvent:]`). Private API: App Store review may reject an app built
+# with it. Off by default: none of those symbol names or resource paths are compiled in;
+# `cursor_from_icon` uses public `NSCursor` APIs (including macOS 15+
+# `frameResizeCursorFromPosition:inDirections:` with public fallbacks on older macOS),
+# `Window::set_blur` is a no-op, and keyboard events arrive via public `NSResponder`.
+apple-private-apis = []
 windows = ["dep:rune-win32"]
 # Full Wayland backend: 8 core desktop protocols plus 6 extended protocols
 # (`xdg-toplevel-icon-v1`, `text-input-unstable-v3`, `pointer-warp-v1`,
@@ -30,7 +39,7 @@ rune-alloc = { workspace = true }
 rune-core = { workspace = true }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 rune-unix = { workspace = true, optional = true }
 rune-wayland = { workspace = true, optional = true }
 rune-x11 = { workspace = true, optional = true }

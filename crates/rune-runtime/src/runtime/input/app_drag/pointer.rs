@@ -22,7 +22,7 @@ impl RuntimeCore {
             if let AppDragEffect::Finish { id, source_path, outcome } = effect {
                 super::global::clear_global_if_owner(self.pointer.app_drag.window_id, id);
                 self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                    path: String::from(source_path),
+                    path: source_path,
                     outcome,
                 })));
             }
@@ -54,7 +54,7 @@ impl RuntimeCore {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
-        let Some(spec) = self.tree.nodes[i].handlers.app_drag.as_deref().cloned() else {
+        let Some(spec) = self.tree.node(i).handlers.app_drag.as_deref().cloned() else {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
@@ -81,7 +81,7 @@ impl RuntimeCore {
         for effect in effects {
             if let AppDragEffect::NotifyStart { source_path, payload } = effect {
                 self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::Start {
-                    path: String::from(source_path),
+                    path: source_path,
                     payload,
                 })));
             }
@@ -152,7 +152,7 @@ impl RuntimeCore {
                             outside,
                             screen,
                             source_window: self.pointer.app_drag.window_id,
-                            source_path: String::from(source_path),
+                            source_path,
                         })));
                     }
                 }
@@ -167,7 +167,7 @@ impl RuntimeCore {
                 outside,
                 screen,
                 source_window: active.source_window,
-                source_path: active.source_path,
+                source_path: NodePath::from(active.source_path),
             })));
             return true;
         }
@@ -197,7 +197,7 @@ impl RuntimeCore {
             for effect in effects {
                 if let AppDragEffect::Finish { id: _, source_path, outcome } = effect {
                     self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                        path: String::from(source_path),
+                        path: source_path,
                         outcome,
                     })));
                 }

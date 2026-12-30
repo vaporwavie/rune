@@ -90,7 +90,7 @@ impl PaintBorderCoreExt for RuntimeCore {
     /// matching `paint_node_box`'s visible-border check. Returns `[0.0; 4]` when unbordered or
     /// transparent.
     fn node_active_border_inset_px(&self, p: usize, s: f32) -> [f32; 4] {
-        let n = &self.tree.nodes[p];
+        let n = self.tree.node(p);
         if n.vis.border_width() <= 0.0 {
             return [0.0; 4];
         }
@@ -116,12 +116,12 @@ impl PaintBorderCoreExt for RuntimeCore {
             0.0
         };
         let hov_v = if !focus_flat && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C)) {
-            self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let prs_v = if n.vis.tracks_press() || self.scene.store().is_animating(n.id, P_PRESS_C) {
-            self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };

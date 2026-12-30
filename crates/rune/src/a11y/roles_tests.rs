@@ -423,6 +423,22 @@ fn canonical_table_preserves_web_and_warning_projections() {
     assert_eq!(focus_role(Role::Grid), "grid");
     assert_eq!(focus_role(Role::TreeGrid), "treegrid");
     assert_eq!(focus_role(Role::Document), "document");
+    assert_eq!(map("application", &cx()), Some(Role::Application));
+    assert_eq!(container_tag("application"), Some("div"));
+    assert_eq!(container_aria("application"), Some("application"));
+    assert_eq!(focus_role(Role::Application), "application");
+    assert_eq!(name(Role::Application), "application");
+    assert_eq!(intern_role("application"), Some("application"));
+    assert_eq!(map("pane", &cx()), Some(Role::Pane));
+    assert_eq!(container_tag("pane"), None);
+    assert_eq!(container_aria("pane"), None);
+    assert_eq!(web_control_role("pane"), None);
+    assert_eq!(intern_role("pane"), Some("pane"));
+    assert_eq!(map("root_web_area", &cx()), Some(Role::RootWebArea));
+    assert_eq!(container_tag("root_web_area"), None);
+    assert_eq!(container_aria("root_web_area"), None);
+    assert_eq!(web_control_role("root_web_area"), None);
+    assert_eq!(intern_role("root_web_area"), Some("root_web_area"));
     assert_eq!(focus_role(Role::List), "group");
 }
 
@@ -683,11 +699,16 @@ fn intern_role_round_trips_every_canonical_role_and_rejects_invalid_and_non_cano
 
     for (i, row) in ROLES.iter().enumerate() {
         let owned = row.name.to_owned();
-        let interned = intern_role(&owned).unwrap_or_else(|| panic!("missing role {}", row.name));
+        let interned: &'static str =
+            intern_role(&owned).unwrap_or_else(|| panic!("missing role {}", row.name));
         assert_eq!(interned, row.name);
-        assert!(
-            std::ptr::eq(interned, row.name),
-            "intern_role must return the static slice from ROLES for {}",
+        // `ROLES` is a `const` slice in `rune-el`, so promoted copies need not share an address
+        // across crates, CGUs, or optimization boundaries; verify `interned` does not alias the
+        // caller's heap buffer without comparing promoted slice addresses.
+        assert_ne!(
+            interned.as_ptr(),
+            owned.as_ptr(),
+            "intern_role must not borrow the caller buffer for {}",
             row.name
         );
         assert_eq!(index(&owned), Some(i as u8));

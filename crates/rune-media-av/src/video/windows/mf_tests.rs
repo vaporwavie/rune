@@ -1,10 +1,14 @@
 use super::{
     Anchor, LayerColorSpace, MAX_MF_AUDIO_RATE, MAX_MF_TICKS, MAX_MF_VIDEO_DIM,
-    MAX_MF_VIDEO_PIXELS, MIN_MF_AUDIO_RATE, clamp_aperture, even_layer_size, layer_input_space,
-    mf_picture_color, normalize_mf_duration_ticks, nv12_luma_rows, par_display_width,
-    seconds_to_mf_ticks, validate_mf_audio_rate, validate_mf_coded_size,
+    MAX_MF_VIDEO_PIXELS, MIN_MF_AUDIO_RATE, MfColorAttrs, biplanar_luma_rows, clamp_aperture,
+    even_layer_size, layer_input_space, layer_supports_picture, mf_picture_color,
+    mf_picture_color_attrs, mf_wants_p010, normalize_mf_duration_ticks, nv12_luma_rows,
+    par_display_width, seconds_to_mf_ticks, validate_mf_audio_rate, validate_mf_coded_size,
 };
-use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Orient, Transfer, nv12_reference};
+use crate::native_surface::{
+    ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Orient, Transfer, nv12_reference,
+    p010_reference,
+};
 use std::time::Duration;
 
 #[test]
@@ -82,8 +86,11 @@ fn mf_picture_color_maps_range_matrix_and_display_referred_transfer() {
         (None, None, 720, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
         (None, Some(0), 576, Format::Nv12Video, Matrix::Bt601, LayerColorSpace::StudioG22Bt601),
         (None, Some(0), 1080, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
-        // Unsupported matrix tags (e.g. BT.2020 = 4) fall back consistently across layer + shader.
-        (None, Some(4), 2160, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
+        // BT.2020 matrix tags (4 = 10-bit, 5 = 12-bit) map to Matrix::Bt2020.
+        (None, Some(4), 2160, Format::Nv12Video, Matrix::Bt2020, LayerColorSpace::StudioG22Bt709),
+        (None, Some(5), 2160, Format::Nv12Video, Matrix::Bt2020, LayerColorSpace::StudioG22Bt709),
+        // Unknown matrix tags still fall back by height.
+        (None, Some(99), 2160, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
     ];
 
     for (range, matrix_attr, height, want_fmt, want_matrix, want_space) in cases {
@@ -96,6 +103,143 @@ fn mf_picture_color_maps_range_matrix_and_display_referred_transfer() {
         );
         assert_eq!(layer_input_space(color.matrix, fmt), want_space);
     }
+}
+
+#[test]
+fn mf_p010_hdr10_color_metadata_and_layer_eligibility() {
+    // HDR10: limited-range P010, BT.2020 matrix + primaries, PQ (15), MaxCLL beats mastering peak.
+    let hdr10 = MfColorAttrs {
+        nominal_range: Some(2),
+        yuv_matrix: Some(4),
+        transfer: Some(15),
+        primaries: Some(9),
+        max_cll_nits: Some(1200),
+        max_mastering_nits: Some(4000),
+    };
+    assert!(mf_wants_p010(hdr10, false));
+    let (fmt, color, peak) = mf_picture_color_attrs(hdr10, true, 2160);
+    assert_eq!(fmt, Format::P010Video);
+    assert_eq!(
+        color,
+        ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 }
+    );
+    assert_eq!(peak, Some(1200.0));
+    assert!(!layer_supports_picture(fmt, color));
+
+    // Zero/absent MaxCLL falls back to mastering display max luminance, clamped to 10,000 nits.
+    let mastering_only = MfColorAttrs {
+        nominal_range: Some(1),
+        transfer: Some(15),
+        max_cll_nits: Some(0),
+        max_mastering_nits: Some(20_000),
+        ..MfColorAttrs::default()
+    };
+    let (fmt, color, peak) = mf_picture_color_attrs(mastering_only, true, 1080);
+    assert_eq!(fmt, Format::P010Full);
+    assert_eq!(color.transfer, Transfer::Pq);
+    assert_eq!(color.gamut, ColorGamut::Bt2020);
+    assert_eq!(color.matrix, Matrix::Bt2020);
+    assert_eq!(peak, Some(10_000.0));
+
+    // HLG (16) and Display P3 (13) / DCI-P3 (11) map cleanly; SDR ignores luminance tags.
+    let hlg = MfColorAttrs { transfer: Some(16), primaries: Some(9), ..MfColorAttrs::default() };
+    assert!(mf_wants_p010(hlg, false));
+    let (fmt, color, peak) = mf_picture_color_attrs(hlg, false, 1080);
+    assert_eq!(fmt, Format::Nv12Video);
+    assert_eq!(color.transfer, Transfer::Hlg);
+    assert_eq!(color.gamut, ColorGamut::Bt2020);
+    assert_eq!(peak, None);
+    assert!(!layer_supports_picture(fmt, color));
+
+    for p3 in [11, 13] {
+        let attrs = MfColorAttrs {
+            primaries: Some(p3),
+            max_cll_nits: Some(1000),
+            ..MfColorAttrs::default()
+        };
+        assert!(!mf_wants_p010(attrs, false));
+        let (fmt, color, peak) = mf_picture_color_attrs(attrs, false, 1080);
+        assert_eq!(color.gamut, ColorGamut::DisplayP3);
+        assert_eq!(color.transfer, Transfer::Srgb);
+        assert_eq!(peak, None);
+        assert!(!layer_supports_picture(fmt, color));
+    }
+
+    // 8-bit SDR BT.709 stays on NV12 and remains eligible for the DComp overlay layer.
+    let sdr = MfColorAttrs {
+        nominal_range: Some(2),
+        yuv_matrix: Some(1),
+        transfer: Some(5),
+        primaries: Some(2),
+        ..MfColorAttrs::default()
+    };
+    assert!(!mf_wants_p010(sdr, false));
+    assert!(mf_wants_p010(sdr, true));
+    let (fmt, color, peak) = mf_picture_color_attrs(sdr, false, 1080);
+    assert_eq!(fmt, Format::Nv12Video);
+    assert_eq!(color, ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb });
+    assert_eq!(peak, None);
+    assert!(layer_supports_picture(fmt, color));
+    assert!(!layer_supports_picture(Format::P010Video, color));
+    assert!(!layer_supports_picture(
+        Format::Nv12Video,
+        ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb }
+    ));
+
+    // P010 10-bit left-aligned (high-bit) normalization and CPU thumbnail conversion parity.
+    let y10 = 512u16 << 6;
+    let c10 = 512u16 << 6;
+    for (p010_fmt, range) in [(Format::P010Video, Some(2)), (Format::P010Full, Some(1))] {
+        let (fmt, color, _) = mf_picture_color_attrs(
+            MfColorAttrs { nominal_range: range, yuv_matrix: Some(4), transfer: Some(15), primaries: Some(9), ..MfColorAttrs::default() },
+            true,
+            2160,
+        );
+        assert_eq!(fmt, p010_fmt);
+        let lin = p010_reference(y10, c10, c10, fmt, color);
+        assert!(lin[0] > 0.0 && lin[0].is_finite());
+        let luma: Vec<u8> = [y10; 4].into_iter().flat_map(u16::to_le_bytes).collect();
+        let chroma: Vec<u8> = [c10; 2].into_iter().flat_map(u16::to_le_bytes).collect();
+        let frame = ByteFrame { width: 2, height: 2, format: fmt, color, planes: [luma, chroma] };
+        let (w, h, rgba) = crate::video::nv12::byte_frame_to_rgba(&frame, Orient::UP).unwrap();
+        assert_eq!((w, h, rgba.len()), (2, 2, 16));
+        assert_eq!(rgba[3], 255);
+    }
+}
+
+#[test]
+fn mf_biplanar_luma_rows_validates_p010_two_byte_samples() {
+    // 1920x1080 P010 needs pitch >= 3840 bytes and 3840 * 1080 * 3 / 2 bytes total.
+    assert_eq!(
+        biplanar_luma_rows(3840, 3840 * 1080 * 3 / 2, 1088, (0, 0, 1920, 1080), 2),
+        Some(1080)
+    );
+    // Pitch sized for 8-bit NV12 (1920) is rejected for P010 (bpc = 2).
+    assert_eq!(
+        biplanar_luma_rows(1920, 3840 * 1080 * 3 / 2, 1080, (0, 0, 1920, 1080), 2),
+        None
+    );
+    // Invalid bpc is rejected.
+    assert_eq!(biplanar_luma_rows(3840, 3840 * 1080 * 3 / 2, 1080, (0, 0, 1920, 1080), 4), None);
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+#[test]
+fn mf_ten_bit_native_profiles_detect_hevc_vp9_av1_and_p010() {
+    use crate::video::windows::mf::is_ten_bit_native_profile;
+    use crate::win_com::mf::{
+        MFVideoFormat_AV1, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES, MFVideoFormat_NV12,
+        MFVideoFormat_P010, MFVideoFormat_VP90,
+    };
+    assert!(is_ten_bit_native_profile(MFVideoFormat_P010, None));
+    assert!(!is_ten_bit_native_profile(MFVideoFormat_NV12, Some(2)));
+    assert!(!is_ten_bit_native_profile(MFVideoFormat_HEVC, Some(1))); // Main 8-bit
+    assert!(is_ten_bit_native_profile(MFVideoFormat_HEVC, Some(2))); // Main10
+    assert!(is_ten_bit_native_profile(MFVideoFormat_HEVC_ES, Some(2)));
+    assert!(!is_ten_bit_native_profile(MFVideoFormat_VP90, Some(1))); // 420_8
+    assert!(is_ten_bit_native_profile(MFVideoFormat_VP90, Some(2))); // 420_10
+    assert!(!is_ten_bit_native_profile(MFVideoFormat_AV1, Some(1))); // Main_420_8
+    assert!(is_ten_bit_native_profile(MFVideoFormat_AV1, Some(2))); // Main_420_10
 }
 
 #[test]
@@ -411,4 +555,154 @@ fn mf_audio_rate_duration_ticks_and_even_layer_size_bounds() {
         even_layer_size((MAX_MF_VIDEO_DIM + 1, u32::MAX)),
         (MAX_MF_VIDEO_DIM, MAX_MF_VIDEO_DIM)
     );
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+#[test]
+#[allow(unsafe_code)]
+fn mf_refresh_sound_tracks_16khz_mono_aac_lc_format_change() {
+    use super::super::mf::{self, Decode, MfBufferLockGuard, Sound, Target};
+    use super::super::still::ComGuard;
+    use super::super::super::{Kind, MediaStream};
+    use crate::win_com::mf::{
+        MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    };
+    use std::sync::Arc;
+
+    fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        out
+    }
+    fn full_box(tag: &[u8; 4], ver_flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(4 + body.len());
+        buf.extend_from_slice(&ver_flags.to_be_bytes());
+        buf.extend_from_slice(body);
+        mp4_box(tag, &buf)
+    }
+    fn aac_lc_16k_mono_mp4(frames: u32) -> Vec<u8> {
+        // Silent mono AAC-LC raw_data_block: ID_SCE(0), tag(0), global_gain(0),
+        // ics_info(long, max_sfb=0, no predictor), no pulse/tns/gain, ID_END(7).
+        const FRAME: [u8; 4] = [0x00, 0x00, 0x00, 0x07];
+        const RATE: u32 = 16_000;
+        let dur = frames * 1024;
+        let unity: [u8; 36] = {
+            let mut m = [0u8; 36];
+            m[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            m[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            m[32..36].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+            m
+        };
+        let ftyp = mp4_box(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
+        let mut mvhd_b = vec![0u8; 8];
+        mvhd_b.extend_from_slice(&RATE.to_be_bytes());
+        mvhd_b.extend_from_slice(&dur.to_be_bytes());
+        mvhd_b.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        mvhd_b.extend_from_slice(&0x0100u16.to_be_bytes());
+        mvhd_b.extend_from_slice(&[0u8; 10]);
+        mvhd_b.extend_from_slice(&unity);
+        mvhd_b.extend_from_slice(&[0u8; 24]);
+        mvhd_b.extend_from_slice(&2u32.to_be_bytes());
+        let mut tkhd_b = vec![0u8; 8];
+        tkhd_b.extend_from_slice(&1u32.to_be_bytes());
+        tkhd_b.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_b.extend_from_slice(&dur.to_be_bytes());
+        tkhd_b.extend_from_slice(&[0u8; 12]);
+        tkhd_b.extend_from_slice(&0x0100u16.to_be_bytes());
+        tkhd_b.extend_from_slice(&0u16.to_be_bytes());
+        tkhd_b.extend_from_slice(&unity);
+        tkhd_b.extend_from_slice(&[0u8; 8]);
+        let mut mdhd_b = vec![0u8; 8];
+        mdhd_b.extend_from_slice(&RATE.to_be_bytes());
+        mdhd_b.extend_from_slice(&dur.to_be_bytes());
+        mdhd_b.extend_from_slice(&[0x55, 0xC4, 0, 0]);
+        let mut hdlr_b = vec![0u8; 4];
+        hdlr_b.extend_from_slice(b"soun");
+        hdlr_b.extend_from_slice(&[0u8; 12]);
+        hdlr_b.extend_from_slice(b"SoundHandler\0");
+        let mut dref_b = 1u32.to_be_bytes().to_vec();
+        dref_b.extend_from_slice(&full_box(b"url ", 1, &[]));
+        // ESDS with 2-byte AudioSpecificConfig [0x14, 0x08] (AAC-LC, 16 kHz, mono).
+        let esds = full_box(
+            b"esds",
+            0,
+            &[
+                0x03, 0x19, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0x00, 0x03, 0x00, 0x00,
+                0x00, 0x7D, 0x00, 0x00, 0x00, 0x3E, 0x80, 0x05, 0x02, 0x14, 0x08, 0x06, 0x01,
+                0x02,
+            ],
+        );
+        let mut mp4a_b = vec![0u8; 6];
+        mp4a_b.extend_from_slice(&1u16.to_be_bytes());
+        mp4a_b.extend_from_slice(&[0u8; 8]);
+        mp4a_b.extend_from_slice(&1u16.to_be_bytes());
+        mp4a_b.extend_from_slice(&16u16.to_be_bytes());
+        mp4a_b.extend_from_slice(&0u32.to_be_bytes());
+        mp4a_b.extend_from_slice(&(RATE << 16).to_be_bytes());
+        mp4a_b.extend_from_slice(&esds);
+        let mut stsd_b = 1u32.to_be_bytes().to_vec();
+        stsd_b.extend_from_slice(&mp4_box(b"mp4a", &mp4a_b));
+        let stts = full_box(b"stts", 0, &[1u32.to_be_bytes(), frames.to_be_bytes(), 1024u32.to_be_bytes()].concat());
+        let stsc = full_box(b"stsc", 0, &[1u32.to_be_bytes(), 1u32.to_be_bytes(), frames.to_be_bytes(), 1u32.to_be_bytes()].concat());
+        let stsz = full_box(b"stsz", 0, &[(FRAME.len() as u32).to_be_bytes(), frames.to_be_bytes()].concat());
+        let stco = full_box(b"stco", 0, &[1u32.to_be_bytes(), 0u32.to_be_bytes()].concat());
+        let stbl = mp4_box(b"stbl", &[full_box(b"stsd", 0, &stsd_b), stts, stsc, stsz, stco].concat());
+        let minf = mp4_box(b"minf", &[full_box(b"smhd", 0, &[0u8; 4]), mp4_box(b"dinf", &full_box(b"dref", 0, &dref_b)), stbl].concat());
+        let mdia = mp4_box(b"mdia", &[full_box(b"mdhd", 0, &mdhd_b), full_box(b"hdlr", 0, &hdlr_b), minf].concat());
+        let trak = mp4_box(b"trak", &[full_box(b"tkhd", 3, &tkhd_b), mdia].concat());
+        let mut moov = mp4_box(b"moov", &[full_box(b"mvhd", 0, &mvhd_b), trak].concat());
+        let mdat_off = (ftyp.len() + moov.len() + 8) as u32;
+        let tail = moov.len() - 4;
+        moov[tail..].copy_from_slice(&mdat_off.to_be_bytes());
+        let mut mdat_b = Vec::with_capacity(frames as usize * FRAME.len());
+        for _ in 0..frames {
+            mdat_b.extend_from_slice(&FRAME);
+        }
+        [ftyp, moov, mp4_box(b"mdat", &mdat_b)].concat()
+    }
+
+    let _com = ComGuard::init_mta().expect("MTA COM");
+    let lib = mf::library().expect("Media Foundation library");
+    let stream = MediaStream::from_bytes(Arc::from(aac_lc_16k_mono_mp4(4).into_boxed_slice()), "audio/mp4", "mp4");
+    let source = lib.resolve(&Target::Stream { stream, ext: "mp4".into() }).expect("resolve AAC MP4");
+    let mut opened = mf::open(lib, source, Kind::Audio, Decode::Cpu, true).expect("open AAC MP4");
+    let audio = opened.audio.expect("audio stream index");
+    let initial = opened.sound.expect("initial tentative sound format");
+    assert!((1..=8).contains(&initial.channels), "initial={initial:?}");
+    assert_eq!(mf::refresh_sound(&opened.reader, audio, 0).expect("no-op refresh"), None);
+
+    let mut refreshed = None;
+    let mut first_len = None;
+    for _ in 0..16 {
+        let read = mf::read(&mut opened.reader, audio).expect("read audio sample");
+        assert_eq!(read.stream, audio);
+        if read.flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 != 0 {
+            refreshed = mf::refresh_sound(&opened.reader, audio, read.flags).expect("refresh sound");
+        }
+        if let Some(sample) = read.sample {
+            // SAFETY: `sample` is a live decoded audio sample returned by `ReadSample`.
+            let buf = unsafe { sample.ConvertToContiguousBuffer() }.expect("contiguous buffer");
+            let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+            // SAFETY: locking `buf` exclusively to inspect its byte length; unlocked by guard.
+            unsafe { buf.Lock(&mut ptr, None, Some(&mut len)) }.expect("lock buffer");
+            let _lock = MfBufferLockGuard::OneD(&buf);
+            first_len = Some(len);
+            break;
+        }
+        if read.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        refreshed,
+        Some(Sound { channels: 1, rate: 16_000 }),
+        "expected CURRENTMEDIATYPECHANGED on packet 0 (initial={initial:?})"
+    );
+    assert_eq!(first_len, Some(1024 * 4));
+    assert_eq!(mf::refresh_sound(&opened.reader, audio, 0).expect("no-op refresh after change"), None);
+    mf::deselect_stream(&mut opened.reader, audio);
+    // SAFETY: `raw()` is a live source reader on this thread.
+    assert!(!unsafe { opened.reader.raw().GetStreamSelection(audio) }.expect("stream selection"));
 }

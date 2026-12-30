@@ -3,7 +3,7 @@
 // Works under Node.js and Bun; exports pure functions for unit tests and runs as a CLI directly.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
@@ -15,6 +15,19 @@ export const SECTION_NAMES = {
     6: 'global', 7: 'export', 8: 'start', 9: 'element', 10: 'code', 11: 'data',
     12: 'datacount', 13: 'tag',
 };
+// Crates that make up Rune's `text-full` shaping, font, layout, and rasterization stack.
+// Shared runtime crates (such as `rune_core`, `rune_image`, `rune_paint`, and `rune_svg`) are
+// excluded so the subtotal reflects text-stack code specifically.
+export const TEXT_FULL_CRATES = Object.freeze([
+    'rune_font',
+    'rune_justify',
+    'rune_text',
+    'rune_text_fonts',
+    'rune_text_raster',
+    'rune_text_types',
+    'rune_unicode',
+]);
+const TEXT_FULL_CRATE_SET = new Set(TEXT_FULL_CRATES);
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 
@@ -551,6 +564,29 @@ export function measureBrotliSize(bytes, quality = 11) {
     }
 }
 
+export function measureGzipSize(bytes, level = 9) {
+    return gzipSync(bytes, { level }).length;
+}
+
+export function measureTransferSize(bytes, metric = null, brotliQuality = 11) {
+    const raw = bytes.length;
+    if (metric === 'gzip') {
+        return { metric: 'gzip', compressed: measureGzipSize(bytes), raw };
+    }
+    if (metric === 'brotli') {
+        const compressed = measureBrotliSize(bytes, brotliQuality);
+        return compressed === null ? null : { metric: 'brotli', compressed, raw };
+    }
+    if (metric !== null) {
+        throw new Error(`invalid --metric: ${metric} (expected brotli or gzip)`);
+    }
+    const compressed = measureBrotliSize(bytes, brotliQuality);
+    if (compressed !== null) {
+        return { metric: 'brotli', compressed, raw };
+    }
+    return { metric: 'gzip', compressed: measureGzipSize(bytes), raw };
+}
+
 function validateSafeFilename(name) {
     if (
         typeof name !== 'string'
@@ -640,6 +676,170 @@ export function analyzeSplitManifest(manifestPath, mainReport, options = {}) {
     };
 }
 
+const PANIC_SYMBOL_PREFIXES = [
+    'core::panicking::',
+    'core::panic::',
+    'std::panicking::',
+    'std::panic::',
+    'std::sys::backtrace::',
+    'std::backtrace::',
+    'panic_abort::',
+    'panic_unwind::',
+    'core::option::expect_failed',
+    'core::result::unwrap_failed',
+    'core::slice::index::slice_index_',
+    'core::slice::index::slice_start_index_',
+    'core::slice::index::slice_end_index_',
+    'core::cell::panic_already_',
+    'alloc::raw_vec::handle_error',
+    'alloc::alloc::handle_alloc_error',
+    'rust_begin_unwind',
+    'rust_panic',
+    '__rust_start_panic',
+    '__rust_panic_cleanup',
+];
+const PANIC_SYMBOL_SUBSTRINGS = [
+    '::panic_hook::',
+    '::panic_fmt',
+    '::panic_display',
+    '::panic_bounds_check',
+    '::panic_const::',
+];
+const DEBUG_FMT_SUBSTRINGS = [
+    ' as core::fmt::Debug>::',
+    ' as std::fmt::Debug>::',
+    'core::fmt::builders::Debug',
+    'core::fmt::Formatter::debug_',
+];
+const FMT_SYMBOL_PREFIXES = ['core::fmt::', 'alloc::fmt::', 'std::fmt::'];
+const FMT_SYMBOL_SUBSTRINGS = [
+    ' as core::fmt::',
+    ' as std::fmt::',
+    ' as alloc::fmt::',
+    '<core::fmt::',
+    '<alloc::fmt::',
+    '<std::fmt::',
+];
+const SOURCE_PATH_ROOT_PREFIXES = [
+    '/rustc/', '/cargo/', '/rune/', '/home/',
+    'crates/', 'examples/', 'tools/', 'library/',
+];
+
+/**
+ * Classifies a demangled Rust symbol into shallow panic/formatting buckets.
+ * Returns `'panic'`, `'debug_fmt'` (a subset of `fmt`), `'fmt'`, or `null`.
+ */
+export function classifyPanicFmtSymbol(name) {
+    if (!name || name === '<unnamed>') return null;
+    for (const p of PANIC_SYMBOL_PREFIXES) {
+        if (name.startsWith(p)) return 'panic';
+    }
+    for (const s of PANIC_SYMBOL_SUBSTRINGS) {
+        if (name.includes(s)) return 'panic';
+    }
+    for (const s of DEBUG_FMT_SUBSTRINGS) {
+        if (name.includes(s)) return 'debug_fmt';
+    }
+    for (const p of FMT_SYMBOL_PREFIXES) {
+        if (name.startsWith(p)) return 'fmt';
+    }
+    for (const s of FMT_SYMBOL_SUBSTRINGS) {
+        if (name.includes(s)) return 'fmt';
+    }
+    return null;
+}
+
+function isPathByte(b) {
+    return (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b === 95 || b === 45 || b === 46 || b === 47 || b === 92 || b === 43;
+}
+
+function isFileStemByte(b) {
+    return (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b === 95 || b === 45;
+}
+
+function isRuneSourcePath(norm) {
+    return norm.startsWith('crates/rune')
+        || norm.includes('/crates/rune')
+        || norm.startsWith('/rune/')
+        || norm.startsWith('rune/')
+        || norm.startsWith('rune-');
+}
+
+/**
+ * Scans raw WebAssembly data-section payload slices for embedded `.rs` source paths.
+ * Runs in linear time and handles packed, non-NUL-terminated Rust `&'static str` literals.
+ */
+export function scanSourcePaths(dataPayloads, dataBytes = 0) {
+    let count = 0;
+    let totalBytes = 0;
+    let runeCount = 0;
+    let runeBytes = 0;
+    const unique = new Set();
+
+    for (const chunk of dataPayloads) {
+        let prevEnd = 0;
+        const limit = chunk.length - 3;
+        for (let i = 0; i <= limit; i++) {
+            if (chunk[i] !== 0x2e || chunk[i + 1] !== 0x72 || chunk[i + 2] !== 0x73) continue;
+            if (i <= prevEnd || !isFileStemByte(chunk[i - 1])) continue;
+            let start = i;
+            let hasSep = false;
+            while (start > prevEnd && (i - start) < 256 && isPathByte(chunk[start - 1])) {
+                start--;
+                const b = chunk[start];
+                if (b === 47 || b === 92) hasSep = true;
+            }
+            if (!hasSep) continue;
+            const end = i + 3;
+            let cand = utf8Decoder.decode(chunk.subarray(start, end));
+            let norm = cand.includes('\\') ? cand.replaceAll('\\', '/') : cand;
+            if (
+                !norm.startsWith('/')
+                && !norm.startsWith('./')
+                && !norm.startsWith('../')
+                && !SOURCE_PATH_ROOT_PREFIXES.some((p) => norm.startsWith(p))
+            ) {
+                const firstSlash = norm.indexOf('/');
+                let trimAt = -1;
+                for (const prefix of SOURCE_PATH_ROOT_PREFIXES) {
+                    const idx = norm.indexOf(prefix);
+                    if (idx > 0 && idx <= firstSlash && (trimAt < 0 || idx < trimAt)) {
+                        trimAt = idx;
+                    }
+                }
+                if (trimAt > 0) {
+                    cand = cand.slice(trimAt);
+                    norm = norm.slice(trimAt);
+                }
+            }
+            count++;
+            totalBytes += cand.length;
+            unique.add(cand);
+            if (isRuneSourcePath(norm)) {
+                runeCount++;
+                runeBytes += cand.length;
+            }
+            prevEnd = end;
+            i = end - 1;
+        }
+    }
+
+    return {
+        count,
+        unique_count: unique.size,
+        bytes: totalBytes,
+        rune_count: runeCount,
+        rune_bytes: runeBytes,
+        share: dataBytes > 0 ? totalBytes / dataBytes : 0,
+    };
+}
+
 export function analyzeWasm(shippedBytes, namedBytes = shippedBytes, options = {}) {
     const topCratesLimit = options.topCrates ?? 20;
     const topFuncsLimit = options.topFuncs ?? 15;
@@ -662,25 +862,71 @@ export function analyzeWasm(shippedBytes, namedBytes = shippedBytes, options = {
     const crateMap = new Map();
     let totalFuncCodeBytes = 0;
     let namedFuncCount = 0;
+    let panicBytes = 0, panicFuncs = 0;
+    let fmtBytes = 0, fmtFuncs = 0;
+    let debugFmtBytes = 0, debugFmtFuncs = 0;
     for (const fn of named.functions) {
         totalFuncCodeBytes += fn.totalSize;
-        if (fn.rawName !== null) namedFuncCount++;
+        if (fn.rawName !== null) {
+            namedFuncCount++;
+            const bucket = classifyPanicFmtSymbol(fn.name);
+            if (bucket === 'panic') {
+                panicBytes += fn.totalSize;
+                panicFuncs++;
+            } else if (bucket === 'debug_fmt') {
+                debugFmtBytes += fn.totalSize;
+                debugFmtFuncs++;
+                fmtBytes += fn.totalSize;
+                fmtFuncs++;
+            } else if (bucket === 'fmt') {
+                fmtBytes += fn.totalSize;
+                fmtFuncs++;
+            }
+        }
         const prev = crateMap.get(fn.crate);
         if (prev) { prev.bytes += fn.totalSize; prev.functions += 1; }
         else crateMap.set(fn.crate, { crate: fn.crate, bytes: fn.totalSize, functions: 1 });
     }
 
+    const fnShare = (b) => (totalFuncCodeBytes > 0 ? b / totalFuncCodeBytes : 0);
+    const panicFmt = {
+        panic: { bytes: panicBytes, functions: panicFuncs, share: fnShare(panicBytes) },
+        fmt: { bytes: fmtBytes, functions: fmtFuncs, share: fnShare(fmtBytes) },
+        debug_fmt: { bytes: debugFmtBytes, functions: debugFmtFuncs, share: fnShare(debugFmtBytes) },
+        total: {
+            bytes: panicBytes + fmtBytes,
+            functions: panicFuncs + fmtFuncs,
+            share: fnShare(panicBytes + fmtBytes),
+        },
+    };
+    const dataPayloads = shipped.sections
+        .filter((s) => s.id === 11)
+        .map((s) => shippedBytes.subarray(s.offset + s.headerBytes, s.offset + s.totalBytes));
+    const sourcePaths = scanSourcePaths(dataPayloads, shipped.dataBytes);
+
     const allCrates = [...crateMap.values()]
         .sort((a, b) => b.bytes - a.bytes || a.crate.localeCompare(b.crate))
-        .map((c) => ({ ...c, share: totalFuncCodeBytes > 0 ? c.bytes / totalFuncCodeBytes : 0 }));
+        .map((c) => ({ ...c, share: fnShare(c.bytes) }));
 
     const topFunctions = [...named.functions]
         .sort((a, b) => b.totalSize - a.totalSize || a.index - b.index)
         .slice(0, topFuncsLimit)
         .map((fn) => ({
             index: fn.index, name: fn.name, crate: fn.crate, bytes: fn.totalSize,
-            share: totalFuncCodeBytes > 0 ? fn.totalSize / totalFuncCodeBytes : 0,
+            share: fnShare(fn.totalSize),
         }));
+
+    const textFullCrates = allCrates.filter((c) => TEXT_FULL_CRATE_SET.has(c.crate));
+    const textFullBytes = textFullCrates.reduce((acc, c) => acc + c.bytes, 0);
+    const textFullFunctions = textFullCrates.reduce((acc, c) => acc + c.functions, 0);
+    const textFull = named.hasNameSection
+        ? {
+            bytes: textFullBytes,
+            share: totalFuncCodeBytes > 0 ? textFullBytes / totalFuncCodeBytes : 0,
+            functions: textFullFunctions,
+            crates: textFullCrates,
+        }
+        : null;
 
     return {
         file: options.file ?? 'app_bg.wasm',
@@ -692,11 +938,15 @@ export function analyzeWasm(shippedBytes, namedBytes = shippedBytes, options = {
         imported_function_count: named.importedFuncCount,
         named_function_count: namedFuncCount,
         has_name_section: named.hasNameSection,
+        panic_fmt: panicFmt,
+        source_paths: sourcePaths,
         sections,
         crates: allCrates.slice(0, topCratesLimit),
+        all_crates: allCrates,
         total_crates: allCrates.length,
         other_crates_bytes: allCrates.slice(topCratesLimit).reduce((acc, c) => acc + c.bytes, 0),
         other_crates_functions: allCrates.slice(topCratesLimit).reduce((acc, c) => acc + c.functions, 0),
+        text_full: textFull,
         top_functions: topFunctions,
     };
 }
@@ -713,6 +963,20 @@ export function formatTextReport(report, options = {}) {
     lines.push(`Total:  ${fmtInt(report.sizes.raw)} bytes raw | ${fmtInt(report.sizes.gzip)} bytes gzip | ${brotliPart}`);
     lines.push(`Data:   ${fmtInt(report.data_bytes)} bytes (${fmtPct(dataShare)} of raw)`);
     lines.push(`Code:   ${fmtInt(report.code_bytes)} bytes (${fmtPct(codeShare)} of raw, ${fmtInt(report.function_count)} functions)`);
+    if (report.panic_fmt && report.has_name_section) {
+        const pf = report.panic_fmt;
+        lines.push(
+            `Panic/fmt: ${fmtInt(pf.total.bytes)} bytes (${fmtPct(pf.total.share)} of fn code, shallow; `
+            + `panic ${fmtInt(pf.panic.bytes)} B, fmt ${fmtInt(pf.fmt.bytes)} B incl. Debug ${fmtInt(pf.debug_fmt.bytes)} B)`,
+        );
+    }
+    if (report.source_paths) {
+        const sp = report.source_paths;
+        lines.push(
+            `Paths:  ${fmtInt(sp.bytes)} bytes in ${fmtInt(sp.count)} .rs paths `
+            + `(${fmtPct(sp.share)} of data; ${fmtInt(sp.rune_count)} Rune, ${fmtInt(sp.rune_bytes)} B)`,
+        );
+    }
 
     if (report.split) {
         const buildTag = report.split.build_id ? ` (build ${report.split.build_id})` : '';
@@ -754,6 +1018,15 @@ export function formatTextReport(report, options = {}) {
             const otherShare = report.function_code_bytes > 0 ? report.other_crates_bytes / report.function_code_bytes : 0;
             lines.push(`  ${`(${remaining} other crates)`.padEnd(28)} ${fmtInt(report.other_crates_bytes).padStart(12)} ${fmtPct(otherShare).padStart(7)} ${fmtInt(report.other_crates_functions).padStart(7)}`);
         }
+        if (report.has_name_section && report.text_full) {
+            const tf = report.text_full;
+            const detail = tf.crates.length > 0
+                ? `; ${tf.crates.map((c) => `${c.crate} ${fmtInt(c.bytes)}`).join(', ')}`
+                : '';
+            lines.push(
+                `  text-full subtotal: ${fmtInt(tf.bytes)} bytes (${fmtPct(tf.share)} of code, ${fmtInt(tf.functions)} functions${detail})`,
+            );
+        }
         if (!report.has_name_section && report.function_count > 0) {
             lines.push('  (no wasm name section present; pass --names or inspect an unstripped wasm for crate breakdown)');
         }
@@ -789,6 +1062,8 @@ function tryRunTwiggy(wasmPath, topN = 15) {
 
 function runCli(argv) {
     let stripIn = null, stripOut = null, brotliPath = null, brotliStrip = false;
+    let transferMode = false, transferPath = null, transferMetric = null;
+    let rawSizeMode = false, rawSizePath = null;
     let wasmPath = null, namedPath = null, manifestPath = null, autoManifest = true;
     let webglWasmPath = null, webglNamedPath = null, webglManifestPath = null;
     let json = false, topN = 20, useTwiggy = true;
@@ -799,6 +1074,43 @@ function runCli(argv) {
             if (argv[i + 1] === '--strip') { brotliStrip = true; i++; }
             brotliPath = argv[++i];
         }
+        else if (arg === '--transfer-size') {
+            transferMode = true;
+            while (i + 1 < argv.length) {
+                if (argv[i + 1] === '--strip') { brotliStrip = true; i++; }
+                else if (argv[i + 1] === '--metric') {
+                    if (i + 2 >= argv.length) {
+                        console.error('error: --metric requires brotli or gzip');
+                        process.exit(2);
+                    }
+                    transferMetric = argv[i + 2];
+                    i += 2;
+                }
+                else if (argv[i + 1].startsWith('--metric=')) {
+                    transferMetric = argv[i + 1].slice('--metric='.length);
+                    i++;
+                }
+                else break;
+            }
+            if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+                transferPath = argv[++i];
+            }
+        }
+        else if (arg === '--raw-size') {
+            rawSizeMode = true;
+            if (argv[i + 1] === '--strip') { brotliStrip = true; i++; }
+            if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+                rawSizePath = argv[++i];
+            }
+        }
+        else if (arg === '--metric') {
+            if (i + 1 >= argv.length) {
+                console.error('error: --metric requires brotli or gzip');
+                process.exit(2);
+            }
+            transferMetric = argv[++i];
+        }
+        else if (arg.startsWith('--metric=')) transferMetric = arg.slice('--metric='.length);
         else if (arg === '--strip') brotliStrip = true;
         else if (arg === '--wasm') wasmPath = argv[++i];
         else if (arg === '--named') namedPath = argv[++i];
@@ -811,6 +1123,11 @@ function runCli(argv) {
         else if (arg === '--top') topN = Math.max(1, Number.parseInt(argv[++i], 10) || 20);
         else if (arg === '--no-twiggy') useTwiggy = false;
         else { console.error(`unknown option: ${arg}`); process.exit(2); }
+    }
+
+    if (transferMetric !== null && !transferMode) {
+        console.error('error: --metric is only supported with --transfer-size');
+        process.exit(2);
     }
 
     if (stripIn && stripOut) {
@@ -826,6 +1143,49 @@ function runCli(argv) {
             process.exit(1);
         }
         process.stdout.write(`${br}\n`);
+        return;
+    }
+    if (transferMode) {
+        if (transferMetric !== null && transferMetric !== 'brotli' && transferMetric !== 'gzip') {
+            console.error(`invalid --metric: ${transferMetric} (expected brotli or gzip)`);
+            process.exit(2);
+        }
+        if (!transferPath) {
+            console.error('usage: wasm-size-report.mjs --transfer-size [--strip] [--metric brotli|gzip] FILE');
+            process.exit(2);
+        }
+        let bytes = new Uint8Array(readFileSync(transferPath));
+        if (brotliStrip) {
+            try {
+                bytes = stripNameSection(bytes);
+            } catch (err) {
+                console.error(`error: ${err.message}`);
+                process.exit(1);
+            }
+        }
+        const measured = measureTransferSize(bytes, transferMetric);
+        if (measured === null) {
+            console.error('error: brotli compression is not available in this runtime');
+            process.exit(1);
+        }
+        process.stdout.write(`${measured.metric} ${measured.compressed} ${measured.raw}\n`);
+        return;
+    }
+    if (rawSizeMode) {
+        if (!rawSizePath) {
+            console.error('usage: wasm-size-report.mjs --raw-size [--strip] FILE');
+            process.exit(2);
+        }
+        let bytes = new Uint8Array(readFileSync(rawSizePath));
+        if (brotliStrip) {
+            try {
+                bytes = stripNameSection(bytes);
+            } catch (err) {
+                console.error(`error: ${err.message}`);
+                process.exit(1);
+            }
+        }
+        process.stdout.write(`${bytes.length}\n`);
         return;
     }
     if (!wasmPath) {
@@ -869,13 +1229,24 @@ function runCli(argv) {
     }
 }
 
-function isMainModule() {
-    if (!process.argv[1]) return false;
-    const a = resolve(process.argv[1]);
-    const b = resolve(fileURLToPath(import.meta.url));
-    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+function resolveRealPath(filePath) {
+    const resolved = resolve(filePath);
+    try {
+        return realpathSync(resolved);
+    } catch {
+        return resolved;
+    }
 }
 
-if (isMainModule()) {
+function isMain(metaUrl) {
+    if (!process.argv[1]) return false;
+    const invoked = resolveRealPath(process.argv[1]);
+    const current = resolveRealPath(fileURLToPath(metaUrl));
+    return process.platform === 'win32'
+        ? invoked.toLowerCase() === current.toLowerCase()
+        : invoked === current;
+}
+
+if (isMain(import.meta.url)) {
     runCli(process.argv.slice(2));
 }

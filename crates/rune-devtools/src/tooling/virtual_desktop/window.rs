@@ -166,6 +166,7 @@ impl dyn DesktopApp + '_ {
     fn cancel_popups(&mut self) { self.driver(|rt, app| rt.cancel_popups(app)); }
     fn cancel_file_dialogs(&mut self) { self.driver(|rt, app| rt.cancel_file_dialogs(app)); }
     fn cancel_shares(&mut self) { self.driver(|rt, app| rt.cancel_shares(app)); }
+    fn cancel_auth_sessions(&mut self) { self.driver(|rt, app| rt.cancel_auth_sessions(app)); }
     fn cancel_user_presence(&mut self) { self.driver(|rt, app| rt.cancel_user_presence(app)); }
     fn open_popup_headless(&mut self) { self.driver(|rt, app| rt.open_popup_headless(app)); }
     fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), rune_el::popup_menu::PopupMenuError> {
@@ -364,6 +365,7 @@ impl Window {
         ) {
             app.rest_after = after;
         }
+        app.window_options.copy_runtime_overrides(&options);
         let own = app.try_resolve_args(inherited_window_args(args, selected))?;
         let (initial_gpu, frame_sink, comp) = (app.gpu.take().map(Arc::new), app.frame_sink.take(), app.compositor.take());
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
@@ -555,6 +557,7 @@ impl Window {
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
+        self.app.cancel_auth_sessions();
         self.app.cancel_user_presence();
         self.app.rt_mut().cancel_pointer();
         self.publish();
@@ -579,6 +582,7 @@ impl Window {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
+            self.app.cancel_auth_sessions();
             self.app.cancel_user_presence();
             self.app.drop_compositor();
             self.renderer = None;

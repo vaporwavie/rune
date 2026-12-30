@@ -77,7 +77,7 @@ impl Gpu {
             Err(DisplayDeviceError::NoHardwareAdapter(msg)) => {
                 Err(DisplayDeviceError::NoHardwareAdapter(msg))
             }
-            Err(DisplayDeviceError::Failed(error)) if can_switch_backend => {
+            Err(DisplayDeviceError::NoAdapter(error) | DisplayDeviceError::Failed(error)) if can_switch_backend => {
                 Self::try_picked_once(
                     switch_backend(&error),
                     None,
@@ -123,6 +123,8 @@ impl Gpu {
     ) -> Result<Gpu, DisplayDeviceError> {
         let app_choice = Self::evaluate_app_selector_unlocked(&instance);
         let mut pending = Vec::new();
+        #[cfg(feature = "native-surface")]
+        let mut pending_notify = None;
         let mut report_pick_failure = false;
         let result = {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,15 +137,21 @@ impl Gpu {
                 hardware_only,
                 app_choice,
                 &mut pending,
+                #[cfg(feature = "native-surface")]
+                &mut pending_notify,
                 &mut report_pick_failure,
             )
         };
         if report_pick_failure
-            && let Err(DisplayDeviceError::Failed(error)) = &result
+            && let Err(DisplayDeviceError::NoAdapter(error) | DisplayDeviceError::Failed(error)) = &result
         {
             crate::gpu::pick::report_failure(error);
         }
         emit_device_fallbacks(pending);
+        #[cfg(feature = "native-surface")]
+        if let Some(notify) = pending_notify {
+            notify.dispatch();
+        }
         result
     }
 
@@ -158,6 +166,8 @@ impl Gpu {
         hardware_only: bool,
         app_choice: Option<Option<usize>>,
         pending: &mut Vec<(rune_core::diagnostic::DiagnosticCode, String)>,
+        #[cfg(feature = "native-surface")]
+        pending_notify: &mut Option<crate::native_surface::PendingDeviceNotify>,
         report_pick_failure: &mut bool,
     ) -> Result<Gpu, DisplayDeviceError> {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
@@ -166,14 +176,19 @@ impl Gpu {
         #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
         let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only, app_choice) {
             Ok(pick) => pick,
-            Err(crate::gpu::pick::PickError::NoHardwareAdapter(msg)) => {
-                return Err(DisplayDeviceError::NoHardwareAdapter(msg));
-            }
-            Err(crate::gpu::pick::PickError::Unavailable(error)) => {
-                *report_pick_failure = true;
-                return Err(DisplayDeviceError::Failed(error));
+            Err(err) => {
+                if !matches!(err, crate::gpu::pick::PickError::NoHardwareAdapter(_)) {
+                    *report_pick_failure = true;
+                }
+                // On Windows, `dxgi::pick` also reports transient hardware probe errors
+                // (such as `E_OUTOFMEMORY` and `DXGI_ERROR_DEVICE_REMOVED`) as `Unavailable`.
+                return Err(Self::classify_pick_error(err, cfg!(target_os = "windows")));
             }
         };
+        if let Some(msg) = pick.selector_rejection_message() {
+            rune_core::eprintln_lossy!("rune: {msg}");
+            pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
+        }
         let policy = pick.policy();
         let effective_hardware_only = hardware_only && policy == Policy::Automatic;
         let compositor = pick.compositor().map(str::to_owned);
@@ -200,7 +215,10 @@ impl Gpu {
         let mut event = match Self::device_on(&adapter, wanted) {
             Ok((device, queue)) => {
                 crate::marks::mark("gpu.device");
-                #[cfg(feature = "native-surface")] crate::native_surface::note_device(&device, draws_surfaces);
+                #[cfg(feature = "native-surface")]
+                {
+                    *pending_notify = Some(crate::native_surface::note_device_deferred(&device, draws_surfaces));
+                }
                 return Ok(Gpu::made(instance, adapter, device, queue, draws_surfaces));
             }
             Err(error) => Event::Failed { kind: Failure::DeviceCreate, error },
@@ -236,7 +254,10 @@ impl Gpu {
                             );
                             eprintln!("rune: {msg}");
                             pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
-                            #[cfg(feature = "native-surface")] crate::native_surface::note_device(&device, draws_surfaces);
+                            #[cfg(feature = "native-surface")]
+                            {
+                                *pending_notify = Some(crate::native_surface::note_device_deferred(&device, draws_surfaces));
+                            }
                             return Ok(Gpu::made(instance, adapters[index].clone(), device, queue, draws_surfaces));
                         }
                         Err(error) => {
@@ -281,6 +302,29 @@ impl Gpu {
     /// Drops software and NVIDIA Kepler `NVK` fallback candidates during hardware-only automatic
     /// selection (`hardware_only && policy == Policy::Automatic`), returning `true` if any were
     /// removed so callers can report `NoHardwareAdapter` instead of `Failed`.
+    /// Maps a [`crate::gpu::pick::PickError`] into [`DisplayDeviceError`], keeping transient probe
+    /// failures (and Windows DXGI `Unavailable` when `treat_unavailable_as_failed` is true) on
+    /// `Failed` so handover continues retrying instead of settling permanently.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn classify_pick_error(
+        err: crate::gpu::pick::PickError,
+        treat_unavailable_as_failed: bool,
+    ) -> DisplayDeviceError {
+        match err {
+            crate::gpu::pick::PickError::NoHardwareAdapter(msg) => {
+                DisplayDeviceError::NoHardwareAdapter(msg)
+            }
+            crate::gpu::pick::PickError::ProbeFailed(error) => DisplayDeviceError::Failed(error),
+            crate::gpu::pick::PickError::Unavailable(error) => {
+                if treat_unavailable_as_failed {
+                    DisplayDeviceError::Failed(error)
+                } else {
+                    DisplayDeviceError::NoAdapter(error)
+                }
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn filter_hardware_only_fallbacks<T>(
         ordered: &mut Vec<usize>,
@@ -315,7 +359,7 @@ impl Gpu {
     /// 16 KiB Android GLES UBOs), taking adapter resolution, alignment, and buffer sizes, clamping
     /// remaining fields to `adapter_limits` via `or_worse_values_from` (so compute-less GLES ES
     /// 3.0 adapters with zero compute/storage limits succeed for Rune's fragment renderer), and
-    /// capping `max_non_sampler_bindings` at `MAX_VIEWS` (16,384) to limit D3D12 heap commit.
+    /// capping `max_non_sampler_bindings` at `MAX_VIEWS` (32,768) to limit D3D12 heap commit.
     #[cfg(not(target_arch = "wasm32"))]
     fn required_device_limits_baseline(adapter_limits: &rune_gpu::Limits, max_immediate_size: u32) -> rune_gpu::Limits {
         let defaults = rune_gpu::Limits::default();
@@ -425,7 +469,7 @@ impl Gpu {
         // Linux Vulkan 1.1+ dmabuf imports for biplanar `NV12` / `P010` video surfaces.
         #[cfg(all(feature = "native-surface", target_os = "linux"))]
         let features = features | rune_gpu::Features::TEXTURE_FORMAT_NV12 | rune_gpu::Features::TEXTURE_FORMAT_P010;
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         let features = features | rune_gpu::Features::PIPELINE_CACHE;
         features
     }
@@ -442,10 +486,9 @@ impl Gpu {
             required_features,
             required_limits,
             experimental_features,
-            // Defaults to `MemoryUsage` (4..8 MiB device, 4..4 MiB host blocks via `Manual`,
-            // tighter than wgpu's 8..64 MiB / 4..32 MiB preset and `Performance`'s 128..256 MiB /
-            // 64..128 MiB blocks). Callers can override at startup via `App::gpu_memory_policy`
-            // or `set_gpu_memory_policy`.
+            // Forwarded from `App::gpu_memory_policy` / `set_gpu_memory_policy` for descriptor
+            // compatibility; Rune's first-party DX12 and Vulkan backends currently ignore
+            // `memory_hints` and use fixed 4 MiB heaps/slabs (see `GpuMemoryPolicy`).
             memory_hints: crate::gpu::memory::wgpu_hints(),
             trace: Default::default(),
         }))
@@ -458,32 +501,73 @@ impl Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn pick_first_adapter_quiet_with_requirement(
+        instance: &rune_gpu::Instance, surface: Option<&rune_gpu::Surface<'_>>,
+        policy_override: Option<crate::gpu::fallback::Policy>, translucent: bool,
+        hardware_only: bool,
+    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), crate::render::surface_setup::SurfaceSetupFailure> {
+        use crate::gpu::fallback::Policy;
+        use crate::gpu::pick::PickError;
+        use crate::render::surface_setup::SurfaceSetupFailure;
+        let app_choice = Self::evaluate_app_selector_unlocked(instance);
+        let (adapter, policy, compositor, rejection) = {
+            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
+            let effective_hardware_only = hardware_only && policy_override != Some(Policy::Pinned);
+            let pick = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
+                instance, surface, false, effective_hardware_only, app_choice,
+            )
+            .map_err(|err| match err {
+                PickError::NoHardwareAdapter(msg) => SurfaceSetupFailure::NoHardwareAdapter(msg),
+                PickError::Unavailable(message) | PickError::ProbeFailed(message) => {
+                    SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message }.into()
+                }
+            })?;
+            let rejection = pick.selector_rejection_message();
+            let policy = policy_override.unwrap_or_else(|| pick.policy());
+            let compositor = pick.compositor().map(str::to_owned);
+            let adapter = match surface {
+                Some(s) if translucent && !pick.from_env() => crate::render::translucency::prefer(instance, s, &pick),
+                _ => pick.adapter,
+            };
+            if effective_hardware_only && policy == Policy::Automatic {
+                let info = adapter.get_info();
+                if crate::gpu::pick::is_auto_deferred_info(&info) {
+                    let label = if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name };
+                    return Err(SurfaceSetupFailure::NoHardwareAdapter(format!("only software GPU adapter available ({label})")));
+                }
+            }
+            crate::marks::mark("gpu.adapter");
+            if !crate::marks::noted("adapter") {
+                crate::marks::note("adapter", Box::leak(adapter.get_info().name.into_boxed_str()));
+            }
+            (adapter, policy, compositor, rejection)
+        };
+        if let Some(msg) = rejection {
+            crate::gpu::pick::report_selector_rejection(&msg);
+        }
+        Ok((adapter, policy, compositor))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn pick_first_adapter_quiet(
         instance: &rune_gpu::Instance, surface: Option<&rune_gpu::Surface<'_>>,
         policy_override: Option<crate::gpu::fallback::Policy>, translucent: bool,
     ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
-        let app_choice = Self::evaluate_app_selector_unlocked(instance);
-        let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
-        let pick = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
-            instance,
-            surface,
-            false,
-            false,
-            app_choice,
-        )
-        .map_err(|err| SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message: err.into_message() })?;
-        let policy = policy_override.unwrap_or_else(|| pick.policy());
-        let compositor = pick.compositor().map(str::to_owned);
-        crate::marks::mark("gpu.adapter");
-        if !crate::marks::noted("adapter") {
-            crate::marks::note("adapter", Box::leak(pick.adapter.get_info().name.into_boxed_str()));
-        }
-        let adapter = match surface {
-            Some(s) if translucent && !pick.from_env() => crate::render::translucency::prefer(instance, s, &pick),
-            _ => pick.adapter,
-        };
-        Ok((adapter, policy, compositor))
+        Self::pick_first_adapter_quiet_with_requirement(instance, surface, policy_override, translucent, false)
+            .map_err(crate::render::surface_setup::SurfaceSetupFailure::into_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn pick_first_adapter_with_requirement(
+        instance: &rune_gpu::Instance, surface: Option<&rune_gpu::Surface<'_>>,
+        policy_override: Option<crate::gpu::fallback::Policy>, translucent: bool,
+        hardware_only: bool,
+    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), crate::render::surface_setup::SurfaceSetupFailure> {
+        Self::pick_first_adapter_quiet_with_requirement(instance, surface, policy_override, translucent, hardware_only)
+            .inspect_err(|err| if let crate::render::surface_setup::SurfaceSetupFailure::Error(err) = err {
+                crate::gpu::pick::report_failure(&err.message);
+            })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -491,8 +575,8 @@ impl Gpu {
         instance: &rune_gpu::Instance, surface: Option<&rune_gpu::Surface<'_>>,
         policy_override: Option<crate::gpu::fallback::Policy>, translucent: bool,
     ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
-        Self::pick_first_adapter_quiet(instance, surface, policy_override, translucent)
-            .inspect_err(|err| crate::gpu::pick::report_failure(&err.message))
+        Self::pick_first_adapter_with_requirement(instance, surface, policy_override, translucent, false)
+            .map_err(crate::render::surface_setup::SurfaceSetupFailure::into_error)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -545,7 +629,7 @@ mod tests {
         );
         assert_eq!(
             optional.contains(rune_gpu::Features::PIPELINE_CACHE),
-            cfg!(any(target_os = "android", target_os = "linux", target_os = "macos")),
+            cfg!(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")),
         );
 
         // Explicit compositor features pass through alongside Rune's optional defaults.

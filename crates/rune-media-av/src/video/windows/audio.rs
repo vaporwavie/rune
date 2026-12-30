@@ -27,7 +27,7 @@ use self::stream::{
     wait_control,
 };
 use super::super::pcm::decode_f32_samples;
-use super::super::playout::{Drift, Feed, Playout};
+use super::super::playout::{Drift, Feed, Playout, is_audible_rate};
 use super::machine::Anchor;
 use super::mf::Sound;
 use crate::audio::wasapi::{
@@ -180,7 +180,11 @@ pub(super) struct Output {
 }
 
 impl Output {
-    pub(super) fn open(queue: &Queue, clock: Arc<Clock>) -> Result<Self, String> {
+    pub(super) fn open(
+        queue: &Queue,
+        clock: Arc<Clock>,
+        device_id: Option<String>,
+    ) -> Result<Self, String> {
         let wake = create_wake_event()?;
         let stream = {
             let mut feed = lock(&queue.feed);
@@ -203,18 +207,18 @@ impl Output {
                 }
             };
             {
-                match DeviceMonitor::new(thread_wake.clone()) {
+                match DeviceMonitor::new(thread_wake.clone(), device_id.is_none()) {
                     Ok(monitor) => {
                         monitor.set_disconnected(true);
-                        let initial = match monitor.open_stream(sound) {
+                        let initial = match monitor.open_stream(sound, device_id.as_deref()) {
                             Ok(s) => Ok(Ok(s)),
                             Err(err) if should_start_detached(err.kind) => Ok(Err(err.kind)),
                             Err(err) => Err(err.message),
                         };
                         match initial {
                             Ok(init) if ready.send(Ok(())).is_ok() => run_worker(
-                                monitor, init, &thread_feed, stream, &thread_clock, sound,
-                                &thread_wake,
+                                monitor, init, device_id, &thread_feed, stream, &thread_clock,
+                                sound, &thread_wake,
                             ),
                             Ok(_) => {}
                             Err(e) => {
@@ -334,6 +338,7 @@ enum RenderStep {
 struct WorkerState<'a> {
     monitor: DeviceMonitor,
     device: Option<Stream>,
+    target_device: Option<String>,
     feed: &'a Mutex<Feed>,
     stream_id: u64,
     clock: &'a Clock,
@@ -354,7 +359,7 @@ impl WorkerState<'_> {
     fn clock_pos(&self, now: Instant) -> Option<f64> {
         self.clock
             .get()
-            .filter(|a| (a.rate - 1.0).abs() < 1e-6)
+            .filter(|a| is_audible_rate(a.rate))
             .map(|a| a.position(now))
     }
 
@@ -439,6 +444,7 @@ impl WorkerState<'_> {
 fn run_worker(
     monitor: DeviceMonitor,
     initial: Result<Stream, WasapiErrorKind>,
+    target_device: Option<String>,
     feed: &Mutex<Feed>,
     stream_id: u64,
     clock: &Clock,
@@ -463,6 +469,7 @@ fn run_worker(
     let mut state = WorkerState {
         monitor,
         device,
+        target_device,
         feed,
         stream_id,
         clock,
@@ -516,7 +523,7 @@ fn run_worker(
         }
 
         let default_changed = state.monitor.take_default_changed();
-        if default_changed && state.device.is_some() {
+        if default_changed && state.device.is_some() && state.target_device.is_none() {
             let current_id = state.device.as_ref().and_then(|s| s.device_id.as_deref());
             if state.monitor.default_endpoint_differs(current_id) {
                 let now_pos = state.clock_pos(now);
@@ -527,7 +534,7 @@ fn run_worker(
             }
         }
 
-        let anchor = state.clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6);
+        let anchor = state.clock.get().filter(|a| is_audible_rate(a.rate));
         let Some(anchor) = anchor else {
             let mut interrupted = false;
             let mut went_broken = false;
@@ -552,10 +559,14 @@ fn run_worker(
         };
 
         if state.device.is_none() {
-            let endpoint_notified = state.monitor.take_endpoint_available() || default_changed;
+            let endpoint_notified = state.monitor.take_endpoint_available()
+                || (default_changed && state.target_device.is_none());
             let now_pos = anchor.position(now);
             match state.recovery.poll_reopen(now, endpoint_notified) {
-                ReopenDecision::Attempt => match state.monitor.open_stream(sound) {
+                ReopenDecision::Attempt => match state
+                    .monitor
+                    .open_stream(sound, state.target_device.as_deref())
+                {
                     Ok(stream) => {
                         state.device = Some(stream);
                         state.monitor.set_disconnected(false);
@@ -569,7 +580,7 @@ fn run_worker(
                         wait_control(state.wake, wait_ms);
                         continue;
                     }
-                },
+                }
                 ReopenDecision::Wait { wait_ms } => {
                     state.discard_disconnected(now_pos);
                     wait_control(state.wake, wait_ms);
@@ -597,7 +608,7 @@ fn run_worker(
             if !still_alive || !same_flush || state.monitor.default_changed() {
                 continue;
             }
-            let Some(fresh) = state.clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6) else {
+            let Some(fresh) = state.clock.get().filter(|a| is_audible_rate(a.rate)) else {
                 continue;
             };
             fresh
@@ -677,13 +688,12 @@ fn run_worker(
                                 );
                                 let want = anchor.position(heard);
                                 let heard_pos = anchor.position(now);
-                                let off = guard.fill(
+                                let off = guard.fill_at_rate(
                                     &mut state.playout,
                                     &mut state.scratch,
                                     state.channels,
                                     state.rate,
-                                    want,
-                                    heard_pos,
+                                    want, heard_pos, anchor.rate,
                                 );
                                 FillOutcome::Filled(off)
                             }
@@ -775,7 +785,7 @@ fn run_worker(
             let since_start =
                 state.since.map(|t| rune_core::time::now().saturating_duration_since(t));
             if let Some(nudge) = state.drift.observe(off, since_start) {
-                state.clock.nudge(anchor, nudge);
+                state.clock.nudge(anchor, nudge * anchor.rate);
             }
         }
     }

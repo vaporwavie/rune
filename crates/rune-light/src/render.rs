@@ -13,28 +13,113 @@ impl LightRenderer {
     pub fn render(
         &mut self,
         device: &rune_gpu::Device,
-        _queue: &rune_gpu::Queue,
+        queue: &rune_gpu::Queue,
         encoder: &mut rune_gpu::CommandEncoder,
         scene: &Scene<'_>,
         base: &rune_gpu::TextureView,
         text: &rune_gpu::TextureView,
         target: &rune_gpu::TextureView,
     ) -> bool {
+        static EMPTY_POLYGONS: PolygonBuffer = PolygonBuffer::new();
+        self.render_with_polygons(device, queue, encoder, scene, &EMPTY_POLYGONS, base, text, target)
+    }
+
+    /// Like [`LightRenderer::render`], also supplying the [`PolygonBuffer`] referenced by any
+    /// [`FLAG_POLYGON`] primitives in `scene.prims`.
+    ///
+    /// Polygon edge storage on the GPU is allocated lazily on the first non-empty `polygons` frame
+    /// and released when an idle frame returns `false`. Any [`FLAG_POLYGON`] primitive whose edge
+    /// range falls outside `polygons` is safely ignored by the shaders.
+    #[allow(clippy::too_many_arguments)] // Mirrors `render` with the optional polygon edge buffer.
+    pub fn render_with_polygons(
+        &mut self,
+        device: &rune_gpu::Device,
+        _queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        scene: &Scene<'_>,
+        polygons: &PolygonBuffer,
+        base: &rune_gpu::TextureView,
+        text: &rune_gpu::TextureView,
+        target: &rune_gpu::TextureView,
+    ) -> bool {
         let any_emit = scene.prims.iter().any(|p| p.flags() & FLAG_EMISSIVE != 0) || scene.emission.is_some();
         if scene.lights.is_empty() && !(any_emit && scene.settings.gi.is_some()) {
+            self.release_gi_targets();
+            let prims_shrunk = self.prims.shrink_if_oversized(device, 0, PRIM_MIN_BYTES);
+            let poly_dropped = self.poly_edges.take().is_some();
+            if prims_shrunk || poly_dropped {
+                self.rebind_prims(device);
+                self.scene_bg.clear();
+                if prims_shrunk {
+                    self.comp_bg.clear();
+                    self.t.uploads.a = None;
+                }
+                if poly_dropped {
+                    self.t.uploads.c = None;
+                }
+            }
             return false;
         }
         let s = &scene.settings;
-        if self.prims.ensure(device, scene.prims.len()) {
+        let used_bytes = (scene.prims.len() as u64).saturating_mul(std::mem::size_of::<Prim>() as u64);
+        let mut prims_replaced = self.prims.shrink_if_oversized(device, used_bytes, PRIM_MIN_BYTES);
+        prims_replaced |= self.prims.ensure(device, scene.prims.len());
+        let raw_edges = polygons.edges();
+        let edges = &raw_edges[..raw_edges.len().min(MAX_POLYGON_EDGES)];
+        let poly_replaced = if edges.is_empty() {
+            self.poly_edges
+                .as_mut()
+                .is_some_and(|buf| buf.shrink_if_oversized(device, 0, POLY_MIN_BYTES))
+        } else if let Some(buf) = self.poly_edges.as_mut() {
+            let poly_bytes = (edges.len() as u64).saturating_mul(std::mem::size_of::<[f32; 4]>() as u64);
+            let mut replaced = buf.shrink_if_oversized(device, poly_bytes, POLY_MIN_BYTES);
+            replaced |= buf.ensure(device, edges.len());
+            replaced
+        } else {
+            let buf = rune_staging::GrowBuffer::new(
+                device,
+                "light poly edges",
+                rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
+                std::mem::size_of::<[f32; 4]>(),
+                INITIAL_POLY_EDGES.max(edges.len()),
+                0,
+            );
+            self.poly_edges = Some(buf);
+            true
+        };
+        if prims_replaced || poly_replaced {
             self.rebind_prims(device);
+            self.scene_bg.clear();
+            if prims_replaced {
+                self.comp_bg.clear();
+                self.t.uploads.a = None;
+            }
+            if poly_replaced {
+                self.t.uploads.c = None;
+            }
         }
-        if !scene.prims.is_empty() {
-            self.staging.write_buffer(self.prims.buffer(), 0, bytemuck::cast_slice(scene.prims));
+        self.t.uploads.sync_lost(self.staging.lost());
+        targets::upload_slice_if_changed(
+            &self.staging,
+            self.prims.buffer(),
+            bytemuck::cast_slice(scene.prims),
+            &mut self.t.uploads.a,
+        );
+        if let Some(buf) = self.poly_edges.as_ref() {
+            targets::upload_slice_if_changed(
+                &self.staging,
+                buf.buffer(),
+                bytemuck::cast_slice(edges),
+                &mut self.t.uploads.c,
+            );
         }
         let nl = scene.lights.len().min(MAX_LIGHTS);
-        if nl > 0 {
-            self.staging.write_buffer(&self.lights, 0, bytemuck::cast_slice(&scene.lights[..nl]));
-        }
+        targets::upload_slice_if_changed(
+            &self.staging,
+            &self.lights,
+            bytemuck::cast_slice(&scene.lights[..nl]),
+            &mut self.t.uploads.b,
+        );
         let zmax = scene.prims.iter().filter(|p| p.flags() & FLAG_OCCLUDER != 0).fold(0.0f32, |m, p| m.max(p.z[1]));
         let shafts = scene.lights.iter().any(|l| l.extra[0] > 0.0);
         let gi = s.gi.filter(|g| any_emit || (g.bounce > 0.0 && nl > 0));
@@ -49,7 +134,11 @@ impl LightRenderer {
             self.gi_targets(device);
             if self.inspect {
                 self.own_targets(device);
+            } else {
+                self.release_own_targets();
             }
+        } else {
+            self.release_gi_targets();
         }
         self.timed = self.timing() && self.timestamps;
         if self.timed && self.query.is_none() {
@@ -66,9 +155,10 @@ impl LightRenderer {
             text: [s.text.floor, s.text.ceiling, s.text.lit, s.text.specular],
             gi: [g.strength, g.air, g.bounce, g.absorption],
             bg: [s.background_gloss, s.background_roughness, s.contact_ao, s.rim],
-            ext: [s.albedo_floor, g.emission, packed.headroom, 0.0],
+            ext: [s.albedo_floor, g.emission, packed.headroom, edges.len() as f32],
         };
-        self.staging.write_buffer(&self.frame, 0, bytemuck::bytes_of(&fu.to_words()));
+        let words = fu.to_words();
+        self.t.uploads.write_uniform(&self.staging, &self.uniforms, bytemuck::bytes_of(&words));
         self.staging.flush(encoder);
 
         let query = self.query.as_ref().filter(|_| self.timed);
@@ -148,7 +238,8 @@ impl LightRenderer {
                 pass.set_bind_group(0, &self.gi_bg0, &[]);
                 f(&mut pass);
             };
-            let scene_bg = self.scene_bg.get((self.prims.buffer().clone(), scene.emission.cloned()), || {
+            let poly_buf = self.poly_edges.as_ref().map_or(&self.lights, rune_staging::GrowBuffer::buffer);
+            let scene_bg = self.scene_bg.get((self.prims.buffer().clone(), poly_buf.clone(), scene.emission.cloned()), || {
                 bind(
                     device,
                     &self.scene_bgl,
@@ -160,6 +251,7 @@ impl LightRenderer {
                         smp.clone(),
                         tv(&gt.scene_emit),
                         tv(&gt.scene_occ),
+                        poly_buf.as_entire_binding(),
                     ],
                 )
             });
@@ -207,7 +299,7 @@ impl LightRenderer {
                 device,
                 &self.comp_bgl,
                 [
-                    self.frame.as_entire_binding(),
+                    frame_binding(&self.uniforms),
                     self.prims.as_entire_binding(),
                     self.lights.as_entire_binding(),
                     tv(base),

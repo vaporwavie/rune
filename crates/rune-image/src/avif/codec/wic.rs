@@ -19,10 +19,11 @@ use rune_win32::Win32::System::Com::{
 };
 
 use super::super::checked_rgba_bytes_with;
+use super::super::color::NclxColor;
 use super::super::limits::too_large;
 use super::dynlib::DynLib;
 use super::{BackendError, DecodedAvif, invalid};
-use crate::ImageLimits;
+use crate::{ColorGamut, ImageLimits};
 
 /// `CLSID_WICImagingFactory2` (`wincodec.h`).
 const CLSID_WIC_IMAGING_FACTORY_2: Guid = Guid::from_values(
@@ -319,8 +320,10 @@ pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<DecodedAv
     pixels
         .try_reserve_exact(byte_len)
         .map_err(|_| BackendError::Fatal(too_large()))?;
-    pixels.resize(byte_len, 0);
-    // SAFETY: `conv` is initialized and `pixels` has `buf_len == height * stride` writable bytes.
+    // SAFETY: `conv` is initialized to `GUID_WIC_PIXEL_FORMAT_32BPP_RGBA` over the `width × height`
+    // frame, `width >= 1`, `height >= 1`, and `pixels` has spare capacity for
+    // `buf_len == byte_len == height * stride` writable bytes (no `&mut [u8]` is formed).
+    // `IWICBitmapSource::CopyPixels` takes a raw `*mut u8` destination without reading it.
     let hr = unsafe {
         (conv.vtbl().copy_pixels)(
             conv.as_raw(),
@@ -333,12 +336,18 @@ pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<DecodedAv
     if hr.is_err() {
         return Err(map_wic_err("CopyPixels", hr));
     }
+    // SAFETY: `CopyPixels` succeeded with `prc = NULL` (full `width × height` frame), 4 bytes per
+    // pixel (`32bppRGBA`), and tightly packed `stride == width * 4` (`0` padding bytes), so all
+    // `byte_len == height * stride` bytes within `pixels`'s reserved capacity are initialized.
+    unsafe { pixels.set_len(byte_len) };
     Ok(DecodedAvif {
         width,
         height,
         pixels,
-        icc_applied: false,
+        color_applied: false,
         orientation_applied: false,
+        gamut: ColorGamut::Srgb,
+        cicp: NclxColor::UNSPECIFIED,
     })
 }
 

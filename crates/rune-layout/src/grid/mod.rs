@@ -1,14 +1,16 @@
 //! Lazy-hooked iterative CSS Grid solver (`UniformGrid` fast path -> general unnamed CSS Grid).
 
 mod auto_place;
+mod finalize;
 mod measure;
+mod occupancy;
 mod place;
 mod setup;
 mod track;
 mod uniform;
 
 #[cfg(test)]
-pub(crate) use auto_place::Occupancy;
+pub(crate) use occupancy::Occupancy;
 pub(crate) use setup::enter_grid;
 
 use crate::geom::{AbstractAxis, AvailableSpace, Line, MaybeMath, Point, Rect, Size};
@@ -18,7 +20,7 @@ use crate::store::SlotId;
 use crate::types::{
     AlignContent, AlignItemsKeyword, AxisStaticAlign, AxisStaticEdge,
     AxisStaticPosition, Baselines, BoxGenerationMode, DetailedLayoutInfo, Direction,
-    Layout, LayoutInput, LayoutOutput, OofCandidate, OofCandidates,
+    LayoutInput, LayoutOutput, OofCandidate, OofCandidates,
     OofPositioningArea, RequestedAxis, RunMode,
 };
 
@@ -321,7 +323,6 @@ pub(crate) fn step_grid(
                     let child = SlotId(solver.store.curr_children[c_start + order]);
                     let cs = &solver.store.styles[child.0 as usize];
                     if cs.box_generation_mode() == BoxGenerationMode::None {
-                        solver.store.set_box_layout(child.0 as usize, &Layout::with_order(order as u32));
                         clear_hidden_subtree(solver.store, child);
                         continue;
                     }

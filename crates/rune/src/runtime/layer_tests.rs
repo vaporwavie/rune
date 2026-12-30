@@ -161,7 +161,7 @@ fn dissolve_keeps_opaque_coverage_and_isolates_each_state() {
         rt.state.0.set(1.0 - t); rt.state.1.set(t); rt.frame(0.0);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (32, 16));
         if t == 0.0 || t == 1.0 {
-            assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER), "no dissolve scope at rest");
+            assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)), "no dissolve scope at rest");
             assert_eq!(renderer.layer_stats().extra_passes, 0);
         } else {
             assert!(renderer.layers_fx().targets[0].is_some(), "mid-fade dissolve must isolate");
@@ -224,7 +224,7 @@ fn dissolve_samples_sequence_opacity_before_selecting_scopes() {
     let mut rt = Runtime::new((), view, (32.0, 16.0), Env::new(true, 1.0));
     for (dt, active) in [(0.0, false), (0.5, true), (0.5, false)] {
         rt.frame(dt);
-        assert_eq!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER), active);
+        assert_eq!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Layer)), active);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (32, 16));
         let out = pixels(&gpu, &renderer, &target);
         // On 8-bit SDR Rgba8Unorm layers, complementary One/One additive draws at t = 0.5 can round to 254/255.
@@ -311,8 +311,8 @@ fn live_group_opacity_changes_scopes_without_view_or_layout_work() {
     alpha.set(0.5);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.commits, commits);
-    assert_eq!(rt.instances.first().unwrap().params[1], KIND_LAYER);
-    assert_eq!(rt.instances.last().unwrap().params[1], KIND_LAYER_END);
+    assert_eq!(rt.instances.first().unwrap().kind(), Some(crate::render::Kind::Layer));
+    assert_eq!(rt.instances.last().unwrap().kind(), Some(crate::render::Kind::LayerEnd));
     assert_eq!(rt.instances[1].fill[3], 1.0);
     alpha.set(0.0);
     rt.frame(1.0 / 60.0);
@@ -339,8 +339,8 @@ fn isolated_exit_descendants_stay_inside_their_fading_parent() {
     rt.set_srgb_blend(false);
     rt.frame(0.0);
     rt.state = false; rt.invalidate(); rt.frame(0.0);
-    let start = rt.instances.iter().position(|i| i.params[1] == KIND_LAYER).unwrap();
-    let end = rt.instances.iter().position(|i| i.params[1] == KIND_LAYER_END).unwrap();
+    let start = rt.instances.iter().position(|i| i.kind() == Some(crate::render::Kind::Layer)).unwrap();
+    let end = rt.instances.iter().position(|i| i.kind() == Some(crate::render::Kind::LayerEnd)).unwrap();
     assert_eq!(end - start, 3, "both retained descendants share the scope");
     assert_eq!(rt.instances[end + 1].fill, [0.0, 0.0, 1.0, 1.0], "sibling paints outside the group");
 }
@@ -370,7 +370,7 @@ fn single_leaf_groups_keep_the_direct_path_and_springs_stay_live() {
     let a = rt.instances[0].fill[3];
     rt.frame(1.0 / 60.0);
     let b = rt.instances[0].fill[3];
-    assert_eq!(rt.instances[0].params[1], KIND_LAYER);
+    assert_eq!(rt.instances[0].kind(), Some(crate::render::Kind::Layer));
     assert!(b < a && b > 0.5, "spring samples change the group each presentation: {a} -> {b}");
     assert_eq!(rt.stats.commits, commits);
 }
@@ -403,7 +403,8 @@ fn clipped_single_draw_fades_do_not_allocate_targets() {
         for video in [false, true] {
             let mut rt = Runtime::new((video.then(|| surface.clone()), mode), view, (64.0, 48.0), Env::new(true, 1.0));
             rt.frame(0.0);
-            assert!(rt.instances.iter().all(|i| i.params[1] != KIND_LAYER));
+            assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
+            renderer.set_spatial_nodes(rt.spatial_nodes());
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 48));
             renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (64, 48));
             assert_eq!(renderer.layer_stats().targets, 0, "mode={mode} video={video}");
@@ -436,7 +437,7 @@ fn opacity_motion_samples_group_alpha_until_the_terminal_frame() {
     let commits = rt.stats.commits;
     rt.frame(0.05);
     let first = rt.instances[0].fill[3];
-    assert_eq!(rt.instances[0].params[1], KIND_LAYER);
+    assert_eq!(rt.instances[0].kind(), Some(crate::render::Kind::Layer));
     rt.frame(0.05);
     assert!(rt.instances[0].fill[3] < first);
     assert_eq!(rt.instances[1].fill[3], 1.0);
@@ -669,5 +670,86 @@ fn pinned_layer_composite_matches_uber_shader_pixels() {
 
         let max_diff = reference.iter().zip(&specialized).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
         assert!(max_diff <= 1, "{format:?}: pinned layer composite drifted by {max_diff} LSB");
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pinned_opaque_layer_composite_matches_blended_and_fails_closed() {
+    use std::sync::atomic::Ordering;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let wgsl = variant::pinned_classic_wgsl(Kind::Layer.as_u32()).expect("pinned classic layer wgsl");
+
+    let bg = rect([0.0, 0.0, 48.0, 32.0], [0.15, 0.2, 0.3, 1.0]);
+    let card_bounds = [6.0, 4.0, 36.0, 24.0];
+    let card_fill = rect(card_bounds, [0.9, 0.3, 0.2, 1.0]);
+    let inner = rect([12.0, 8.0, 20.0, 12.0], [0.2, 0.8, 0.4, 0.7]);
+
+    // 1. Unclipped cached opaque card (includes 1 px `GROW_RECT_PAD` transparent halo).
+    let mut cached_unclipped = Instance::begin_layer([5.0, 3.0, 38.0, 26.0], NO_CLIP, LayerSpec::default());
+    cached_unclipped.params[3] = 1.0;
+    cached_unclipped.radii = pack_u64_f32(101);
+    cached_unclipped.uv = pack_u64_f32(1);
+
+    // 2. Hard integer-clipped cached opaque card (clip cuts into the card).
+    let mut cached_clipped = Instance::begin_layer(card_bounds, [10.0, 6.0, 34.0, 22.0], LayerSpec::default());
+    cached_clipped.params[3] = 1.0;
+    cached_clipped.radii = pack_u64_f32(102);
+    cached_clipped.uv = pack_u64_f32(2);
+
+    // 3. Full-rect isolated opaque layer (no halo, no clip).
+    let isolated_full = Instance::begin_layer(card_bounds, [6.0, 4.0, 42.0, 28.0], LayerSpec::default()).isolated();
+
+    // 4. Fail-closed cases: opacity < 1, rounded clip, fractional clip, non-opaque interior,
+    //    and circular cutout hole.
+    let dim_layer = Instance::begin_layer(card_bounds, NO_CLIP, LayerSpec { opacity: 0.7, ..Default::default() });
+    let mut round_layer = Instance::begin_layer(card_bounds, [6.0, 4.0, 42.0, 28.0], LayerSpec::default());
+    round_layer.fade[3] = pack_clip_radii([6.0, 4.0, 42.0, 28.0], [6.0; 4]);
+    let frac_clip = Instance::begin_layer(card_bounds, [8.5, 4.0, 40.0, 28.0], LayerSpec::default()).isolated();
+    let mut hole_layer = Instance::begin_layer(card_bounds, NO_CLIP, LayerSpec::default());
+    hole_layer.radii = [20.0, 16.0, 3.0, 6.0];
+    let semi_layer = Instance::begin_layer(card_bounds, NO_CLIP, LayerSpec::default()).isolated();
+
+    let cases: [(&str, Vec<Instance>, u64); 8] = [
+        ("cached_unclipped_halo", vec![bg, cached_unclipped, card_fill, inner, Instance::end_layer()], 1),
+        ("cached_hard_clipped", vec![bg, cached_clipped, card_fill, inner, Instance::end_layer()], 1),
+        ("isolated_full", vec![bg, isolated_full, card_fill, inner, Instance::end_layer()], 1),
+        ("opacity_lt_1", vec![bg, dim_layer, card_fill, inner, Instance::end_layer()], 0),
+        ("rounded_clip", vec![bg, round_layer, card_fill, inner, Instance::end_layer()], 0),
+        ("fractional_clip", vec![bg, frac_clip, card_fill, inner, Instance::end_layer()], 0),
+        ("hole_cutout", vec![bg, hole_layer, card_fill, inner, Instance::end_layer()], 0),
+        ("semi_interior", vec![bg, semi_layer, rect(card_bounds, [0.4, 0.1, 0.1, 0.5]), Instance::end_layer()], 0),
+    ];
+
+    for format in [OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR] {
+        for (name, instances, want_opaque) in &cases {
+            let mut renderer = Renderer::new(device, format);
+            let target = Offscreen::with_format(device, 48, 32, format);
+            renderer.pinned_building.cancel_and_join();
+            renderer.pinned = Some(Vec::new());
+            renderer.prepare(device, queue, &mut atlas, instances, (48, 32));
+            let reference = pixels(&gpu, &renderer, &target);
+
+            let shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+                label: Some("test pinned layer opaque"),
+                source: rune_gpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+            }));
+            let opaque_pipe = Renderer::pipeline_with_blend(
+                device, &renderer.layout, &shader, format, renderer.vertex_entry, "test pinned layer opaque", None,
+            );
+            let mut slots: Vec<Option<rune_gpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
+            slots[variant::PINNED_SLOT_LAYER_OPAQUE] = Some(opaque_pipe);
+            renderer.pinned = Some(slots);
+            renderer.layers_fx().opaque_composites.store(0, Ordering::Relaxed);
+            let actual = pixels(&gpu, &renderer, &target);
+            let used = renderer.layers_fx().opaque_composites.load(Ordering::Relaxed);
+            assert_eq!(used, *want_opaque, "{format:?} {name}: unexpected opaque composite count");
+
+            let max_diff = reference.iter().zip(&actual).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+            assert!(max_diff <= 1, "{format:?} {name}: opaque layer composite drifted by {max_diff} LSB");
+        }
     }
 }

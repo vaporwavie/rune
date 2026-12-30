@@ -3,6 +3,40 @@
 //! background requests, launch marks, app directories, and preferences, with no GPU or windowing
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
+/// Writes a formatted diagnostic line to `out`, ignoring I/O errors such as a closed pipe.
+#[inline]
+fn write_line_lossy(out: &mut impl std::io::Write, args: core::fmt::Arguments<'_>) {
+    out.write_fmt(args).and_then(|()| out.write_all(b"\n")).ok();
+}
+
+/// Writes a formatted diagnostic line to `stderr`, ignoring write errors such as a closed pipe
+/// (`EPIPE` on Unix or `ERROR_NO_DATA` on Windows) so runtime logging never panics.
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn write_stderr_line(args: core::fmt::Arguments<'_>) {
+    let mut stderr = std::io::stderr().lock();
+    write_line_lossy(&mut stderr, args);
+}
+
+/// Non-panicking replacement for `std::eprintln!` for runtime and library diagnostics.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! eprintln_lossy {
+    () => {
+        $crate::write_stderr_line(::core::format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stderr_line(::core::format_args!($($arg)*))
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { $crate::eprintln_lossy!($($arg)*) };
+}
+
+pub mod a11y_audit;
 pub mod adapter_info;
 #[doc(hidden)]
 pub mod android_ffi;
@@ -29,12 +63,17 @@ pub mod gpu_resources;
 pub mod gradient;
 pub mod growth;
 pub mod handoff;
+pub mod handover;
 pub mod headless;
 #[doc(hidden)]
 pub mod hosted_surface;
 pub mod hour_cycle;
 #[doc(hidden)]
 pub mod input_scope;
+pub mod input_source;
+#[cfg(target_os = "ios")]
+#[doc(hidden)]
+pub mod ios_audio_session;
 pub mod key_code;
 pub mod keys;
 #[doc(hidden)]
@@ -69,6 +108,8 @@ pub mod task;
 pub mod text;
 pub mod theme;
 pub mod time;
+#[doc(hidden)]
+pub mod tls;
 pub mod tok;
 pub mod tracked;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -80,6 +121,7 @@ pub mod win_reg;
 pub mod wipe;
 pub mod zeroize;
 
+pub use a11y_audit::{A11yAuditRule, A11ySourceLocation};
 pub use adapter_info::{AdapterInfo, Backend, DeviceType, MAXIMUM_SUBGROUP_MAX_SIZE, MINIMUM_SUBGROUP_MIN_SIZE};
 pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
 pub use blend_mode::BlendMode;
@@ -104,6 +146,7 @@ pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
 pub use hour_cycle::HourCycle;
+pub use input_source::{InputConversionMode, InputSource};
 pub use key_code::KeyCode;
 pub use keys::{Key, KeyEvent, KeyModifierState, KeyPlatform, KeySide, MediaKey, Modifier, Mods};
 #[doc(hidden)]
@@ -122,7 +165,7 @@ pub use locale::DecimalSymbols;
 pub use locale::NameWidth;
 pub use locale::Weekday;
 pub use network::{NetworkKind, NetworkStatus};
-pub use renderer_kind::{RenderTier, RendererKind};
+pub use renderer_kind::{BackdropBlurBatching, BlurPolicy, RenderTier, RendererKind};
 #[doc(hidden)]
 pub use rest_hooks::hash_usable_cap;
 #[doc(hidden)]
@@ -166,5 +209,7 @@ pub enum Blend {
     PlusLighter,
 }
 
+#[cfg(test)]
+mod stderr_tests;
 #[cfg(test)]
 mod wasm_target_tests;

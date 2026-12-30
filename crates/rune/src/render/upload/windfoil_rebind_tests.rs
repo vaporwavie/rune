@@ -18,9 +18,6 @@ use crate::pixels::Pixels;
 use crate::text::outline::{OutlineStore, Support, WIDTH};
 #[cfg(feature = "icons")]
 use crate::text::{GlyphQuad, TextSystem};
-use rune_present::{
-    FrameId, LayerContentKey, POSE_MAX_CHROME_QUADS, PoseChromeQuad, PosePlan, RetainedLayerId,
-};
 
 const SIZE: (u32, u32) = (64, 64);
 
@@ -161,22 +158,6 @@ fn render_offscreen(
 fn pixel_at(px: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let off = ((y * width + x) * 4) as usize;
     px[off..off + 4].try_into().unwrap()
-}
-
-fn test_pose_plan(projection: [f32; 4]) -> PosePlan {
-    PosePlan {
-        encoded_frame_id: FrameId(1),
-        layer_id: RetainedLayerId(1),
-        content_key: LayerContentKey(1),
-        prefix_end: 1,
-        retained_start: 1,
-        retained_end: 2,
-        total_instances: 3,
-        projection,
-        scissor_px: [0, 12, SIZE.0, 40],
-        chrome_count: 0,
-        chrome: [PoseChromeQuad::default(); POSE_MAX_CHROME_QUADS],
-    }
 }
 
 /// Direct `Renderer::select` keeps its immediate-rebind contract, while lazy Windfoil adoption in
@@ -570,20 +551,23 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
         "Classic page-0 growth must rebind once",
     );
 
-    // 2. Already-Windfoil growth-only (1024 -> 2048 rows, page 1 untouched).
+    // 2. Already-Windfoil growth-only (1024 -> 2048 rows, secondary steady pages untouched).
     let mut wf = Renderer::new_classic(device, OFFSCREEN_FORMAT);
     let mut wf_text = TextSystem::default();
     wf_text.atlas.outlines = outlines(1);
+    let steady = wf_text.atlas.steady_pages();
     wf_text.begin_frame();
     assert!(wf_text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
-    assert!(wf_text.icon_quad(&ICON, 1042, [0.0, 0.0]).is_some());
+    for p in 1..steady {
+        assert!(wf_text.icon_quad(&ICON, 1040 + p as u32 * 2, [0.0, 0.0]).is_some());
+    }
     wf.prepare(device, queue, &mut wf_text.atlas, &[], SIZE);
     assert_eq!(wf.atlas.height(), 1024);
-    assert_eq!(wf.atlas_pages.len(), 1);
+    assert_eq!(wf.atlas_pages.len(), steady - 1);
     let wf_gen_before = wf.layers.binding_generation();
 
     wf_text.begin_frame();
-    assert!(wf_text.icon_quad(&ICON, 1044, [0.0, 0.0]).is_some());
+    assert!(wf_text.icon_quad(&ICON, 1040 + steady as u32 * 2, [0.0, 0.0]).is_some());
     wf.prepare(device, queue, &mut wf_text.atlas, &[], SIZE);
     assert_eq!(wf.atlas.height(), 2048);
     assert_eq!(
@@ -601,14 +585,16 @@ fn page_zero_growth_only_rebinds_once_for_classic_and_windfoil() {
             0,
             "Windfoil page-0 growth",
         );
-        assert_page_matches(
-            device,
-            queue,
-            &wf.atlas_pages[0].0,
-            &wf_text.atlas,
-            1,
-            "Windfoil page 1 untouched",
-        );
+        for p in 1..steady {
+            assert_page_matches(
+                device,
+                queue,
+                &wf.atlas_pages[p - 1].0,
+                &wf_text.atlas,
+                p,
+                "Windfoil secondary page untouched",
+            );
+        }
     }
 }
 
@@ -683,138 +669,6 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
         assert!(
             ink[0] > 200 && ink[1] > 200 && ink[2] > 200,
             "first draw glyph rendered: {ink:?}"
-        );
-    }
-}
-
-/// An already-armed GPU pose disarms cleanly, discards any stale CPU shadow (`forget_instances`)
-/// before diffing, transitions `binding_generation` once during Windfoil adoption, and produces
-/// valid output for both pose re-arm and full-frame `prepare_ui` fallback.
-#[test]
-fn already_armed_pose_disarms_forgets_shadow_and_rearms_cleanly_on_windfoil_adoption() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else {
-        return;
-    };
-    let (device, queue) = (&gpu.device, &gpu.queue);
-    let prefix = [solid_rect([0.0, 0.0, 64.0, 12.0], [0.1, 0.2, 0.3, 1.0])];
-    let retained = [solid_rect([8.0, 16.0, 24.0, 20.0], [0.9, 0.2, 0.1, 1.0])];
-    let suffix = [solid_rect([40.0, 44.0, 16.0, 12.0], [0.2, 0.8, 0.3, 1.0])];
-    let plan = test_pose_plan([0.0, -4.0, 0.0, 0.0]);
-    let all = [prefix[0], retained[0], suffix[0]];
-
-    // 1. Re-arming via `arm_pose_ui` when outlines arrive upgrades to Windfoil with one binding
-    //    sweep, updates pose epochs, and draws the translated retained quad cleanly.
-    let mut renderer = Renderer::new_classic(device, OFFSCREEN_FORMAT);
-    let mut atlas = Atlas::new();
-    assert!(renderer.arm_pose_ui(
-        device, queue, &mut atlas, &prefix, &retained, &suffix, SIZE, plan
-    ));
-    assert!(renderer.is_pose_armed());
-    let (atlas_ep_before, bind_ep_before) = renderer.pose_epochs();
-
-    atlas.outlines = outlines(1);
-    assert!(renderer.arm_pose_ui(
-        device, queue, &mut atlas, &prefix, &retained, &suffix, SIZE, plan
-    ));
-    assert!(renderer.uber.outlines().is_some());
-    assert!(renderer.is_pose_armed());
-    let (atlas_ep_after, bind_ep_after) = renderer.pose_epochs();
-    assert!(atlas_ep_after > atlas_ep_before);
-    assert_eq!(
-        bind_ep_after,
-        bind_ep_before + 1,
-        "Windfoil adoption during arm_pose_ui must bump binding_generation once",
-    );
-    let target = Offscreen::new(device, SIZE.0, SIZE.1);
-    let mut enc = device.create_command_encoder(&Default::default());
-    assert!(renderer.draw_pose_only(
-        device,
-        queue,
-        &mut enc,
-        &target.view,
-        [0.0, 0.0, 0.0, 1.0],
-        plan
-    ));
-    let readback = gpu.backend() != rune_gpu::Backend::Noop;
-    if readback {
-        target.copy(&mut enc);
-    }
-    renderer.submit(queue, enc);
-    if readback {
-        let px = target.read(device);
-        // Retained rect y=16..36 shifted by -projection.y = +4 -> y=20..40.
-        let hit = pixel_at(&px, SIZE.0, 20, 28);
-        let miss = pixel_at(&px, SIZE.0, 20, 17);
-        assert!(
-            hit[0] > 180 && hit[2] < 60,
-            "translated retained quad drew cleanly: {hit:?}"
-        );
-        assert!(
-            miss[0] < 10 && miss[1] < 10 && miss[2] < 10,
-            "pre-shift strip stayed clear: {miss:?}"
-        );
-    }
-
-    // 2. Direct `prepare_inner_for_pose_arm` while pose is armed must disarm via `rebind_all` and
-    //    bump `buffer_gen` (`forget_instances`) before diffing, with one binding sweep.
-    let mut direct_arm = Renderer::new_classic(device, OFFSCREEN_FORMAT);
-    let mut direct_atlas = Atlas::new();
-    assert!(direct_arm.arm_pose_ui(
-        device,
-        queue,
-        &mut direct_atlas,
-        &prefix,
-        &retained,
-        &suffix,
-        SIZE,
-        plan
-    ));
-    assert!(direct_arm.is_pose_armed());
-    let gen_before = direct_arm.layers.binding_generation();
-    let buf_gen_before = direct_arm.uploads.buffer_gen;
-
-    direct_atlas.outlines = outlines(1);
-    let _ =
-        direct_arm.prepare_inner_for_pose_arm(device, queue, &mut direct_atlas, &all, SIZE, false);
-    assert!(direct_arm.uber.outlines().is_some());
-    assert!(
-        !direct_arm.is_pose_armed(),
-        "rebind_all inside adoption must disarm stale Classic pose"
-    );
-    assert!(!direct_arm.can_execute_pose_plan(&plan));
-    assert!(
-        direct_arm.uploads.buffer_gen > buf_gen_before,
-        "disarm_pose during adoption must forget stale instance baseline before diffing",
-    );
-    assert_eq!(direct_arm.layers.binding_generation(), gen_before + 1);
-
-    // 3. Standard `prepare_ui` while Classic pose is armed disarms pose, upgrades with one binding
-    //    sweep, and renders valid full-frame output.
-    let mut ui_r = Renderer::new_classic(device, OFFSCREEN_FORMAT);
-    let mut ui_atlas = Atlas::new();
-    assert!(ui_r.arm_pose_ui(
-        device,
-        queue,
-        &mut ui_atlas,
-        &prefix,
-        &retained,
-        &suffix,
-        SIZE,
-        plan
-    ));
-    let ui_gen_before = ui_r.layers.binding_generation();
-
-    ui_atlas.outlines = outlines(1);
-    ui_r.prepare_ui(device, queue, &mut ui_atlas, &all, SIZE);
-    assert!(ui_r.uber.outlines().is_some());
-    assert!(!ui_r.is_pose_armed());
-    assert!(!ui_r.can_execute_pose_plan(&plan));
-    assert_eq!(ui_r.layers.binding_generation(), ui_gen_before + 1);
-    if let Some(px_ui) = render_offscreen(&gpu, &ui_r, &target, [0.0, 0.0, 0.0, 1.0]) {
-        let hit = pixel_at(&px_ui, SIZE.0, 20, 20);
-        assert!(
-            hit[0] > 180 && hit[2] < 60,
-            "full-frame prepare_ui rendered cleanly: {hit:?}"
         );
     }
 }

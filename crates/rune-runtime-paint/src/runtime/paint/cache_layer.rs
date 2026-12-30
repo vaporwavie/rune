@@ -18,6 +18,7 @@ const CACHE_TAG_MARK: u8 = 4;
 const CACHE_TAG_BROWSE: u8 = 5;
 const CACHE_TAG_SCROLL: u8 = 6;
 const CACHE_TAG_INPUT_SCROLL: u8 = 7;
+const CACHE_TAG_PIXELS: u8 = 8;
 
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct FocusFrame<'a> {
@@ -109,9 +110,14 @@ impl ScaleSettle {
     /// True when the last paint emitted an elision-eligible, non-surface cache unelided solely
     /// because its raster signature was not yet resident; cleared once `RasterPass::Elide` runs.
     #[doc(hidden)] pub awaiting_elision: bool,
+    /// True when the last paint elided this cached layer to `[Layer, LayerEnd]`.
+    #[doc(hidden)] pub elided: bool,
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     #[doc(hidden)] pub materials: Vec<CachedMaterial>,
+    /// Still `(Pixels, generation)` pairs captured while painting this cached layer; empty (zero
+    /// heap allocation) when the subtree contains no `Pixels`.
+    #[doc(hidden)] pub pixels: Vec<(crate::pixels::Pixels, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -190,6 +196,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         self.paint.cache_check_scratch.clear();
         self.paint.cache_paint_scratch.clear();
         self.paint.cache_inside_scratch.clear();
+        self.paint.cache_pixels.reset();
         if !self.tree.has_cache {
             return 0;
         }
@@ -204,7 +211,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         mark_ranges: &[(usize, usize, usize)],
         default_ring: Option<usize>,
     ) -> u64 {
-        let (s, n_nodes) = (self.env.scale, self.tree.nodes.len());
+        let (s, n_nodes) = (self.env.scale, self.tree.slot_cap());
         let mut paint_state_hash = 0u64;
         if self.tree.has_cache {
             let mut h = rune_motion::Fx::default();
@@ -223,9 +230,11 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             (
                 self.paint.srgb_blend,
                 self.text.smoothing,
+                self.text.text_tuning().key_bits(),
                 self.text.families(),
                 crate::text::icon::swap_id(),
                 self.host.system_reduced_transparency,
+                self.host.blur_allowed(),
                 self.host.system_invert_colors,
                 self.env.system_dark,
             )
@@ -239,8 +248,8 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             self.paint.cache_paint_scratch.resize(n_nodes, 0);
             // Only cached subtrees read these, so skip everything outside them.
             self.paint.cache_inside_scratch.clear_and_resize(n_nodes);
-            for i in 0..n_nodes {
-                let n = &self.tree.nodes[i];
+            for i in iter_all_slots(&self.tree) {
+                let n = self.tree.node(i);
                 let inside = n.vis_flags.cache() || n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
                 self.paint.cache_inside_scratch.set(i, inside);
             }
@@ -258,9 +267,12 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             });
             let menu_held = self.menu_held_input();
             let store = self.scene.store();
-            for i in (0..n_nodes).rev() {
+            let flying_set = FlyingSet::from_flying(&self.motion.flying);
+            let mut rev = RevAllSlots::new(&self.tree);
+            while let Some(i) = rev.next(&self.tree) {
                 if !self.paint.cache_inside_scratch[i] { continue; }
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
+                let pixels_sig = n.vis.pixels.as_ref().map(crate::pixels::Pixels::cache_signature);
                 let live = store.is_node_animating(n.id)
                     // Sticky, anchored, descendant `clip_in_scroll`, and `backdrop_blur` nodes
                     // depend on live viewport/scroll bounds rather than subtree-local origin.
@@ -271,7 +283,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                         vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live() || s.has_textures())
                             || (desc && vc.clip_in_scroll)
                             || (vc.backdrop_blur > 0.0
-                                && !self.host.system_reduced_transparency
+                                && self.host.backdrop_blur_allowed()
                                 && (desc || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id)))
                     })
                     || self.motion.loop_runs(n.id, store.node_time(n.id), self.reduced_motion)
@@ -288,12 +300,12 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                     || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0)
                     || self.motion.reveal_fading(n.id)
                     || self.subtree_exiting(i)
-                    || (!self.motion.flying.is_empty() && self.motion.flying.iter().any(|f| f.0 == n.id))
+                    || flying_set.contains(n.id)
                     || (!self.motion.flights().is_empty() && self.motion.flights().iter().any(|f| f.departs(&n.path, n.key.as_deref()) || f.lands(&n.path, n.key.as_deref())))
                     || n.vis.effect.is_some()
-                    // A publication or animation frame can replace texels without moving the
-                    // atlas slot, so identical image primitives do not imply identical raster contents.
-                    || n.vis.pixels.is_some()
+                    // Animated images advance frames without changing the handle; still `Pixels`
+                    // fold their lock-free `(id, generation)` into `cache_paint_scratch` below.
+                    || matches!(pixels_sig, Some(None))
                     || n.vis.web_image.is_some()
                     || n.native_view.is_some()
                     || n.text().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
@@ -316,22 +328,31 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                 // Hover, press and link paint land without a commit (an instant track or a
                 // pointer move inside one text), so hash what this frame samples.
                 let links = n.text().is_some_and(|t| !t.cold.links.is_empty());
+                let span_hovers = n.text().is_some_and(|t| !t.cold.span_hovers.is_empty());
                 let shape_rev = if self.tree.has_versioned_shapes() {
                     n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).filter(|sb| sb.is_versioned()).map(|sb| sb.effective_rev(self.paint.passive_shape_mode))
                 } else {
                     None
                 };
-                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.has_press_scale() || n.handlers.get().is_some_and(|h| h.press_offset.is_some()) || links || shape_rev.is_some() {
+                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.has_press_scale() || n.handlers.get().is_some_and(|h| h.press_offset.is_some()) || links || span_hovers || shape_rev.is_some() {
                     let raw = tagged_hash(CACHE_TAG_NODE, n.id.0, |ph| {
                         for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_SCALE_Y, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y, P_ROTATE_X, P_CONIC_ANGLE, P_DASH_PHASE] {
-                            ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
+                            ph.write_u32(self.scene_get(n.id, prop).unwrap_or(0.0).to_bits());
                         }
                         if links { self.link_states(i).hash(ph); }
+                        if span_hovers { self.span_hover_state(i).hash(ph); }
                         if let Some(rev) = shape_rev {
                             ph.write_u64(splitmix64(rev ^ n.id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
                         }
                     });
                     // Avalanche before additive sibling folding so shared revisions/high bits cannot cancel.
+                    fold_cache_hash(&mut self.paint.cache_paint_scratch, i, raw);
+                }
+                if let Some(Some((px_id, px_gen))) = pixels_sig {
+                    let raw = tagged_hash(CACHE_TAG_PIXELS, n.id.0, |ph| {
+                        ph.write_u64(px_id);
+                        ph.write_u64(px_gen);
+                    });
                     fold_cache_hash(&mut self.paint.cache_paint_scratch, i, raw);
                 }
                 if let Some(focus) = focus_frame {
@@ -368,7 +389,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             let win_focused = self.caret_window_focused();
             for &(idx, a, b) in sel_ranges {
                 if self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
-                    let raw = tagged_hash(CACHE_TAG_SEL, self.tree.nodes[idx].id.0, |sh| (a, b, win_focused).hash(sh));
+                    let raw = tagged_hash(CACHE_TAG_SEL, self.tree.node(idx).id.0, |sh| (a, b, win_focused).hash(sh));
                     fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, raw);
                 }
             }
@@ -379,11 +400,11 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             .selection()
             .is_some_and(|sel| sel.far.is_none() && sel.anchor == sel.focus)
             && self.caret_browsing_focused_host().is_some_and(|h| self.caret_browse_caret_visible(h))
-            && let Some((fi, byte, aff)) = self.caret_browse_focus_in(&self.tree.nodes)
+            && let Some((fi, byte, aff)) = self.caret_browse_focus_in_tree()
             && self.paint.cache_inside_scratch.get(fi).copied().unwrap_or(false)
         {
             let blink_armed = self.caret_blink_eligible() && self.host.system_caret_blink.is_some();
-            let raw = tagged_hash(CACHE_TAG_BROWSE, self.tree.nodes[fi].id.0, |sh| {
+            let raw = tagged_hash(CACHE_TAG_BROWSE, self.tree.node(fi).id.0, |sh| {
                 (byte, matches!(aff, crate::text::Affinity::Upstream), blink_armed).hash(sh);
                 sh.write_u32(self.edit.caret_blink.alpha().to_bits());
             });
@@ -391,14 +412,14 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         }
         for &(idx, a, b) in mark_ranges {
             if self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
-                let raw = tagged_hash(CACHE_TAG_MARK, self.tree.nodes[idx].id.0, |sh| (a, b).hash(sh));
+                let raw = tagged_hash(CACHE_TAG_MARK, self.tree.node(idx).id.0, |sh| (a, b).hash(sh));
                 fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, raw);
             }
         }
         for (&id, st) in &self.scroll.scrolls {
-            let Some(&idx) = self.tree.node_index.get(&id) else { continue };
+            let Some(idx) = self.tree.slot_of_id(id) else { continue };
             if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false)
-                || self.tree.nodes.get(idx).is_none_or(|n| n.id != id)
+                || self.tree.get_node(idx).is_none_or(|n| n.id != id)
             {
                 continue;
             }
@@ -415,7 +436,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
                 continue;
             }
-            let raw = tagged_hash(CACHE_TAG_INPUT_SCROLL, self.tree.nodes[idx].id.0, |sh| sh.write_u32(off.to_bits()));
+            let raw = tagged_hash(CACHE_TAG_INPUT_SCROLL, self.tree.node(idx).id.0, |sh| sh.write_u32(off.to_bits()));
             fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, raw);
         }
     }
@@ -425,7 +446,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
     /// output does not depend on the active focus, including focus movement among unrelated nodes.
     #[inline]
     fn focus_paint_mask(&self, i: usize, f: FocusFrame<'_>) -> u8 {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut mask = u8::from(f.default_ring == Some(i));
         if let Some(fc) = n.focus.get() {
             if fc.ring.is_some() {
@@ -489,8 +510,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         if !text.has_animated_icons() {
             return false;
         }
-        let el_pb = scene
-            .get(n.id, P_ICON_PROGRESS)
+        let el_pb = scene_access::get_custom(scene, n.id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
             .unwrap_or(n.vis.icon_playback);
         n.vis.icon.as_ref().is_some_and(|(ic, _)| {
@@ -553,17 +573,70 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+const FLYING_INLINE_CAP: usize = 8;
+
+/// SipHash-backed membership index over active `motion.flying` node IDs.
+/// Stores up to 8 distinct IDs inline on the stack with zero heap allocation,
+/// spilling to `std::collections::HashSet` (SipHash) when more are present.
+pub(super) enum FlyingSet {
+    Empty,
+    Inline { len: u8, ids: [NodeId; FLYING_INLINE_CAP] },
+    Set(std::collections::HashSet<NodeId>),
+}
+
+impl FlyingSet {
+    #[inline]
+    pub(super) fn from_flying(flying: &[(NodeId, MRect)]) -> Self {
+        match flying.split_first() {
+            Some((&(first, _), rest)) => Self::from_non_empty(first, rest),
+            None => Self::Empty,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_non_empty(first: NodeId, rest: &[(NodeId, MRect)]) -> Self {
+        let mut ids = [first; FLYING_INLINE_CAP];
+        let mut len = 1usize;
+        for (idx, &(id, _)) in rest.iter().enumerate() {
+            if ids[..len].contains(&id) {
+                continue;
+            }
+            if len == FLYING_INLINE_CAP {
+                let mut set = std::collections::HashSet::with_capacity(
+                    FLYING_INLINE_CAP + (rest.len() - idx),
+                );
+                set.extend(ids);
+                set.extend(rest[idx..].iter().map(|&(n, _)| n));
+                return Self::Set(set);
+            }
+            ids[len] = id;
+            len += 1;
+        }
+        Self::Inline { len: len as u8, ids }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, id: NodeId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Inline { len, ids } => ids[..usize::from(*len)].contains(&id),
+            Self::Set(set) => set.contains(&id),
+        }
+    }
+}
+
 /// The device-pixel bounds a cached layer's contents `insts` need, grown from `bounds` (its
 /// element's rect): each primitive's reach into an isolated layer, intersected with its clip and
 /// turned with any turned scope it sits in.
 #[doc(hidden)] pub fn cached_bounds(mut bounds: [f32; 4], insts: &[Instance]) -> [f32; 4] {
     let mut turn_stack: Vec<Option<Turn>> = Vec::new();
     for inst in insts {
-        if inst.params[1] == crate::render::KIND_LAYER_END {
+        if inst.kind() == Some(crate::render::Kind::LayerEnd) {
             turn_stack.pop();
         } else {
             let active_turn = turn_stack.last().copied().flatten();
-            let (mut c0, mut c1, mut c2, mut c3) = if inst.params[1] == crate::render::KIND_LAYER {
+            let (mut c0, mut c1, mut c2, mut c3) = if inst.kind() == Some(crate::render::Kind::Layer) {
                 let lt = inst.layer_transform();
                 let own_turn = lt.map(|lt| Turn::from_layer(lt, inst.rect, NO_CLIP));
                 let next = match own_turn {

@@ -17,7 +17,18 @@ use crate::text::{Language, SpanStyle};
     span_styles.iter().any(|s| s.start() < s.end() && s.span_lang().is_some())
 }
 
-#[doc(hidden)] pub use crate::el::flatten_lang_ranges;
+#[doc(hidden)] pub use crate::el::{flatten_lang_ranges, flatten_mark_ranges, has_marked_highlight};
+
+/// Hashes non-empty semantic `mark` highlight ranges into `h` for a11y cache invalidation.
+#[inline]
+pub(crate) fn hash_marked_highlights(highlights: &[crate::text::TextHighlight], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    for hl in highlights {
+        if hl.mark && hl.start < hl.end {
+            (hl.start, hl.end).hash(h);
+        }
+    }
+}
 
 /// Returns sorted, disjoint `(start, end, link_index)` byte ranges for default inline `Role::Link`
 /// spans whose spoken text comes from the text run itself (`label.is_none()`, `role` is `"link"`
@@ -49,27 +60,54 @@ use crate::text::{Language, SpanStyle};
 }
 
 #[inline]
-fn key_for_span<K: Copy>(ranges: &[(usize, usize, K)], start: usize, end: usize) -> Option<K> {
+fn index_for_span<K>(ranges: &[(usize, usize, K)], start: usize, end: usize) -> Option<usize> {
     if start >= end {
         return None;
     }
-    let idx = ranges.partition_point(|&(_, b, _)| b <= start);
-    ranges.get(idx).and_then(|&(a, _, key)| (a < end).then_some(key))
+    let idx = ranges.partition_point(|(_, b, _)| *b <= start);
+    ranges.get(idx).and_then(|(a, _, _)| (*a < end).then_some(idx))
 }
 
-#[inline]
-fn intersects_any<K: Copy>(ranges: &[(usize, usize, K)], start: usize, end: usize) -> bool {
-    key_for_span(ranges, start, end).is_some()
+trait RangeKeys {
+    fn range_count(&self) -> usize;
+    fn index_for_span(&self, start: usize, end: usize) -> Option<usize>;
+    fn same_key(&self, a: usize, b: usize) -> bool;
+    fn apply(&self, line: &mut Line, idx: Option<usize>);
 }
 
-struct RangeSeg<K> {
+const _: Option<&dyn RangeKeys> = None;
+
+struct SliceRangeKeys<'a, K, F> {
+    ranges: &'a [(usize, usize, K)],
+    set_key: &'a F,
+}
+
+impl<K: Copy + Eq, F: Fn(&mut Line, Option<K>)> RangeKeys for SliceRangeKeys<'_, K, F> {
+    fn range_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    fn index_for_span(&self, start: usize, end: usize) -> Option<usize> {
+        index_for_span(self.ranges, start, end)
+    }
+
+    fn same_key(&self, a: usize, b: usize) -> bool {
+        self.ranges[a].2 == self.ranges[b].2
+    }
+
+    fn apply(&self, line: &mut Line, idx: Option<usize>) {
+        (self.set_key)(line, idx.map(|i| self.ranges[i].2));
+    }
+}
+
+struct RangeSeg {
     c_start: usize,
     c_end: usize,
     b_start: usize,
     b_end: usize,
     sp_start: usize,
     sp_end: usize,
-    key: Option<K>,
+    range_idx: Option<usize>,
 }
 
 /// Splits laid-out accessibility [`Line`] runs on [`SpanStyle::span_lang`] boundaries.
@@ -93,7 +131,56 @@ struct RangeSeg<K> {
     max_runs: usize,
     rtl_from_right: bool,
 ) -> Vec<Line> {
-    split_lines_by_ranges(content, lines, ranges, max_runs, rtl_from_right, |l, lang| l.lang = lang)
+    let set_key = |l: &mut Line, lang: Option<Language>| l.lang = lang;
+    let keys = SliceRangeKeys { ranges, set_key: &set_key };
+    split_lines_by_ranges(content, lines, &keys, max_runs, rtl_from_right)
+}
+
+/// Splits laid-out accessibility [`Line`] runs on marked [`TextHighlight`](crate::text::TextHighlight)
+/// boundaries while staying within `max_runs`.
+#[doc(hidden)] pub fn split_lines_for_marks(
+    content: Option<&str>,
+    lines: Vec<Line>,
+    highlights: &[crate::text::TextHighlight],
+    max_runs: usize,
+    rtl_from_right: bool,
+) -> Vec<Line> {
+    let ranges = flatten_mark_ranges(highlights);
+    split_lines_for_mark_ranges(content, lines, &ranges, max_runs, rtl_from_right)
+}
+
+/// Splits laid-out accessibility [`Line`] runs on pre-flattened, disjoint `(start, end)` mark
+/// ranges while staying within `max_runs`.
+#[doc(hidden)] pub fn split_lines_for_mark_ranges(
+    content: Option<&str>,
+    lines: Vec<Line>,
+    ranges: &[(usize, usize)],
+    max_runs: usize,
+    rtl_from_right: bool,
+) -> Vec<Line> {
+    if ranges.is_empty() {
+        return lines;
+    }
+    let keyed: Vec<(usize, usize, ())> = ranges.iter().map(|&(a, b)| (a, b, ())).collect();
+    let set_key = |l: &mut Line, m: Option<()>| l.highlighted = m.is_some();
+    let keys = SliceRangeKeys { ranges: &keyed, set_key: &set_key };
+    split_lines_by_ranges(content, lines, &keys, max_runs, rtl_from_right)
+}
+
+/// Applies both `span_lang` and semantic `mark` highlight splits for a non-secure `spec`.
+pub(super) fn split_lines_for_spec_attrs(
+    content: Option<&str>,
+    mut lines: Vec<Line>,
+    spec: &TextSpec,
+    max_runs: usize,
+) -> Vec<Line> {
+    if has_span_lang(&spec.cold.span_styles) {
+        lines = split_lines_for_lang(content, lines, &spec.cold.span_styles, max_runs, true);
+    }
+    if !spec.redacted && has_marked_highlight(&spec.cold.highlights) {
+        lines = split_lines_for_marks(content, lines, &spec.cold.highlights, max_runs, true);
+    }
+    lines
 }
 
 /// Splits laid-out accessibility [`Line`] runs on pre-flattened, disjoint
@@ -106,71 +193,96 @@ struct RangeSeg<K> {
     max_runs: usize,
     rtl_from_right: bool,
 ) -> Vec<Line> {
-    split_lines_by_ranges(content, lines, ranges, max_runs, rtl_from_right, |_, _| {})
+    let set_key = |_: &mut Line, _: Option<usize>| {};
+    let keys = SliceRangeKeys { ranges, set_key: &set_key };
+    split_lines_by_ranges(content, lines, &keys, max_runs, rtl_from_right)
 }
 
-fn split_lines_by_ranges<K: Copy + Eq>(
+#[inline(never)]
+fn split_lines_by_ranges(
     content: Option<&str>,
     lines: Vec<Line>,
-    ranges: &[(usize, usize, K)],
+    keys: &dyn RangeKeys,
     max_runs: usize,
     rtl_from_right: bool,
-    set_key: impl Fn(&mut Line, Option<K>),
 ) -> Vec<Line> {
-    if ranges.is_empty()
+    let range_count = keys.range_count();
+    if range_count == 0
         || lines.is_empty()
         || !lines
             .iter()
-            .any(|l| !l.lengths.is_empty() && intersects_any(ranges, l.range.start, l.range.end))
+            .any(|l| !l.lengths.is_empty() && keys.index_for_span(l.range.start, l.range.end).is_some())
     {
         return lines;
     }
     let total = lines.len();
-    let mut out = Vec::with_capacity((total + ranges.len() * 2).min(max_runs));
-    let mut segments: Vec<RangeSeg<K>> = Vec::new();
+    let mut out = Vec::with_capacity((total + range_count * 2).min(max_runs));
+    let mut segments: Vec<RangeSeg> = Vec::new();
     for (line_idx, mut line) in lines.into_iter().enumerate() {
         let remaining = total - line_idx - 1;
-        if line.lengths.is_empty() || !intersects_any(ranges, line.range.start, line.range.end) {
+        if line.lengths.is_empty() || keys.index_for_span(line.range.start, line.range.end).is_none() {
             out.push(line);
             continue;
         }
         segments.clear();
+        let n = line.lengths.len();
         let mut raw_at = line.range.start;
         let mut sp_at = 0usize;
-        for (c, &len) in line.lengths.iter().enumerate() {
-            let len_usize = usize::from(len);
-            let (b0, b1) = match &line.raw_offsets {
-                Some(raw) => (raw[c], raw[c + 1]),
+        let mut c = 0usize;
+        while c < n {
+            let (g_end, b0, b1, s0, s1) = match &line.raw_offsets {
+                Some(raw) => {
+                    // Replacement groups (`inline_image` / `a11y_replace`) repeat one starting raw
+                    // byte offset for every spoken character; resolve ownership once over the full
+                    // group span so leading characters are not treated as empty ranges.
+                    let b0 = raw[c];
+                    let mut g_end = c + 1;
+                    let mut sp_len = usize::from(line.lengths[c]);
+                    while g_end < n && raw[g_end] == b0 {
+                        sp_len += usize::from(line.lengths[g_end]);
+                        g_end += 1;
+                    }
+                    let b1 = raw[g_end];
+                    let s0 = sp_at;
+                    let s1 = sp_at + sp_len;
+                    sp_at = s1;
+                    (g_end, b0, b1, s0, s1)
+                }
                 None => {
+                    let len_usize = usize::from(line.lengths[c]);
                     let s = raw_at;
                     let e = raw_at + len_usize;
                     raw_at = e;
-                    (s, e)
+                    let s0 = sp_at;
+                    let s1 = sp_at + len_usize;
+                    sp_at = s1;
+                    (c + 1, s, e, s0, s1)
                 }
             };
-            let s0 = sp_at;
-            let s1 = sp_at + len_usize;
-            sp_at = s1;
-            let key = key_for_span(ranges, b0, b1);
-            if let Some(last) = segments.last_mut().filter(|seg| seg.key == key) {
-                last.c_end = c + 1;
+            let range_idx = keys.index_for_span(b0, b1);
+            if let Some(last) = segments.last_mut().filter(|seg| {
+                seg.range_idx == range_idx
+                    || matches!((seg.range_idx, range_idx), (Some(a), Some(b)) if keys.same_key(a, b))
+            }) {
+                last.c_end = g_end;
                 last.b_end = b1;
                 last.sp_end = s1;
             } else {
                 segments.push(RangeSeg {
                     c_start: c,
-                    c_end: c + 1,
+                    c_end: g_end,
                     b_start: b0,
                     b_end: b1,
                     sp_start: s0,
                     sp_end: s1,
-                    key,
+                    range_idx,
                 });
             }
+            c = g_end;
         }
         if segments.len() <= 1 {
             if let Some(seg) = segments.first() {
-                set_key(&mut line, seg.key);
+                keys.apply(&mut line, seg.range_idx);
             }
             out.push(line);
             continue;
@@ -234,7 +346,7 @@ fn split_lines_by_ranges<K: Copy + Eq>(
                     let (vis_text, vis_lengths) = strip_trailing_break(slice_str, &seg_lengths);
                     let mut ws = rune_text::segmenter::word_starts_for_lengths(vis_text, vis_lengths);
                     if !is_first_overall
-                        && vis_text.chars().next().is_some_and(|c| !c.is_whitespace())
+                        && super::runs::first_segment_is_word(vis_text)
                         && ws.first() != Some(&0)
                     {
                         ws.insert(0, 0);
@@ -256,9 +368,10 @@ fn split_lines_by_ranges<K: Copy + Eq>(
                 rtl: line.rtl,
                 continues_line: seg_idx > 0 || line.continues_line,
                 spelling_error: line.spelling_error,
+                highlighted: line.highlighted,
                 lang: line.lang,
             };
-            set_key(&mut seg_line, seg.key);
+            keys.apply(&mut seg_line, seg.range_idx);
             out.push(seg_line);
         }
     }
@@ -281,6 +394,7 @@ fn split_lines_by_ranges<K: Copy + Eq>(
                      l_rtl: bool,
                      l_continues: bool,
                      l_spelling: bool,
+                     l_highlighted: bool,
                      l_lang: Option<Language>,
                      l_start: usize,
                      l_end: usize,
@@ -314,6 +428,9 @@ fn split_lines_by_ranges<K: Copy + Eq>(
         if l_spelling {
             run.set_is_spelling_error();
         }
+        if l_highlighted {
+            run.set_is_highlighted();
+        }
         if let Some(lang) = l_lang {
             run.set_language(lang.as_str());
         }
@@ -325,11 +442,11 @@ fn split_lines_by_ranges<K: Copy + Eq>(
             while let Some((k, l)) = iter.next() {
                 let next_continues = iter.peek().is_some_and(|(_, next)| next.continues_line);
                 let Line {
-                    range, text, rect, lengths, positions, widths, word_starts, rtl, continues_line, spelling_error, lang, ..
+                    range, text, rect, lengths, positions, widths, word_starts, rtl, continues_line, spelling_error, highlighted, lang, ..
                 } = l;
                 let val = text.as_deref().unwrap_or_else(|| content.get(range.clone()).unwrap_or_default());
                 build(
-                    k, next_continues, rect, rtl, continues_line, spelling_error, lang,
+                    k, next_continues, rect, rtl, continues_line, spelling_error, highlighted, lang,
                     range.start, range.end, val, positions, lengths, widths, word_starts,
                 );
             }
@@ -339,7 +456,7 @@ fn split_lines_by_ranges<K: Copy + Eq>(
                 let next_continues = arc.get(k + 1).is_some_and(|next| next.continues_line);
                 let val = l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default());
                 build(
-                    k, next_continues, l.rect, l.rtl, l.continues_line, l.spelling_error, l.lang,
+                    k, next_continues, l.rect, l.rtl, l.continues_line, l.spelling_error, l.highlighted, l.lang,
                     l.range.start, l.range.end, val, l.positions.clone(), l.lengths.clone(),
                     l.widths.clone(), l.word_starts.clone(),
                 );
@@ -356,8 +473,7 @@ pub(super) fn build_link_nodes(
     box_base: [f64; 2],
     local_box: [f32; 4],
 ) -> Vec<Option<(AkId, AkNode)>> {
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     let boxes = view.link_boxes(i, local_box);
     spec.cold
         .links

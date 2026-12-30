@@ -37,17 +37,21 @@ impl El {
 
     fn pills_inner(mut self, pills: &mut dyn Iterator<Item = (Range<usize>, PillStyle)>) -> Self {
         let Some(t) = self.static_text_mut() else { return self };
+        let mut added_fg = false;
         for (r, st) in pills {
             let ok = r.start < r.end && t.content.is_char_boundary(r.start) && t.content.is_char_boundary(r.end) && r.end <= t.content.len();
-            let (start, end) = (r.start as u32, r.end as u32);
-            if !ok || t.cold.pills.iter().any(|p| p.start < end && start < p.end) {
+            if !ok {
                 continue;
             }
+            let (start, end) = (r.start as u32, r.end as u32);
+            let Some(at) = disjoint_insert_at(&t.cold.pills, start, end, |p| (p.start, p.end)) else {
+                continue;
+            };
             if st.icon.is_some() {
                 crate::el::used::mark_icon();
             }
-            let at = t.cold.pills.partition_point(|p| p.start < start);
-            t.cold.pills.insert(at, PillChip {
+            added_fg |= st.fg.is_some();
+            insert_at(&mut t.cold.pills, at, PillChip {
                 start,
                 end,
                 icon: st.icon,
@@ -63,12 +67,7 @@ impl El {
                 bare: None,
             });
         }
-        if t.spans.is_color_shared() {
-            let expanded = t.spans.to_spans_vec();
-            t.spans = SharedSpans::from_vec(with_pill_colors(&expanded, &t.cold.pills));
-        } else {
-            t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
-        }
+        sync_pill_colors(t, added_fg);
         self
     }
 
@@ -96,12 +95,14 @@ impl El {
             && t.content.is_char_boundary(range.start)
             && t.content.is_char_boundary(range.end)
             && range.end <= t.content.len();
-        let (start, end) = (range.start as u32, range.end as u32);
-        if !ok || t.cold.pills.iter().any(|p| p.start < end && start < p.end) {
+        if !ok {
             return self;
         }
-        let at = t.cold.pills.partition_point(|p| p.start < start);
-        t.cold.pills.insert(at, PillChip {
+        let (start, end) = (range.start as u32, range.end as u32);
+        let Some(at) = disjoint_insert_at(&t.cold.pills, start, end, |p| (p.start, p.end)) else {
+            return self;
+        };
+        insert_at(&mut t.cold.pills, at, PillChip {
             start,
             end,
             icon: None,
@@ -116,12 +117,7 @@ impl El {
             margin_x: style.margin_x,
             bare: None,
         });
-        if t.spans.is_color_shared() {
-            let expanded = t.spans.to_spans_vec();
-            t.spans = SharedSpans::from_vec(with_pill_colors(&expanded, &t.cold.pills));
-        } else {
-            t.spans = SharedSpans::from_vec(with_pill_colors(&t.spans, &t.cold.pills));
-        }
+        sync_pill_colors(t, style.fg.is_some());
         self
     }
 }
@@ -149,17 +145,19 @@ impl El {
             return self;
         }
         let word = t.content[at..].find(char::is_whitespace).unwrap_or(t.content.len() - at);
-        let (start, end) = (at as u32, (at + word) as u32);
-        if word == 0 || t.cold.pills.iter().any(|p| p.start < end && start < p.end) {
+        if word == 0 {
             return self;
         }
-        let at = t.cold.pills.partition_point(|p| p.start < start);
+        let (start, word_end) = (at as u32, (at + word) as u32);
+        let Some((at, end, trim_prev)) = inline_icon_slot(&t.cold.pills, start, word_end) else {
+            return self;
+        };
         let InlineIcon { icon, anim_rate, playback, image, size, gap, radius, color, label, help } = icon;
         if icon.is_some() {
             crate::el::used::mark_icon();
         }
         let bare = Some(Box::new(BareIcon { size, gap, radius, image, replace: None, label, help }));
-        t.cold.pills.insert(at, PillChip { start, end, icon, icon_anim_rate: anim_rate, icon_playback: playback, image: None, bg: None, fg: color, ring: None, radius: None, pad_x: None, margin_x: None, bare });
+        insert_inline_icon(&mut t.cold.pills, at, trim_prev, PillChip { start, end, icon, icon_anim_rate: anim_rate, icon_playback: playback, image: None, bg: None, fg: color, ring: None, radius: None, pad_x: None, margin_x: None, bare });
         self
     }
 
@@ -186,13 +184,15 @@ impl El {
             && c.is_char_boundary(range.start)
             && c.is_char_boundary(range.end)
             && !c.as_bytes()[range.clone()].contains(&b'\n');
-        let (start, end) = (range.start as u32, range.end as u32);
-        if !ok || t.cold.pills.iter().any(|p| p.start < end && start < p.end) {
+        if !ok {
             return self;
         }
-        let at = t.cold.pills.partition_point(|p| p.start < start);
+        let (start, end) = (range.start as u32, range.end as u32);
+        let Some(at) = disjoint_insert_at(&t.cold.pills, start, end, |p| (p.start, p.end)) else {
+            return self;
+        };
         let bare = Some(Box::new(image.into_bare()));
-        t.cold.pills.insert(at, PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare });
+        insert_at(&mut t.cold.pills, at, PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare });
         t.clear_shape();
         self
     }
@@ -262,6 +262,7 @@ impl El {
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
         let has_memo = self.cold.has_memo();
         let Some(t) = self.text.as_mut() else { return self };
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         if at > t.content.len() || !t.content.is_char_boundary(at) {
             return self;
         }
@@ -411,44 +412,83 @@ impl El {
         height: crate::text::LineWidgetHeight,
         child: El,
     ) -> Self {
-        let (fixed_height, auto) = match height {
-            crate::text::LineWidgetHeight::Fixed(h) => {
-                if !h.is_finite() || h <= 0.0 {
-                    return self;
-                }
-                (h, false)
+        let mut iter = std::iter::once((at, height, child));
+        self.line_widgets_inner(&mut iter);
+        self
+    }
+
+    /// Attaches multiple line widgets in one pass, matching repeated calls to
+    /// [`El::line_widget_with_height`] while rebuilding the field's rich-text mapping only once.
+    ///
+    /// Entries with a non-positive or non-finite fixed height, or an out-of-range /
+    /// non-char-boundary UTF-8 byte offset, are skipped individually. On a non-`text_input`,
+    /// [`El::single_line`], or [`El::secure`] element, this is a no-op.
+    pub fn line_widgets(
+        mut self,
+        widgets: impl IntoIterator<Item = (usize, crate::text::LineWidgetHeight, El)>,
+    ) -> Self {
+        let mut iter = widgets.into_iter();
+        self.line_widgets_inner(&mut iter);
+        self
+    }
+
+    fn line_widgets_inner(
+        &mut self,
+        widgets: &mut dyn Iterator<Item = (usize, crate::text::LineWidgetHeight, El)>,
+    ) {
+        let can_attach = self.text.is_some()
+            && self.cold.input.as_deref().is_some_and(|inp| !inp.single_line && !inp.edit.is_secure());
+        if !can_attach {
+            return;
+        }
+        let (lower, _) = widgets.size_hint();
+        let reserve = lower.min(4096);
+        if reserve > 0 {
+            self.children.reserve(reserve);
+            if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                inp.line_widgets.reserve(reserve);
             }
-            crate::text::LineWidgetHeight::Auto => (0.0, true),
-        };
+        }
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
         let has_memo = self.cold.has_memo();
-        let valid = self.cold.input.as_deref().is_some_and(|inp| {
-            !inp.single_line
-                && !inp.edit.is_secure()
-                && at <= inp.edit.text.len()
-                && inp.edit.text.is_char_boundary(at)
-        });
-        if !valid || self.text.is_none() {
-            return self;
-        }
-        let child = if auto { child.w_full() } else { child.w_full().h(fixed_height) };
-        self.flags.propagate_from(child.flags);
-        self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
-        let ord = memo_len + self.children.len();
-        self.children.push(child);
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.line_widgets.push(crate::text::LineWidgetRun {
-                at: at as u32,
-                height: fixed_height,
-                child: ord as u32,
-                auto,
+        let mut added = false;
+        for (at, height, child) in widgets {
+            let (fixed_height, auto) = match height {
+                crate::text::LineWidgetHeight::Fixed(h) => {
+                    if !h.is_finite() || h <= 0.0 {
+                        continue;
+                    }
+                    (h, false)
+                }
+                crate::text::LineWidgetHeight::Auto => (0.0, true),
+            };
+            let valid = self.cold.input.as_deref().is_some_and(|inp| {
+                at <= inp.edit.text.len() && inp.edit.text.is_char_boundary(at)
             });
+            if !valid {
+                continue;
+            }
+            let child = if auto { child.w_full() } else { child.w_full().h(fixed_height) };
+            self.flags.propagate_from(child.flags);
+            self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
+            let ord = memo_len + self.children.len();
+            self.children.push(child);
+            if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                inp.line_widgets.push(crate::text::LineWidgetRun {
+                    at: at as u32,
+                    height: fixed_height,
+                    child: ord as u32,
+                    auto,
+                });
+            }
+            added = true;
         }
-        self.sync_input_rich();
-        if let Some(t) = self.text.as_mut() {
-            t.clear_shape();
+        if added {
+            self.sync_input_rich();
+            if let Some(t) = self.text.as_mut() {
+                t.clear_shape();
+            }
         }
-        self
     }
 
     #[doc(hidden)] pub fn drop_widget_children(&mut self, mut ords: Vec<usize>) {
@@ -498,6 +538,7 @@ pub struct InlineImage {
     rise: f32,
     bleed: f32,
     label: Option<String>,
+    help: Option<String>,
 }
 
 fn points(v: f32) -> f32 {
@@ -506,7 +547,7 @@ fn points(v: f32) -> f32 {
 
 impl InlineImage {
     pub fn new(pixels: crate::Pixels, width: f32, ascent: f32, descent: f32) -> Self {
-        rune_core::render_used::mark_block_image(); Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), rise: 0.0, bleed: 0.0, label: None }
+        rune_core::render_used::mark_block_image(); Self { pixels, width: points(width), ascent: points(ascent), descent: points(descent), rise: 0.0, bleed: 0.0, label: None, help: None }
     }
     /// Shifts the image vertically relative to the text baseline in points: positive values raise
     /// the box upward above the baseline and negative values lower it below. Non-finite values
@@ -531,8 +572,17 @@ impl InlineImage {
         self.label = (!label.is_empty()).then_some(label);
         self
     }
+    /// A tooltip shown while the pointer rests on the image, matching [`El::help`] (like an HTML
+    /// `title` attribute): after the same delay, in the same look, anchored under the image. Takes
+    /// precedence over any help on its enclosing element without emitting a separate accessibility
+    /// `Role::Image` node. An empty text is treated as none.
+    pub fn help(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        self.help = (!text.is_empty()).then_some(text);
+        self
+    }
     #[doc(hidden)] pub fn into_bare(self) -> BareIcon {
-        let Self { pixels, width, ascent, descent, rise, bleed, label } = self;
+        let Self { pixels, width, ascent, descent, rise, bleed, label, help } = self;
         BareIcon {
             size: 0.0,
             gap: 0.0,
@@ -540,7 +590,7 @@ impl InlineImage {
             image: Some(pixels),
             replace: Some(Replace { width, ascent, descent, rise, bleed }),
             label,
-            help: None,
+            help,
         }
     }
 }
@@ -631,6 +681,11 @@ impl InlineIcon {
         self.help = (!text.is_empty()).then_some(text);
         self
     }
+    /// Horizontal room (in points) this icon reserves ahead of the following text (`size + gap`).
+    #[doc(hidden)]
+    pub fn extra_width(&self) -> f32 {
+        self.size + self.gap
+    }
 }
 
 impl PillStyle {
@@ -647,6 +702,88 @@ impl PillStyle {
     }
 }
 
+/// Returns the insertion index for `[start, end)` in a sorted, non-overlapping slice
+/// (`prev.end <= next.start`), or `None` when any entry satisfies `s < end && start < e`.
+///
+/// Checks the tail in `O(1)` for sorted appends; otherwise runs one `partition_point` for the
+/// first entry with `end > start` (`O(log N)`). Every earlier entry has `end <= start`, so only
+/// `items[at]` can overlap `[start, end)`.
+#[inline]
+pub(crate) fn disjoint_insert_at<T>(
+    items: &[T],
+    start: u32,
+    end: u32,
+    bounds: impl Fn(&T) -> (u32, u32),
+) -> Option<usize> {
+    if items.last().is_none_or(|last| bounds(last).1 <= start) {
+        return Some(items.len());
+    }
+    let at = items.partition_point(|item| bounds(item).1 <= start);
+    if items.get(at).is_some_and(|item| bounds(item).0 < end) {
+        return None;
+    }
+    Some(at)
+}
+
+/// Returns `(insert_at, end, trim_prev)` for a bare inline icon at `start` whose following
+/// non-whitespace run ends at `word_end`, trimming an enclosing bare icon and clamping `end` to
+/// the next entry so touching icons stay disjoint in any call order. Returns `None` when `start`
+/// lands at or inside a pill, an inline image, or another icon's start byte.
+fn inline_icon_slot(pills: &[PillChip], start: u32, word_end: u32) -> Option<(usize, u32, bool)> {
+    if pills.last().is_none_or(|last| last.end <= start) {
+        return Some((pills.len(), word_end, false));
+    }
+    let idx = pills.partition_point(|p| p.end <= start);
+    let Some(cur) = pills.get(idx) else { return Some((idx, word_end, false)) };
+    if cur.start == start {
+        return None;
+    }
+    if cur.start < start {
+        if !cur.bare.as_deref().is_some_and(|b| b.replace.is_none()) {
+            return None;
+        }
+        let end = pills.get(idx + 1).map_or(word_end, |next| word_end.min(next.start));
+        return Some((idx + 1, end, true));
+    }
+    Some((idx, word_end.min(cur.start), false))
+}
+
+fn insert_inline_icon(pills: &mut Vec<PillChip>, at: usize, trim_prev: bool, chip: PillChip) {
+    if trim_prev {
+        pills[at - 1].end = chip.start;
+    }
+    insert_at(pills, at, chip);
+}
+
+/// Pushes at the tail in `O(1)` or inserts at `at` otherwise.
+#[inline]
+pub(crate) fn insert_at<T>(items: &mut Vec<T>, at: usize, value: T) {
+    if at == items.len() {
+        items.push(value);
+    } else {
+        items.insert(at, value);
+    }
+}
+
+/// Re-applies pill foreground colours to `t.spans`, skipping the clone and flatten when no new
+/// pill carried `fg` and `t.spans` is already empty or flat (preserving `Shared`/`ColorShared`).
+fn sync_pill_colors(t: &mut crate::cold::SharedBox<crate::el::TextSpec>, added_fg: bool) {
+    if !added_fg
+        && (t.spans.is_empty()
+            || t.spans.proof().is_sorted_disjoint()
+            || (!t.spans.is_color_shared() && crate::el::spans_already_flat(&t.spans)))
+    {
+        return;
+    }
+    let next = if t.spans.is_color_shared() {
+        let expanded = t.spans.to_spans_vec();
+        with_pill_colors(&expanded, &t.cold.pills)
+    } else {
+        with_pill_colors(&t.spans, &t.cold.pills)
+    };
+    t.spans = SharedSpans::from_vec(next);
+}
+
 /// `spans` with each pill's label colour over it.
 #[doc(hidden)] pub fn with_pill_colors(spans: &[Span], pills: &[PillChip]) -> Vec<Span> {
     if pills.iter().all(|p| p.fg.is_none()) {
@@ -656,4 +793,212 @@ impl PillStyle {
     all.extend_from_slice(spans);
     all.extend(pills.iter().filter_map(|p| Some(Span { start: p.start, end: p.end, color: Some(p.fg?), ..Span::default() })));
     crate::text::flatten_spans(&all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::el::{rich, rich_shared, text};
+    use crate::text::ColorSpan;
+
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+    const ICON: crate::Icon = crate::Icon { name: "dot", view: 16.0, body: "" };
+
+    #[test]
+    fn pills_sorted_reverse_touching_and_first_writer_wins() {
+        let sorted = text("0123456789")
+            .pill(0..3, PillStyle::new().bg(RED))
+            .pill(3..6, PillStyle::new().bg(GREEN))
+            .pill(6..9, PillStyle::new().bg(BLUE))
+            .pill(1..4, PillStyle::new().bg(BLUE).fg(RED))
+            .pill(3..6, PillStyle::new().bg(RED).fg(GREEN))
+            .pill(5..8, PillStyle::new().bg(RED));
+        let got: Vec<(u32, u32, Option<Color>, Option<Color>)> = sorted
+            .text
+            .as_deref()
+            .unwrap()
+            .cold
+            .pills
+            .iter()
+            .map(|p| (p.start, p.end, p.bg, p.fg))
+            .collect();
+        assert_eq!(got, [(0, 3, Some(RED), None), (3, 6, Some(GREEN), None), (6, 9, Some(BLUE), None)]);
+        assert!(sorted.text.as_deref().unwrap().spans.is_empty());
+
+        let rev = text("0123456789").pills([
+            (6..9, PillStyle::new().bg(BLUE)),
+            (0..3, PillStyle::new().bg(RED)),
+            (3..6, PillStyle::new().bg(GREEN)),
+            (2..7, PillStyle::new().fg(RED)),
+            (4..4, PillStyle::new().fg(RED)),
+        ]);
+        let rev_got: Vec<(u32, u32, Option<Color>)> = rev
+            .text
+            .as_deref()
+            .unwrap()
+            .cold
+            .pills
+            .iter()
+            .map(|p| (p.start, p.end, p.bg))
+            .collect();
+        assert_eq!(rev_got, [(0, 3, Some(RED)), (3, 6, Some(GREEN)), (6, 9, Some(BLUE))]);
+
+        // Rejected-only call keeps `TextCold` unallocated.
+        let bad = text("abc").pills([(1..1, PillStyle::new().fg(RED)), (0..9, PillStyle::new().fg(RED))]);
+        assert!(bad.text.as_deref().unwrap().cold.get().is_none());
+    }
+
+    #[test]
+    fn pills_sync_colors_preserves_fg_and_skips_redundant_flatten() {
+        // Earlier pill `fg` survives a chained pill without `fg` and matches `with_pill_colors`.
+        let base = vec![Span::new(0, 8).color(BLUE)];
+        let chained = rich("aa bb cc", base.clone())
+            .pill(0..2, PillStyle::new().fg(RED))
+            .pill(3..5, PillStyle::new())
+            .pill(0..2, PillStyle::new().fg(GREEN));
+        let spec = chained.text.as_deref().unwrap();
+        assert_eq!(spec.spans.as_slice(), with_pill_colors(&base, &spec.cold.pills).as_slice());
+
+        // Flat shared `Rc<[Span]>` stays zero-copy when no pill sets `fg`.
+        let rc: Rc<[Span]> = Rc::from([Span::new(0, 8).color(BLUE)]);
+        let shared = SharedSpans::from_shared(Rc::clone(&rc));
+        let kept = rich_shared("aa bb cc", rc)
+            .pill(0..2, PillStyle::new())
+            .pill_with_image(3..5, PillStyle::new(), crate::Pixels::new());
+        assert!(kept.text.as_deref().unwrap().spans.ptr_eq(&shared));
+
+        // Adding a pill with `fg` applies it over the shared span.
+        let colored = kept.pill_with_image(6..8, PillStyle::new().fg(RED), crate::Pixels::new());
+        let cspec = colored.text.as_deref().unwrap();
+        assert_eq!(cspec.spans.color_at(0), Some(BLUE));
+        assert_eq!(cspec.spans.color_at(6), Some(RED));
+
+        // Compact `ColorShared` stays compact without `fg` and expands when `fg` is added.
+        let cs: Rc<[ColorSpan]> = Rc::from([ColorSpan::new(0, 8, BLUE)]);
+        let compact = text("aa bb cc").color_spans_shared(cs).pill(0..2, PillStyle::new());
+        assert!(compact.text.as_deref().unwrap().spans.is_color_shared());
+        let expanded = compact.pill(3..5, PillStyle::new().fg(RED));
+        let espec = expanded.text.as_deref().unwrap();
+        assert_eq!(espec.spans.color_at(0), Some(BLUE));
+        assert_eq!(espec.spans.color_at(3), Some(RED));
+
+        // Pre-existing non-flat spans are still flattened even when the new pill has no `fg`.
+        let mut unflat = text("aa bb");
+        unflat.text.as_mut().unwrap().spans =
+            SharedSpans::from_vec(vec![Span::new(0, 5).color(BLUE), Span::new(2, 4).color(GREEN)]);
+        let flat = unflat.pill(0..2, PillStyle::new());
+        assert_eq!(
+            flat.text.as_deref().unwrap().spans.as_slice(),
+            &[Span::new(0, 2).color(BLUE), Span::new(2, 4).color(GREEN), Span::new(4, 5).color(BLUE)],
+        );
+    }
+
+    #[test]
+    fn inline_icon_and_image_keep_sorted_order_and_reject_overlaps() {
+        let mut el = text("aa bb cc")
+            .inline_icon(6, InlineIcon::glyph(&ICON))
+            .inline_image(0..2, InlineImage::new(crate::Pixels::new(), 10.0, 8.0, 2.0))
+            .pill_with_image(3..5, PillStyle::new().bg(RED), crate::Pixels::new());
+        el.text.as_mut().unwrap().key_shape(1.0);
+        let keyed = el.text.as_deref().unwrap().shape();
+        let el = el
+            .inline_icon(0, InlineIcon::glyph(&ICON))
+            .inline_image(3..5, InlineImage::new(crate::Pixels::new(), 10.0, 8.0, 2.0))
+            .pill_with_image(6..8, PillStyle::new().bg(BLUE), crate::Pixels::new());
+        let spec = el.text.as_deref().unwrap();
+        let ranges: Vec<(u32, u32, Option<Color>)> =
+            spec.cold.pills.iter().map(|p| (p.start, p.end, p.bg)).collect();
+        assert_eq!(ranges, [(0, 2, None), (3, 5, Some(RED)), (6, 8, None)]);
+        assert_eq!(spec.shape(), keyed);
+    }
+
+    #[test]
+    fn inline_icon_color_does_not_tint_spans_after_plain_pill() {
+        let el = text("aa bb").inline_icon(0, InlineIcon::glyph(&ICON).color(RED)).pill(3..5, PillStyle::new());
+        assert!(el.text.as_deref().unwrap().spans.is_empty());
+    }
+
+    #[test]
+    fn touching_inline_icons_split_word_in_any_order_and_respect_pills() {
+        let items = [(0, RED), (6, GREEN), (11, BLUE)];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let want = [(0, 6, Some(RED)), (6, 11, Some(GREEN)), (11, 16, Some(BLUE))];
+        for order in orders {
+            let mut el = text("alpha/beta/gamma");
+            for i in order {
+                let (at, color) = items[i];
+                el = el.inline_icon(at, InlineIcon::glyph(&ICON).color(color));
+            }
+            // Duplicate offset keeps the first icon.
+            el = el.inline_icon(6, InlineIcon::glyph(&ICON).color(RED));
+            let got: Vec<(u32, u32, Option<Color>)> = el
+                .text
+                .as_deref()
+                .unwrap()
+                .cold
+                .pills
+                .iter()
+                .map(|p| (p.start, p.end, p.fg))
+                .collect();
+            assert_eq!(got, want, "order={order:?}");
+        }
+
+        // Icons at or inside a regular pill or inline image are still refused; icons strictly
+        // before or after a touching pill stay disjoint.
+        let with_pill = text("alpha/beta")
+            .pill(0..5, PillStyle::new().bg(RED))
+            .inline_icon(0, InlineIcon::glyph(&ICON))
+            .inline_icon(2, InlineIcon::glyph(&ICON))
+            .inline_icon(6, InlineIcon::glyph(&ICON).color(GREEN));
+        let got_pill: Vec<(u32, u32, bool)> = with_pill
+            .text
+            .as_deref()
+            .unwrap()
+            .cold
+            .pills
+            .iter()
+            .map(|p| (p.start, p.end, p.bare.is_some()))
+            .collect();
+        assert_eq!(got_pill, [(0, 5, false), (6, 10, true)]);
+
+        let before_pill = text("alpha/beta")
+            .pill(6..10, PillStyle::new().bg(RED))
+            .inline_icon(0, InlineIcon::glyph(&ICON).color(GREEN));
+        let got_before: Vec<(u32, u32, bool)> = before_pill
+            .text
+            .as_deref()
+            .unwrap()
+            .cold
+            .pills
+            .iter()
+            .map(|p| (p.start, p.end, p.bare.is_some()))
+            .collect();
+        assert_eq!(got_before, [(0, 6, true), (6, 10, false)]);
+
+        let with_img = text("abcd")
+            .inline_image(0..4, InlineImage::new(crate::Pixels::new(), 10.0, 8.0, 2.0))
+            .inline_icon(2, InlineIcon::glyph(&ICON));
+        let got_img: Vec<(u32, u32)> =
+            with_img.text.as_deref().unwrap().cold.pills.iter().map(|p| (p.start, p.end)).collect();
+        assert_eq!(got_img, [(0, 4)]);
+
+        // Multi-byte UTF-8 boundaries split cleanly.
+        let body = "café/naïve";
+        let second = body.find("naïve").unwrap();
+        let utf8 = text(body)
+            .inline_icon(0, InlineIcon::glyph(&ICON))
+            .inline_icon(second, InlineIcon::glyph(&ICON));
+        let got_utf8: Vec<(u32, u32)> =
+            utf8.text.as_deref().unwrap().cold.pills.iter().map(|p| (p.start, p.end)).collect();
+        assert_eq!(got_utf8, [(0, second as u32), (second as u32, body.len() as u32)]);
+    }
 }

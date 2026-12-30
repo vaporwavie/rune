@@ -67,7 +67,7 @@ pub(crate) fn take_min_width_hits() -> (usize, usize, usize) {
 ///   `second_count > 0`, `second < max` occurs `second_count` times; if `second_count == 0`,
 ///   no line is strictly smaller than `max`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct MinTop2 {
+pub(in crate::layout) struct MinTop2 {
     max: f32,
     max_count: u32,
     second: f32,
@@ -85,7 +85,7 @@ impl MinTop2 {
     };
 
     #[inline]
-    pub(super) const fn max(self) -> f32 {
+    pub(in crate::layout) const fn max(self) -> f32 {
         self.max
     }
 
@@ -191,10 +191,10 @@ fn single_ltr_run_flags(
         || !shaped.para_base_levels.is_empty()
         || !shaped.isolate_events.is_empty()
         || shaped.base_level.is_rtl()
-        || shaped.logical_items.len() != 1
+        || shaped.logical_item_count() != 1
         || shaped.runs.len() != 1
-        || !matches!(shaped.logical_items[0], LogicalItem::TextRun(0))
-        || !shaped.cluster_style_indices.is_empty()
+        || !matches!(shaped.logical_item(0), LogicalItem::TextRun(0))
+        || !shaped.cluster_style_indices().is_empty()
     {
         return None;
     }
@@ -378,7 +378,7 @@ fn scan_min_content_range(
 
 /// Computes the exact width-0 [`MinTop2`] of a plain single-run LTR [`ShapedParagraph`] without
 /// constructing a [`BrokenParagraph`](crate::BrokenParagraph). Returns `None` for ineligible input.
-pub(super) fn scan_min_content_width(
+pub(in crate::layout) fn scan_min_content_width(
     shaped: &ShapedParagraph,
     wrap_anywhere: bool,
 ) -> Option<MinTop2> {
@@ -553,6 +553,7 @@ impl TextSystem {
             || spec.blocks.iter().any(|&b| b != Block::Paragraph)
             || spec.redacted
             || spec.total_fit
+            || spec.wrap_trailing_spaces
             || spec.style.size <= 0.0
             || !(scale.is_finite() && scale > 0.0)
             || spec.content.len() < MIN_INCR_TEXT_BYTES
@@ -585,6 +586,7 @@ impl TextSystem {
                 span_boxes: &[],
                 inline_boxes: &[],
                 pretty: false,
+                balance: false,
                 dir: TextDir::Fixed(flow),
                 ..*spec
             };
@@ -594,7 +596,7 @@ impl TextSystem {
         };
         let (has_indented_blocks, fit, pretty) =
             Self::layout_mode_flags(spec, Some(0.0), Alignment::Start);
-        if has_indented_blocks || fit || pretty {
+        if has_indented_blocks || fit || pretty || spec.balance || spec.text_box_trim != crate::TextBoxTrim::None {
             return None;
         }
         self.follow_global_epochs();

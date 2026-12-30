@@ -143,8 +143,7 @@ impl LongPressState {
     #[doc(hidden)] pub fn cancel_if_inside(&mut self, tree: &TreeState, scroll_id: NodeId) {
         let Some(path) = self.mouse_armed.as_ref().map(|a| a.path.as_str()) else { return };
         let Some(i) = tree.find_path(path, |_| true) else { return };
-        let nodes = &tree.nodes;
-        if std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).any(|p| nodes[p].id == scroll_id) {
+        if std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p)).any(|p| tree.node(p).id == scroll_id) {
             self.mouse_armed = None;
         }
     }
@@ -187,7 +186,7 @@ impl RuntimeCore {
         let i = self.live_index(path)?;
         (self.allowed(i)
             && !self.node_disabled(i)
-            && self.tree.nodes[i]
+            && self.tree.node(i)
                 .handlers
                 .long_press
                 .as_deref()
@@ -200,7 +199,7 @@ impl RuntimeCore {
         let i = self.live_index(path)?;
         (self.allowed(i)
             && !self.node_disabled(i)
-            && self.tree.nodes[i].handlers.long_press.as_deref().is_some_and(|s| s.on_drag.is_some()))
+            && self.tree.node(i).handlers.long_press.as_deref().is_some_and(|s| s.on_drag.is_some()))
         .then_some(i)
     }
 
@@ -220,12 +219,12 @@ impl RuntimeCore {
             return None;
         }
         let id = self.top_hit_id_at(x, y)?;
-        let mut at = Some(*self.tree.node_index.get(&id)?);
+        let mut at = Some(self.tree.slot_of_id(id)?);
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) {
                 break;
             }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if let Some(spec) = n.handlers.long_press.as_deref()
                 && spec.has_handler()
                 && !self.node_disabled(i)
@@ -339,7 +338,7 @@ impl RuntimeCore {
             return;
         };
         let delay = custom_delay.unwrap_or_else(|| self.touch_long_press());
-        let slop = self.live(&path).and_then(|i| self.tree.nodes[i].handlers.click_slop);
+        let slop = self.live(&path).and_then(|i| self.tree.node(i).handlers.click_slop);
         self.pointer.long_press.mouse_armed = Some(ArmedMouse {
             path,
             origin,
@@ -408,8 +407,8 @@ impl RuntimeCore {
         time: f64,
         telemetry: crate::el::PointerTelemetry,
     ) -> Drag {
-        let n = &self.tree.nodes[i];
-        let r = n.target;
+        let n = self.tree.node(i);
+        let r = self.node_target(i);
         let [lx, ly] = self.to_local(i, x, y);
         let [sx, sy] = self.to_local(i, origin.0, origin.1);
         Drag {
@@ -456,13 +455,13 @@ impl RuntimeCore {
         touch_anchor: Option<(f64, f64)>,
     ) -> Option<bool> {
         let i = self.live_long_press_index(path, kind)?;
-        let spec = self.tree.nodes[i].handlers.long_press.as_deref()?;
+        let spec = self.tree.node(i).handlers.long_press.as_deref()?;
         let has_press = spec.on_press.is_some();
         let drag_handler = spec.on_drag.clone();
         if !has_press && drag_handler.is_none() {
             return None;
         }
-        let target_path = self.tree.nodes[i].path.clone();
+        let target_path = self.tree.node(i).path.clone();
         let point = has_press.then(|| self.pointer_event(i, pos.0, pos.1).with_touch(touch));
 
         let _ = self.cancel_app_drag_with(false);
@@ -475,7 +474,7 @@ impl RuntimeCore {
         self.pointer.press.take_first();
 
         if let Some(ev) = point {
-            self.frame.queue.push_press(Action::LongPress(target_path.clone(), ev), activation);
+            self.frame.queue.push_press(Action::LongPress(target_path.clone(), ev, false), activation);
         }
 
         if let Some(handler) = drag_handler {
@@ -646,14 +645,14 @@ impl RuntimeCore {
         let Some(active) = self.pointer.long_press.active_drag.take() else { return false };
         let live = self.live_long_press_drag_index(&active.path);
         let handler = live
-            .and_then(|i| self.tree.nodes[i].handlers.long_press.as_deref()?.on_drag.clone())
+            .and_then(|i| self.tree.node(i).handlers.long_press.as_deref()?.on_drag.clone())
             .unwrap_or(active.handler);
         let pos = active.pos;
         let event_time = self.pointer.touch.event_time.filter(|_| active.touch);
         let time = active.vel.clock_for(event_time, self.input_clock());
         let telemetry = self.pointer.drag_telemetry(active.last_drag.telemetry);
         let d = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id) => {
+            Some(i) if self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id) => {
                 self.build_long_press_drag(
                     i,
                     Phase::Up,
@@ -722,7 +721,7 @@ impl RuntimeCore {
             return;
         };
         if let Some(i) = self.live_long_press_drag_index(&path)
-            && let Some(fresh) = self.tree.nodes[i].handlers.long_press.as_deref().and_then(|s| s.on_drag.clone())
+            && let Some(fresh) = self.tree.node(i).handlers.long_press.as_deref().and_then(|s| s.on_drag.clone())
         {
             if let Some(active) = self.pointer.long_press.active_drag.as_mut() {
                 active.handler = fresh;
@@ -732,13 +731,18 @@ impl RuntimeCore {
         self.cancel_long_press_drag_with(false);
     }
 
-    #[doc(hidden)] pub fn run_long_press(&mut self, app: &mut dyn AppDriver, path: &str, point: PointerEvent, one: &mut Tx) -> bool {
-        let Some(i) = self.live_long_press_index(path, point.pointer_kind()) else { return false };
-        let Some(f) = self.tree.nodes[i].handlers.long_press.as_deref().and_then(|s| s.on_press.clone()) else {
+    #[doc(hidden)] pub fn run_long_press(&mut self, app: &mut dyn AppDriver, path: &str, point: PointerEvent, by_keys: bool, one: &mut Tx) -> bool {
+        let Some(i) = (if by_keys {
+            self.live_index(path).filter(|&i| self.allowed(i) && !self.node_disabled(i) && !self.node_press_disabled(i))
+        } else {
+            self.live_long_press_index(path, point.pointer_kind())
+        }) else { return false };
+        let Some(f) = self.tree.node(i).handlers.long_press.as_deref().and_then(|s| s.on_press.clone()) else {
             return false;
         };
         log_event!(self, "long press {path}");
-        one.touch_tap = point.touch();
+        if by_keys { one.by_keys = true; }
+        one.touch_tap = !by_keys && point.touch();
         one.press_point = Some(Box::new(point));
         f(app.states(), point, one);
         true

@@ -13,7 +13,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use rune_sha::Sha256;
+use crate::crypto::{DigestProvider, ShaDigestProvider, finish_sha256};
 
 #[cfg(unix)]
 use super::cow::stream_hash_patch_cow;
@@ -68,12 +68,13 @@ pub fn inspect_patch_with_format(
     format::read_header_with_format(&mut reader)
 }
 
-struct ApplyCtx<'a, 'h> {
+struct ApplyCtx<'a, 'h, 'd> {
     base_dir: &'a Path,
     out_dir: &'a Path,
     made_dirs: HashSet<PathBuf>,
     clone_file: Option<CloneFileFn<'h>>,
     can_clone: bool,
+    digest: &'d dyn DigestProvider,
     buf: Vec<u8>,
     #[cfg(unix)]
     base_buf: Vec<u8>,
@@ -113,11 +114,53 @@ pub fn apply_patch(
 /// from any [`Read`] source and optionally uses copy-on-write cloning via [`ApplyHooks::clone_file`].
 pub fn apply_patch_reader_with<R: Read>(
     base_dir: &Path,
-    patch_reader: R,
+    mut patch_reader: R,
     out_dir: &Path,
     expected_from_sha256: Option<&str>,
     expected_to_sha256: Option<&str>,
     hooks: ApplyHooks<'_>,
+) -> Result<ApplyStats, String> {
+    apply_patch_reader_inner(
+        base_dir,
+        &mut patch_reader,
+        out_dir,
+        expected_from_sha256,
+        expected_to_sha256,
+        hooks,
+        &ShaDigestProvider,
+    )
+}
+
+/// Like [`apply_patch_reader_with`], verifying entry SHA-256 digests through `digest`.
+pub fn apply_patch_reader_with_digest<R: Read>(
+    base_dir: &Path,
+    mut patch_reader: R,
+    out_dir: &Path,
+    expected_from_sha256: Option<&str>,
+    expected_to_sha256: Option<&str>,
+    hooks: ApplyHooks<'_>,
+    digest: &dyn DigestProvider,
+) -> Result<ApplyStats, String> {
+    apply_patch_reader_inner(
+        base_dir,
+        &mut patch_reader,
+        out_dir,
+        expected_from_sha256,
+        expected_to_sha256,
+        hooks,
+        digest,
+    )
+}
+
+#[inline(never)]
+fn apply_patch_reader_inner(
+    base_dir: &Path,
+    patch_reader: &mut dyn Read,
+    out_dir: &Path,
+    expected_from_sha256: Option<&str>,
+    expected_to_sha256: Option<&str>,
+    hooks: ApplyHooks<'_>,
+    digest: &dyn DigestProvider,
 ) -> Result<ApplyStats, String> {
     let mut patch_reader = BufReader::with_capacity(IO_BUF_BYTES, patch_reader);
     let manifest = format::read_header(&mut patch_reader)?;
@@ -197,6 +240,7 @@ pub fn apply_patch_reader_with<R: Read>(
         made_dirs,
         clone_file: hooks.clone_file,
         can_clone: hooks.clone_file.is_some(),
+        digest,
         buf: vec![0u8; IO_BUF_BYTES],
         #[cfg(unix)]
         base_buf: Vec::new(),
@@ -295,10 +339,11 @@ pub fn apply_patch_reader_with<R: Read>(
     }
 
     // Pass 2: create symlinks only after every directory and regular file has been written.
-    for (path, target) in deferred_symlinks {
+    for &(path, target) in &deferred_symlinks {
         symlink_entry(ctx.out_dir, &mut ctx.made_dirs, path, target)?;
         stats.symlinks += 1;
     }
+    crate::path_confinement::validate_on_disk_symlinks(ctx.out_dir, &deferred_symlinks)?;
 
     Ok(stats)
 }
@@ -324,33 +369,31 @@ fn prepare_out_root(out_dir: &Path) -> Result<(), String> {
 }
 
 fn make_dir(path: &Path, root: &Path, made: &mut HashSet<PathBuf>) -> Result<(), String> {
-    if made.contains(path) {
-        return Ok(());
+    let mut pending = Vec::new();
+    let mut cur = path;
+    while !made.contains(cur) {
+        let Some(parent) = cur.parent() else {
+            return Err(failed(format_args!("directory {} has no parent", cur.display())));
+        };
+        if !parent.starts_with(root) {
+            return Err(failed(format_args!("directory {} escapes output root", cur.display())));
+        }
+        pending.push(cur);
+        cur = parent;
     }
-    let Some(parent) = path.parent() else {
-        return Err(failed(format_args!(
-            "directory {} has no parent",
-            path.display()
-        )));
-    };
-    if !parent.starts_with(root) {
-        return Err(failed(format_args!(
-            "directory {} escapes output root",
-            path.display()
-        )));
-    }
-    make_dir(parent, root, made)?;
     let mut builder = DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o755);
     }
-    builder
-        .recursive(false)
-        .create(path)
-        .map_err(|e| format!("could not create dir {}: {e}", path.display()))?;
-    made.insert(path.to_path_buf());
+    for dir in pending.into_iter().rev() {
+        builder
+            .create(dir)
+            .map_err(|e| format!("could not create dir {}: {e}", dir.display()))?;
+        made.insert(dir.to_path_buf());
+    }
     Ok(())
 }
 
@@ -394,12 +437,15 @@ fn create_new_output_file(
 }
 
 fn stream_hash_only(
-    reader: &mut impl Read,
+    reader: &mut dyn Read,
     max_bytes: u64,
     path: &str,
     buf: &mut [u8],
+    digest: &dyn DigestProvider,
 ) -> Result<(u64, String), String> {
-    let mut hasher = Sha256::new();
+    let mut hasher = digest
+        .sha256()
+        .map_err(|e| failed(format_args!("{path}: {e}")))?;
     let mut total = 0u64;
     loop {
         let n = match reader.read(buf) {
@@ -418,11 +464,12 @@ fn stream_hash_only(
         }
         hasher.update(&buf[..n]);
     }
-    Ok((total, format::hex_encode(&hasher.finalize())))
+    let sum = finish_sha256(hasher).map_err(|e| failed(format_args!("{path}: {e}")))?;
+    Ok((total, format::hex_encode(&sum)))
 }
 
 fn copy_entry(
-    ctx: &mut ApplyCtx<'_, '_>,
+    ctx: &mut ApplyCtx<'_, '_, '_>,
     path: &str,
     source: &str,
     expected_size: u64,
@@ -438,7 +485,8 @@ fn copy_entry(
     if ctx.can_clone
         && let Some(clone_fn) = ctx.clone_file
     {
-        let (read_bytes, digest) = stream_hash_only(&mut file, expected_size, path, &mut ctx.buf)?;
+        let (read_bytes, digest) =
+            stream_hash_only(&mut file, expected_size, path, &mut ctx.buf, ctx.digest)?;
         if read_bytes != expected_size {
             return Err(failed(format_args!(
                 "{path}: copied {read_bytes} bytes, expected {expected_size}"
@@ -475,6 +523,7 @@ fn copy_entry(
         path,
         &mut ctx.buf,
         &mut ctx.tally,
+        ctx.digest,
     )?;
     if written != expected_size {
         return Err(failed(format_args!(
@@ -497,8 +546,8 @@ struct PatchOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn patch_entry(
-    ctx: &mut ApplyCtx<'_, '_>,
-    decoder: &mut impl Read,
+    ctx: &mut ApplyCtx<'_, '_, '_>,
+    decoder: &mut dyn Read,
     path: &str,
     source: &str,
     expected_base_size: u64,
@@ -557,6 +606,7 @@ fn patch_entry(
             &mut ctx.buf,
             &mut ctx.base_buf,
             &mut ctx.tally,
+            ctx.digest,
         )?;
         (
             written,
@@ -576,6 +626,7 @@ fn patch_entry(
             path,
             &mut ctx.buf,
             &mut ctx.tally,
+            ctx.digest,
         )?;
         (
             written,
@@ -598,6 +649,7 @@ fn patch_entry(
             path,
             &mut ctx.buf,
             &mut ctx.tally,
+            ctx.digest,
         )?;
         (
             written,
@@ -622,7 +674,8 @@ fn patch_entry(
         )));
     }
     if digest != expected_sha256 {
-        if let Ok((_, actual_base_sha)) = format::sha256_file(&src_path)
+        if let Ok((_, actual_base_sha)) =
+            format::sha256_file_with_buf_and_digest(&src_path, &mut ctx.buf, ctx.digest)
             && actual_base_sha != expected_base_sha256
         {
             return Err(failed(format_args!(
@@ -645,8 +698,8 @@ fn patch_entry(
 }
 
 fn replace_entry(
-    ctx: &mut ApplyCtx<'_, '_>,
-    decoder: &mut impl Read,
+    ctx: &mut ApplyCtx<'_, '_, '_>,
+    decoder: &mut dyn Read,
     path: &str,
     expected_size: u64,
     expected_sha256: &str,
@@ -661,6 +714,7 @@ fn replace_entry(
         path,
         &mut ctx.buf,
         &mut ctx.tally,
+        ctx.digest,
     )?;
     if written != expected_size {
         return Err(failed(format_args!(
@@ -676,14 +730,17 @@ fn replace_entry(
 }
 
 fn stream_hash_write(
-    reader: &mut impl Read,
+    reader: &mut dyn Read,
     writer: &mut BufWriter<File>,
     max_bytes: u64,
     path: &str,
     buf: &mut [u8],
     tally: &mut Tally<'_>,
+    digest: &dyn DigestProvider,
 ) -> Result<(u64, String), String> {
-    let mut hasher = Sha256::new();
+    let mut hasher = digest
+        .sha256()
+        .map_err(|e| failed(format_args!("{path}: {e}")))?;
     let mut written = 0u64;
     loop {
         let n = match reader.read(buf) {
@@ -707,7 +764,8 @@ fn stream_hash_write(
         tally.add(n as u64);
     }
     writer.flush().map_err(|e| io_failed(path, "flush", e))?;
-    Ok((written, format::hex_encode(&hasher.finalize())))
+    let sum = finish_sha256(hasher).map_err(|e| failed(format_args!("{path}: {e}")))?;
+    Ok((written, format::hex_encode(&sum)))
 }
 
 #[cfg(unix)]

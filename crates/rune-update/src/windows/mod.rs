@@ -8,14 +8,22 @@
 // Workspace lints deny unsafe_code here; narrow Win32 FFI leaf functions opt in locally.
 
 pub mod bundle;
+pub mod detect;
 pub mod handoff_spawn;
+mod handover;
 pub mod plain;
+mod platform;
+pub(crate) mod progress;
+mod publish;
 pub mod receipt;
 pub(crate) mod recovery;
 mod stage;
+pub(crate) mod stamp;
 pub mod supervisor;
 pub mod sweep;
+mod timing;
 pub mod txf;
+pub mod versioned;
 pub mod warm;
 
 use std::ffi::OsString;
@@ -24,26 +32,27 @@ use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rune_core::handoff::without_relaunch_drops;
-#[cfg(feature = "authenticode")]
-use rune_core::time::now;
-
 use crate::config::UpdaterConfig;
+use crate::crypto::ShaDigestProvider;
 use crate::engine::{DeltaBase, UpdateEngine};
 use crate::feed::{Feed, FeedCandidate, FeedOutcome};
-use crate::hooks::{DefaultHooks, UpdateHooks};
+use crate::hooks::UpdateHooks;
 use crate::machine::Target;
 use crate::model::{DeliveryMode, InstallKind, TargetArch, TargetOs, TargetPlatform};
 use crate::platform::{Platform, Report};
-use crate::store::{MemoryUpdateStore, UpdateStore};
+use crate::store::UpdateStore;
 use crate::transport::Transport;
 
 pub use bundle::{
     StandbyWarmGuard, first_start, flush, verify_version_banner,
     verify_version_banner_with_options, warm_standby_image_pages,
 };
+pub use detect::{is_externally_managed, verify_publisher_policy_supported};
 pub use handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
-pub use supervisor::{run_if_asked, run_if_asked_with};
+pub use handover::PendingVersion;
+pub use supervisor::{run_if_asked, run_if_asked_with, run_if_asked_with_digest};
+#[cfg(feature = "win-install")]
+pub use supervisor::{run_if_asked_with_ui, run_if_asked_with_ui_and_digest};
 
 pub(super) static SEQ: AtomicU64 = AtomicU64::new(1);
 /// Thin-launcher executables are small stubs (< 4 MiB) that load a companion DLL; legacy
@@ -76,15 +85,20 @@ pub(crate) struct Staged {
     pub(crate) dir: PathBuf,
     pub(crate) had_companion_dll: bool,
     pub(crate) channel: Option<String>,
+    /// Handle-bound stamp captured immediately around full Authenticode verification under an
+    /// active `WindowsPublisherPolicy::AnyOf` (`None` when unverified, under `Disabled`, or when
+    /// `FileIdInfo` / `FILE_BASIC_INFO` timestamps are unavailable).
+    pub(crate) verified_stamp: Option<stamp::BundleStamp>,
 }
 
 /// Full Windows [`Platform`] implementation driven by [`crate::service::UpdaterService`].
 pub struct WindowsPlatform {
     pub(super) config: UpdaterConfig,
-    pub(super) engine: UpdateEngine,
+    pub(super) engine: Arc<UpdateEngine>,
     pub(super) store: Arc<dyn UpdateStore>,
     hooks: Arc<dyn UpdateHooks>,
     pub(super) root: PathBuf,
+    pub(super) versioned: Option<versioned::VersionedLayout>,
     pub(super) exe_name: String,
     pub(super) updates_dir: PathBuf,
     owned: bool,
@@ -97,13 +111,8 @@ pub struct WindowsPlatform {
     last_stage_allows_fallback: AtomicBool,
 }
 
-/// Constructs the default [`Platform`] backend for [`crate::platform::make_platform`].
-///
-/// Requires a configured feed/transport via [`WindowsPlatform::build`] for network updates;
-/// returns `None` when called without a feed.
-pub fn platform(_exe: &Path, _config: &UpdaterConfig) -> Option<Arc<dyn Platform>> {
-    None
-}
+pub use platform::platform;
+pub(crate) use platform::platform_with;
 
 impl WindowsPlatform {
     /// Builds a Windows updater backend wired to explicit `feed`, `transport`, `store`, and `hooks`.
@@ -116,116 +125,53 @@ impl WindowsPlatform {
         hooks: Option<Arc<dyn UpdateHooks>>,
         opts: WindowsOptions,
     ) -> Option<Arc<Self>> {
-        if config.validate().is_err() {
-            return None;
-        }
-        #[cfg(feature = "win-install")]
-        if let Some(ref key) = opts.policy_key
-            && crate::win_install::updates_disabled_by_policy(key)
-        {
-            log(&format!("updater: off (DisableUpdates is set under {key})"));
-            return None;
-        }
-        if let Err(err) = verify_publisher_policy_supported(&config.trust.windows_publisher) {
-            log(&format!("updater: off: {err}"));
-            return None;
-        }
-        #[cfg(feature = "authenticode")]
-        if !matches!(
-            config.trust.windows_publisher,
-            crate::trust::WindowsPublisherPolicy::Disabled
-        ) {
-            if config.build_channel == crate::model::BuildChannel::Local {
-                return None;
-            }
-            let started = now();
-            if let Err(err) =
-                crate::authenticode::verify_embedded_signer(exe, &config.trust.windows_publisher)
-            {
-                log(&format!(
-                    "updater: off: {err} (checked in {} us)",
-                    now().saturating_duration_since(started).as_micros()
-                ));
-                return None;
-            }
-        }
-
-        let root = exe.parent()?.to_path_buf();
-        let exe_name = exe.file_name()?.to_string_lossy().into_owned();
-        let updates_dir = default_updates_dir(&root, config.updates_dir.as_deref());
-        if rune_core::handoff::is_inside_install_dir(&updates_dir, &root) {
-            log(&format!(
-                "updater: off: updates dir {} must be outside install root {}",
-                updates_dir.display(),
-                root.display()
-            ));
-            return None;
-        }
-        let store: Arc<dyn UpdateStore> =
-            store.unwrap_or_else(|| Arc::new(MemoryUpdateStore::default()));
-        let hooks: Arc<dyn UpdateHooks> = hooks.unwrap_or_else(|| Arc::new(DefaultHooks));
-
-        if !root.join(&exe_name).is_file() {
-            plain::repair_interrupted(
-                &root,
-                &exe_name,
-                config.companion_dll.as_deref(),
-                Some(store.as_ref()),
-            );
-        }
-        let _ = receipt::at(
-            &root,
-            &exe_name,
-            config.companion_dll.as_deref(),
-            store.as_ref(),
-        );
-        sweep::sweep(
-            &root,
-            &updates_dir,
-            &config.current_version,
-            &exe_name,
-            config.companion_dll.as_deref(),
-            &config.sweep_helper_prefixes,
-            Some(store.as_ref()),
-            None,
-        );
-
-        let owned = stage::resolve_owned(&root, &config, &opts);
-        let preferred_targets = if opts.preferred_targets.is_empty() {
-            stage::default_windows_targets()
-        } else {
-            opts.preferred_targets
-        };
-        let relaunch_args = opts
-            .relaunch_args
-            .unwrap_or_else(|| without_relaunch_drops(std::env::args_os().skip(1).collect()));
-        let external_installer_url = opts
-            .external_installer_url
-            .map(|u| u.trim().to_owned())
-            .filter(|u| !u.is_empty());
-        let engine = UpdateEngine::new(config.clone(), feed, transport, store.clone());
-
-        Some(Arc::new(Self {
+        stage::build_inner(
+            exe,
             config,
-            engine,
             store,
+            &ShaDigestProvider,
             hooks,
-            root,
-            exe_name,
-            updates_dir,
-            owned,
-            preferred_targets,
-            relaunch_args,
-            external_installer_url,
-            found: Mutex::new(None),
-            staged: Mutex::new(None),
-            last_install_failure: Mutex::new(None),
-            last_stage_allows_fallback: AtomicBool::new(true),
-        }))
+            opts,
+            |cfg, st| Arc::new(UpdateEngine::new(cfg, feed, transport, st)),
+        )
+    }
+
+    /// Builds a Windows updater backend sharing an explicit [`UpdateEngine`] (including its
+    /// config, feed, transport, store, [`crate::SignatureVerifier`], and [`crate::DigestProvider`]).
+    pub fn with_engine(
+        exe: &Path,
+        engine: Arc<UpdateEngine>,
+        hooks: Option<Arc<dyn UpdateHooks>>,
+        opts: WindowsOptions,
+    ) -> Option<Arc<Self>> {
+        let config = engine.config().clone();
+        let store = engine.store().clone();
+        let digest = engine.digest_provider().clone();
+        stage::build_inner(
+            exe,
+            config,
+            Some(store),
+            digest.as_ref(),
+            hooks,
+            opts,
+            |_, _| engine,
+        )
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Returns the detected opt-in per-version layout, or `None` for a flat install.
+    pub fn versioned_layout(&self) -> Option<&versioned::VersionedLayout> {
+        self.versioned.as_ref()
+    }
+
+    fn delta_root(&self) -> &Path {
+        self.versioned.as_ref().map_or(&self.root, versioned::VersionedLayout::running_version_dir)
+    }
+    fn active_bundle_dir(&self) -> PathBuf {
+        self.versioned.as_ref().and_then(versioned::VersionedLayout::current_dir).unwrap_or_else(|| self.delta_root().to_path_buf())
     }
 
     pub fn updates_dir(&self) -> &Path {
@@ -243,6 +189,17 @@ impl WindowsPlatform {
     /// returns `Ok(Some(child))`, or `Ok(None)` when the staged bundle is already installed at
     /// `root`.
     pub fn hand_off_child(&self, relaunch: bool) -> Result<Option<Child>, String> {
+        self.hand_off_child_at(relaunch, crate::apply::handoff_click_epoch_us(relaunch))
+    }
+
+    fn hand_off_child_at(
+        &self,
+        relaunch: bool,
+        click_epoch_us: Option<u64>,
+    ) -> Result<Option<Child>, String> {
+        if let Some(ref layout) = self.versioned {
+            return handover::install_versioned_standard(self, layout, relaunch);
+        }
         let staged = self
             .staged
             .lock()
@@ -250,25 +207,33 @@ impl WindowsPlatform {
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
         self.verify_staged_channel(&staged)?;
-        if receipt::at(
+        let digest = self.engine.digest_provider().as_ref();
+        if receipt::at_with_digest(
             &self.root,
             &self.exe_name,
             self.config.companion_dll.as_deref(),
             self.store.as_ref(),
+            digest,
         )
         .is_some_and(|r| {
             r.version == staged.version
                 && r.sha256 == staged.sha256
-                && bundle::matches_id(
+                && bundle::matches_id_with(
                     &self.root,
                     &self.exe_name,
                     self.config.companion_dll.as_deref(),
                     &r.bundle,
+                    digest,
                 )
         }) {
             return Ok(None);
         }
-        if let Err(e) = self.verify_quick(&staged.dir, staged.had_companion_dll) {
+        let verify_began = rune_core::time::now();
+        if let Err(e) = self.verify_quick_inner(
+            &staged.dir,
+            staged.had_companion_dll,
+            staged.verified_stamp.as_ref(),
+        ) {
             if let Ok(mut slot) = self.last_install_failure.lock() {
                 *slot = Some(crate::platform::LastApplyFailure {
                     version: staged.version.clone(),
@@ -279,7 +244,8 @@ impl WindowsPlatform {
             }
             return Err(e);
         }
-        hand_off_staged(
+        let verify_quick_us = crate::apply::elapsed_us_since(verify_began);
+        handoff_spawn::hand_off_staged_with_telemetry(
             &self.root,
             &staged.dir,
             &self.updates_dir,
@@ -290,6 +256,8 @@ impl WindowsPlatform {
             &staged.sha256,
             relaunch,
             &self.relaunch_args,
+            click_epoch_us,
+            Some(verify_quick_us),
         )
         .map(Some)
     }
@@ -320,7 +288,12 @@ impl WindowsPlatform {
             .filter(|u| !u.is_empty())
     }
 
-    fn verify_quick_inner(&self, dir: &Path, require_companion_dll: bool) -> Result<bool, String> {
+    fn verify_quick_inner(
+        &self,
+        dir: &Path,
+        require_companion_dll: bool,
+        verified_stamp: Option<&stamp::BundleStamp>,
+    ) -> Result<bool, String> {
         let has_companion_dll = stage::verify_companion_dll_if_needed(
             dir,
             &self.exe_name,
@@ -334,15 +307,29 @@ impl WindowsPlatform {
             self.config.trust.windows_publisher,
             crate::trust::WindowsPublisherPolicy::Disabled
         ) {
-            let exe = dir.join(&self.exe_name);
-            crate::authenticode::verify_file(&exe, &self.config.trust.windows_publisher)
-                .map_err(|e| e.to_string())?;
-            if has_companion_dll && let Some(ref dll_name) = self.config.companion_dll {
-                let dll = dir.join(dll_name);
-                crate::authenticode::verify_file(&dll, &self.config.trust.windows_publisher)
-                    .map_err(|e| e.to_string())?;
-            }
+            let dll_name = has_companion_dll
+                .then_some(self.config.companion_dll.as_deref())
+                .flatten();
+            verify_staged_authenticode(
+                dir,
+                &self.exe_name,
+                dll_name,
+                verified_stamp,
+                |path| {
+                    crate::authenticode::verify_embedded_signer(
+                        path,
+                        &self.config.trust.windows_publisher,
+                    )
+                    .is_ok()
+                },
+                |path| {
+                    crate::authenticode::verify_file(path, &self.config.trust.windows_publisher)
+                        .map_err(|e| e.to_string())
+                },
+            )?;
         }
+        #[cfg(not(feature = "authenticode"))]
+        let _ = verified_stamp;
         Ok(has_companion_dll)
     }
 
@@ -351,12 +338,12 @@ impl WindowsPlatform {
         dir: &Path,
         require_companion_dll: bool,
     ) -> Result<(), String> {
-        self.verify_quick_inner(dir, require_companion_dll)
+        self.verify_quick_inner(dir, require_companion_dll, None)
             .map(|_| ())
     }
 
     fn run_sweep(&self, keep: Option<(&Path, &str)>) {
-        sweep::sweep(
+        sweep::sweep_with_digest(
             &self.root,
             &self.updates_dir,
             &self.config.current_version,
@@ -365,7 +352,11 @@ impl WindowsPlatform {
             &self.config.sweep_helper_prefixes,
             Some(self.store.as_ref()),
             keep,
+            self.engine.digest_provider().as_ref(),
         );
+        if let Some(ref layout) = self.versioned {
+            versioned::sweep_old_versions(layout, keep.map(|(_, v)| v));
+        }
     }
 }
 
@@ -385,11 +376,12 @@ impl Platform for WindowsPlatform {
                 .as_ref()
                 .map(|(d, v)| (d.as_path(), v.as_str())),
         );
-        if let Some(installed) = receipt::at(
-            &self.root,
+        if let Some(installed) = receipt::at_with_digest(
+            &self.active_bundle_dir(),
             &self.exe_name,
             self.config.companion_dll.as_deref(),
             self.store.as_ref(),
+            self.engine.digest_provider().as_ref(),
         ) && installed.version != self.config.current_version
         {
             return Ok(Some(Target::Installed(installed.version)));
@@ -501,7 +493,9 @@ impl Platform for WindowsPlatform {
             && st.version == cand.offer.version
             && st.channel.as_deref().is_none_or(|c| c == active_ch)
             && st.dir.is_dir()
-            && self.verify_quick(&st.dir, st.had_companion_dll).is_ok()
+            && self
+                .verify_quick_inner(&st.dir, st.had_companion_dll, st.verified_stamp.as_ref())
+                .is_ok()
         {
             let primary_hit = st.sha256.eq_ignore_ascii_case(&primary_sha);
             let fallback_hit = !primary_hit
@@ -517,7 +511,8 @@ impl Platform for WindowsPlatform {
         }
 
         // Fast path 2: persisted staged receipt on disk matches primary or verified fallback.
-        let matched_persisted = receipt::staged_dir_if_matches_channel(
+        let digest = self.engine.digest_provider().as_ref();
+        let matched_persisted = receipt::staged_dir_if_matches_channel_with_digest(
             &self.root,
             &self.exe_name,
             self.config.companion_dll.as_deref(),
@@ -525,6 +520,7 @@ impl Platform for WindowsPlatform {
             &primary_sha,
             Some(&active_ch),
             self.store.as_ref(),
+            digest,
         )
         .map(|d| (d, primary_sha.clone()))
         .or_else(|| {
@@ -532,7 +528,7 @@ impl Platform for WindowsPlatform {
             if is_quarantined_sha(&fb_sha) {
                 return None;
             }
-            receipt::staged_dir_if_matches_channel(
+            receipt::staged_dir_if_matches_channel_with_digest(
                 &self.root,
                 &self.exe_name,
                 self.config.companion_dll.as_deref(),
@@ -540,11 +536,13 @@ impl Platform for WindowsPlatform {
                 &fb_sha,
                 Some(&active_ch),
                 self.store.as_ref(),
+                digest,
             )
             .map(|d| (d, fb_sha))
         });
         if let Some((staged_dir, matched_sha)) = matched_persisted {
-            let had_companion_dll = match self.verify_quick_inner(&staged_dir, false) {
+            let stamp_before = self.capture_policy_stamp(&staged_dir);
+            let had_companion_dll = match self.verify_quick_inner(&staged_dir, false, None) {
                 Ok(has_dll) => has_dll,
                 Err(e) => {
                     self.last_stage_allows_fallback
@@ -552,6 +550,10 @@ impl Platform for WindowsPlatform {
                     return Err(e);
                 }
             };
+            let stamp_after = self.capture_policy_stamp(&staged_dir);
+            let verified_stamp = stamp_before.filter(|b| {
+                b.dll.is_some() == had_companion_dll && stamp_after.as_ref() == Some(b)
+            });
             if self.config.prewarm {
                 first_start(&staged_dir.join(&self.exe_name));
             }
@@ -563,6 +565,7 @@ impl Platform for WindowsPlatform {
                     dir: staged_dir,
                     had_companion_dll,
                     channel: Some(active_ch),
+                    verified_stamp,
                 })
             });
             if let Some(prev) = prev
@@ -583,7 +586,7 @@ impl Platform for WindowsPlatform {
         });
         let staged = self
             .engine
-            .stage_candidate(&cand, Some(&self.root), delta_base, |p, delta| {
+            .stage_candidate(&cand, Some(self.delta_root()), delta_base, |p, delta| {
                 self.stage_one(&cand, p, delta, report)
             })
             .map_err(|e| {
@@ -606,6 +609,14 @@ impl Platform for WindowsPlatform {
 
     fn install(&self) -> Result<(), String> {
         self.hand_off_child(true).map(|_| ())
+    }
+
+    fn install_with_click_epoch_us(&self, click_epoch_us: Option<u64>) -> Result<(), String> {
+        self.hand_off_child_at(true, click_epoch_us).map(|_| ())
+    }
+
+    fn install_handover(&self, state: &[u8], click_epoch_us: Option<u64>) -> Result<(), String> {
+        handover::run_handover(self, state, click_epoch_us)
     }
 
     /// Always `false`: the out-of-process `--apply-update --relaunch` helper relaunches the
@@ -634,6 +645,7 @@ impl Platform for WindowsPlatform {
     }
     fn is_install_intact(&self) -> bool {
         self.root.join(&self.exe_name).is_file()
+            && self.versioned.as_ref().is_none_or(|l| l.current_exe().is_some_and(|p| p.is_file()))
     }
     fn take_last_error(&self) -> Option<String> {
         self.take_last_apply_failure().map(|f| f.message)
@@ -647,11 +659,12 @@ impl Platform for WindowsPlatform {
         {
             return Some(local);
         }
-        let installed = receipt::at(
-            &self.root,
+        let installed = receipt::at_with_digest(
+            &self.active_bundle_dir(),
             &self.exe_name,
             self.config.companion_dll.as_deref(),
             self.store.as_ref(),
+            self.engine.digest_provider().as_ref(),
         );
         let installed_sha = self
             .store
@@ -747,22 +760,6 @@ impl Platform for WindowsPlatform {
     }
 }
 
-/// Fails closed when `policy` requires Windows Authenticode verification but this build was
-/// compiled without the `authenticode` feature.
-pub fn verify_publisher_policy_supported(
-    policy: &crate::trust::WindowsPublisherPolicy,
-) -> Result<(), crate::model::UpdateError> {
-    #[cfg(not(feature = "authenticode"))]
-    if !matches!(policy, crate::trust::WindowsPublisherPolicy::Disabled) {
-        return Err(crate::model::UpdateError::verification(
-            "Windows publisher verification requires the `authenticode` feature",
-        ));
-    }
-    #[cfg(feature = "authenticode")]
-    let _ = policy;
-    Ok(())
-}
-
 /// Resolves an updates directory guaranteed to live strictly outside `root` so the out-of-process
 /// helper never pins `root` with its working directory during folder swaps.
 pub fn default_updates_dir(root: &Path, configured: Option<&Path>) -> PathBuf {
@@ -792,6 +789,9 @@ pub fn beside(root: &Path, what: &str) -> PathBuf {
 }
 
 pub(crate) use plain::{dir_name, parse_pid_prefix, strip_prefix_ci, strip_suffix_ci};
+
+#[cfg(any(feature = "authenticode", test))]
+pub(crate) use stamp::verify_staged_authenticode;
 
 pub(crate) fn log(message: &str) {
     eprintln!("{message}");

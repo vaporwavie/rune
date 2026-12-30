@@ -18,7 +18,8 @@ use super::context_menu::{
 use super::edit_actions::EditAction;
 use super::edit_menu::{
     EditMenuActions, EditMenuContent, EditMenuEffect, EditMenuEvent, EditMenuNode, EditMenuPhase,
-    EditMenuPlan, EditMenuState, anchor_for_selection, step_edit_menu,
+    EditMenuPlan, EditMenuState, UI_EDIT_MENU_ARROW_DIRECTION_DOWN, anchor_for_selection,
+    step_edit_menu,
 };
 
 #[test]
@@ -397,4 +398,27 @@ fn sync_popup_preserves_custom_content_across_frames_repositions_and_dismisses_o
     );
     assert_eq!(state.phase, EditMenuPhase::Hidden);
     assert_eq!(Vec::from_iter(effs).as_slice(), &[EditMenuEffect::Dismiss]);
+}
+
+#[test]
+fn edit_menu_plan_formats_badge_into_title_and_skips_empty() {
+    let menu = PopupMenu::new()
+        .item(PopupItem::new("plain", "Plain"))
+        .item(PopupItem::new("empty", "Empty").badge(""))
+        .item(PopupItem::new("host", "prod-db").badge("offline"));
+    let plan = EditMenuPlan::from_popup_menu(&menu, false).expect("non-empty plan");
+    let titles: Vec<&str> = plan.sections[0]
+        .iter()
+        .map(|node| match node {
+            EditMenuNode::Action { title, .. } => title.as_str(),
+            other => panic!("expected action, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(titles, ["Plain", "Empty", "prod-db (offline)"]);
+}
+
+#[test]
+fn edit_menu_prefers_downward_arrow_above_selection() {
+    // Matches UIKit's `UIEditMenuArrowDirectionDown` (NSInteger = 2; Automatic = 0, Up = 1).
+    assert_eq!(UI_EDIT_MENU_ARROW_DIRECTION_DOWN, 2isize);
 }

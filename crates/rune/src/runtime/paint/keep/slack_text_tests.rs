@@ -17,9 +17,7 @@ fn rgb(r: f32, g: f32, b: f32) -> Color {
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -238,7 +236,7 @@ fn slack_width_text_leaf_elided_transitions_fail_closed_and_resume_reuse() {
         let mut rts = make_triple((), view, (760.0, 120.0), scale);
         let t_idx = node_idx(&rts[0], "title");
         assert!(
-            rts[0].tree.nodes[t_idx].elided.is_none(),
+            rts[0].tree.node(t_idx).elided.is_none(),
             "initial wide frame must be un-elided"
         );
 
@@ -255,7 +253,7 @@ fn slack_width_text_leaf_elided_transitions_fail_closed_and_resume_reuse() {
             assert_parity(&rts, &format!("elide-transition scale={scale} {tag}"));
             let idx = node_idx(&rts[0], "title");
             assert_eq!(
-                rts[0].tree.nodes[idx].elided.is_some(),
+                rts[0].tree.node(idx).elided.is_some(),
                 expect_elided,
                 "scale={scale} {tag}: unexpected elision state"
             );
@@ -560,6 +558,7 @@ fn slack_width_text_leaf_parent_centring_flip_fails_closed() {
 
 #[test]
 fn slack_width_text_leaf_fractional_scroll_in_scroll_parity() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let mut list = col().key("list").w_full().pt(40.2).gap(4.0);
         for i in 0..4 {
@@ -682,6 +681,7 @@ fn slack_width_text_leaf_sub_half_pixel_width_transition_fails_closed() {
 
 #[test]
 fn slack_width_text_leaf_left_clipped_visibility_shrink_fails_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone, Copy)]
     struct State {
         inner_w: f32,
@@ -739,6 +739,7 @@ fn slack_width_text_leaf_left_clipped_visibility_shrink_fails_closed() {
 
 #[test]
 fn slack_width_text_leaf_left_clip_1ulp_visibility_boundary_fails_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone, Copy)]
     struct State {
         inner_w: f32,

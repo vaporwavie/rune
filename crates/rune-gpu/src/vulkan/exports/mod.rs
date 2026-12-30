@@ -2,11 +2,23 @@
 //! `webgpu::exports` and `noop::exports` 1:1.
 
 pub mod command;
+pub(crate) mod density_map;
 pub mod descriptors;
+mod external_sync;
+mod pipeline_cache;
+mod raw_create;
 pub mod resources;
 pub(crate) mod scratch;
+mod shader;
 pub mod surface;
+mod ycbcr;
 
+pub use density_map::{VkFragmentDensityMap, VkFragmentDensityMapDesc};
+pub use raw_create::VkCreateInstanceError;
+pub use ycbcr::{VkYcbcrConversionDesc, VkYcbcrSampler};
+pub use external_sync::{
+    ExternalBarrierOp, ExternalQueueFamily, VkExternalSignal, VkExternalWait, VkSubmitError,
+};
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
 
 use core::fmt;
@@ -22,12 +34,12 @@ pub use raw_window_handle as rwh;
 
 pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
-    AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize,
+    AdapterInfo, AllocatorReport, Backend, Backends, BufferDescriptor, BufferSize,
     CreateSurfaceError, DeviceDescriptor, DeviceKey,
     ErrorFilter, Features, InstanceDescriptor,
-    InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError, PollStatus, PollType,
+    InternalCounters, Label, Limits, PollError, PollStatus, PollType,
     PresentationTimestamp, QuerySetDescriptor, RequestAdapterError, RequestAdapterOptions,
-    RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, SurfaceTarget,
+    RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor, SurfaceTarget,
     SurfaceTargetUnsafe, TextureFormat, TextureFormatFeatures, WgslLanguageFeatures,
 };
 
@@ -36,6 +48,7 @@ use super::device::VulkanDevice;
 use super::instance::{VulkanAdapter, VulkanInstance};
 use super::pipeline::{ColorTargetDesc, ComputePipelineDesc, RenderPipelineDesc, VertexBufferDesc};
 use super::VulkanError;
+use crate::wgsl_hooks::HookShaderStage;
 use self::scratch::ExportsScratchPool;
 
 pub use command::{
@@ -71,6 +84,7 @@ static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Instance {
     id: DeviceKey,
     raw: Option<VulkanInstance>,
+    init_error: Option<Arc<str>>,
 }
 impl PartialEq for Instance {
     fn eq(&self, other: &Self) -> bool { self.id == other.id }
@@ -92,12 +106,31 @@ impl Default for Instance {
 impl Instance {
     #[must_use]
     pub fn new(desc: InstanceDescriptor) -> Self {
-        let raw = if desc.backends.contains(Backends::VULKAN) {
-            VulkanInstance::new(desc.flags).ok()
+        let (raw, init_error) = if desc.backends.contains(Backends::VULKAN) {
+            match VulkanInstance::new(desc.flags) {
+                Ok(inst) => (Some(inst), None),
+                Err(err) if err.is_permanent_absence() => (None, None),
+                Err(err) => (None, Some(Arc::from(err.to_string()))),
+            }
         } else {
-            None
+            (None, None)
         };
-        Self { id: DeviceKey::next(), raw }
+        Self { id: DeviceKey::next(), raw, init_error }
+    }
+
+    /// Whether this instance is free of a cached transient initialization error.
+    ///
+    /// Returns `false` when `VulkanInstance::new` failed transiently (`init_error.is_some()`) so
+    /// `health::cached_instance_unlocked` retries instance creation instead of replaying the error.
+    #[inline]
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.init_error.is_none()
+    }
+
+    #[cfg(all(test, not(feature = "test-gpu-noop")))]
+    pub(crate) fn with_init_error_for_test(err: &str) -> Self {
+        Self { id: DeviceKey::next(), raw: None, init_error: Some(Arc::from(err)) }
     }
 
     #[must_use]
@@ -132,7 +165,13 @@ impl Instance {
         options: &RequestAdapterOptions<&Surface<'_>>,
     ) -> Ready<Result<Adapter, RequestAdapterError>> {
         let Some(inst) = &self.raw else {
-            return ready(Err(not_found_error(Backends::empty(), Backends::empty())));
+            return ready(Err(match &self.init_error {
+                Some(err) => RequestAdapterError::ProbeFailed {
+                    backend: Backend::Vulkan,
+                    message: err.to_string(),
+                },
+                None => not_found_error(Backends::empty(), Backends::empty()),
+            }));
         };
         let res = match options.compatible_surface {
             Some(s) => s
@@ -140,10 +179,7 @@ impl Instance {
                 .unwrap_or(Ok(None)),
             None => inst.request_adapter(options.power_preference, None),
         };
-        match res {
-            Ok(Some(adapter)) => ready(Ok(Adapter(adapter))),
-            Ok(None) | Err(_) => ready(Err(not_found_error(Backends::VULKAN, Backends::VULKAN))),
-        }
+        ready(classify_vulkan_request_adapter(res).map(Adapter))
     }
 
     pub fn create_surface<'window>(
@@ -209,6 +245,22 @@ impl Instance {
     }
 }
 
+pub(crate) fn classify_vulkan_request_adapter<A>(
+    res: Result<Option<A>, VulkanError>,
+) -> Result<A, RequestAdapterError> {
+    match res {
+        Ok(Some(adapter)) => Ok(adapter),
+        Ok(None) => Err(not_found_error(Backends::VULKAN, Backends::VULKAN)),
+        Err(err) if err.is_permanent_absence() => {
+            Err(not_found_error(Backends::empty(), Backends::empty()))
+        }
+        Err(err) => Err(RequestAdapterError::ProbeFailed {
+            backend: Backend::Vulkan,
+            message: err.to_string(),
+        }),
+    }
+}
+
 fn not_found_error(active: Backends, no_adapter: Backends) -> RequestAdapterError {
     RequestAdapterError::NotFound {
         active_backends: active,
@@ -245,11 +297,22 @@ impl Adapter {
     #[must_use] pub const fn pipeline_cache_props(&self) -> (u32, u32, [u8; 16]) {
         self.0.pipeline_cache_props()
     }
+    /// Returns Linux DRM primary/render node `(major, minor)` IDs from `VK_EXT_physical_device_drm`
+    /// without opening a logical device (`None` off Linux, below Vulkan 1.1, or without the extension).
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> {
+        self.0.drm_node_ids()
+    }
 
     pub fn request_device(
         &self,
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
+        let unsupported = desc.required_features - self.0.features();
+        if !unsupported.is_empty() {
+            return ready(Err(RequestDeviceError::from_message(format!(
+                "Vulkan device does not support required features: {unsupported:?}",
+            ))));
+        }
         match self.0.open(desc) {
             Ok((dev, queue)) => ready(Ok((Device(dev, Arc::default()), Queue(queue)))),
             Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),
@@ -280,21 +343,29 @@ impl core::hash::Hash for Device {
 impl Device {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.key() }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.is_lost() }
+    /// True only on hardware `VK_ERROR_DEVICE_LOST`, not after logical `destroy()` (unlike [`Self::is_lost`]).
+    #[inline] #[must_use] pub fn is_hardware_lost(&self) -> bool { self.0.is_hardware_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.0.error_gen() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.0.adapter_info() }
+    /// Returns the loader `vkGetInstanceProcAddr` Rune used; valid only while this `Device` (and its `Instance`/`libvulkan`) stays alive.
+    #[must_use] pub fn raw_vk_get_instance_proc_addr(&self) -> vk::PFN_vkGetInstanceProcAddr { self.0.raw_vk_get_instance_proc_addr() }
     #[must_use] pub fn raw_vk_instance(&self) -> &vk::Instance { self.0.raw_vk_instance() }
     #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.0.raw_physical_device() }
     #[must_use] pub fn raw_vk_device(&self) -> &vk::Device { self.0.raw_vk_device() }
     #[must_use] pub fn graphics_queue_family(&self) -> u32 { self.0.graphics_queue_family() }
+    #[must_use] pub fn try_raw_vk_get_instance_proc_addr(&self) -> Option<vk::PFN_vkGetInstanceProcAddr> { Some(self.0.raw_vk_get_instance_proc_addr()) }
     #[must_use] pub fn try_raw_vk_instance(&self) -> Option<&vk::Instance> { Some(self.0.raw_vk_instance()) }
     #[must_use] pub fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> { Some(self.0.raw_physical_device()) }
     #[must_use] pub fn try_raw_vk_device(&self) -> Option<&vk::Device> { Some(self.0.raw_vk_device()) }
     #[must_use] pub fn try_graphics_queue_family(&self) -> Option<u32> { Some(self.0.graphics_queue_family()) }
     #[must_use] pub fn instance_api_version(&self) -> u32 { self.0.instance_api_version() }
+    #[must_use] pub fn raw_vk_device_api_version(&self) -> u32 { self.0.raw_vk_device_api_version() }
+    #[must_use] pub fn uses_timeline_semaphore(&self) -> bool { self.0.uses_timeline_semaphore() }
     #[must_use] pub fn has_queue_family_foreign(&self) -> bool { self.0.has_queue_family_foreign() }
     #[must_use] pub fn has_external_semaphore_fd(&self) -> bool { self.0.has_external_semaphore_fd() }
+    #[must_use] pub fn has_external_fence_fd(&self) -> bool { self.0.has_external_fence_fd() }
     #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.0.has_external_memory_dma_buf() }
     #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.0.has_image_drm_format_modifier() }
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.0.has_android_hardware_buffer() }
@@ -350,6 +421,9 @@ impl Device {
         Texture::valid(raw)
     }
 
+    /// Checks or waits for GPU progress, frees completed retained resources (including batches
+    /// behind pending callbacks that `Queue::submit` skips), and runs ready map, work-done, and
+    /// external-texture drop callbacks.
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
         let mapped = poll_type.map_index(|idx| idx.index);
         match self.0.poll(mapped) {
@@ -371,7 +445,7 @@ impl Device {
             Ok(b) => Buffer::valid(b),
             Err(err) => {
                 let hub = Arc::clone(&self.0.shared.error_hub);
-                resources::report_vk_error(&hub, &err);
+                resources::report_vk_error_for(&hub, desc.label, &err);
                 Buffer::invalid(hub, desc.size, desc.usage)
             }
         }
@@ -383,7 +457,7 @@ impl Device {
             Ok(t) => Texture::valid(t),
             Err(err) => {
                 let hub = Arc::clone(&self.0.shared.error_hub);
-                resources::report_vk_error(&hub, &err);
+                resources::report_texture_error(&hub, desc, &err);
                 Texture::invalid(hub, desc)
             }
         }
@@ -513,69 +587,18 @@ impl Device {
 
     #[must_use]
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
-        match desc.source {
-            ShaderSource::Wgsl(src) => {
-                let wgsl_source: Arc<str> = Arc::from(src.as_ref());
-                match self.0.create_shader_wgsl(&src) {
-                    Ok(m) => ShaderModule {
-                        raw: Some(Arc::new(m)),
-                        wgsl_source: Some(wgsl_source),
-                    },
-                    Err(err) => {
-                        // Override-specialized built-ins may only exist as specialized variants in
-                        // `builtin_spv`; retain `wgsl_source` so pipeline creation can resolve
-                        // `compilation_options.constants`, while reporting missing base entries if
-                        // no variant exists either.
-                        resources::report_vk_error(&self.0.shared.error_hub, &err);
-                        ShaderModule {
-                            raw: None,
-                            wgsl_source: Some(wgsl_source),
-                        }
-                    }
-                }
-            }
-            _ => {
-                self.0
-                    .shared
-                    .error_hub
-                    .report_validation("unsupported ShaderSource variant on Vulkan");
-                ShaderModule { raw: None, wgsl_source: None }
-            }
-        }
+        self.create_shader_module_inner(desc)
     }
 
     #[must_use]
     pub fn create_shader_spv(&self, spirv: &[u32]) -> ShaderModule {
-        match self.0.create_shader_spv(spirv) {
-            Ok(m) => ShaderModule { raw: Some(Arc::new(m)), wgsl_source: None },
-            Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &VulkanError::Shader(err));
-                ShaderModule { raw: None, wgsl_source: None }
-            }
-        }
-    }
-
-    fn resolve_specialized_module(
-        &self,
-        module: &ShaderModule,
-        constants: &[(&str, f64)],
-    ) -> Option<Arc<super::pipeline::VulkanShaderModule>> {
-        if !constants.is_empty() {
-            if let Some(wgsl) = module.wgsl_source.as_deref() {
-                match self.0.create_shader_wgsl_with_constants(wgsl, constants) {
-                    Ok(specialized) => return Some(Arc::new(specialized)),
-                    Err(err) => {
-                        resources::report_vk_error(&self.0.shared.error_hub, &err);
-                        return None;
-                    }
-                }
-            }
-        }
-        module.raw.clone()
+        self.create_shader_spv_inner(spirv)
     }
 
     #[must_use]
-    pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
+    pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline { self.create_render_pipeline_inner(desc, None) }
+
+    pub(super) fn create_render_pipeline_inner(&self, desc: &RenderPipelineDescriptor<'_>, fragment_density_map: Option<vk::Format>) -> RenderPipeline {
         let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let Some(layout) = desc.layout.and_then(|l| l.raw.as_ref()) else {
             self.0
@@ -584,8 +607,10 @@ impl Device {
                 .report_validation("RenderPipeline requires an explicit layout");
             return RenderPipeline::new(None, saved_layouts);
         };
-        let Some(vs_arc) = self.resolve_specialized_module(
+        let Some((vs_arc, vs_entry)) = self.resolve_stage_module(
             desc.vertex.module,
+            HookShaderStage::Vertex,
+            desc.vertex.entry_point,
             desc.vertex.compilation_options.constants,
         ) else {
             self.0
@@ -594,9 +619,14 @@ impl Device {
                 .report_validation("RenderPipeline requires a valid vertex shader module");
             return RenderPipeline::new(None, saved_layouts);
         };
-        let fs_arc = match &desc.fragment {
-            Some(f) => match self.resolve_specialized_module(f.module, f.compilation_options.constants) {
-                Some(m) => Some(m),
+        let fs_resolved = match &desc.fragment {
+            Some(f) => match self.resolve_stage_module(
+                f.module,
+                HookShaderStage::Fragment,
+                f.entry_point,
+                f.compilation_options.constants,
+            ) {
+                Some(pair) => Some(pair),
                 None => {
                     self.0
                         .shared
@@ -608,7 +638,7 @@ impl Device {
             None => None,
         };
         let vs = vs_arc.as_ref();
-        let fs = fs_arc.as_deref();
+        let fs = fs_resolved.as_ref().map(|(m, _)| m.as_ref());
         let vbs: Vec<Option<VertexBufferDesc<'_>>> = desc
             .vertex
             .buffers
@@ -637,10 +667,15 @@ impl Device {
                     .collect()
             })
             .unwrap_or_default();
+        if let Some((i, fmt)) = super::pipeline_check::first_non_renderable_color_target(&targets, self.features()) {
+            let label = desc.label.unwrap_or("RenderPipeline");
+            self.0.shared.error_hub.report_validation(format!("{label}: color target {i} format {fmt:?} is not color-renderable"));
+            return RenderPipeline::new(None, saved_layouts);
+        }
         let raw_desc = RenderPipelineDesc {
             layout,
-            vertex_entry: desc.vertex.entry_point.unwrap_or("vs_main"),
-            fragment_entry: desc.fragment.as_ref().map(|f| f.entry_point.unwrap_or("fs_main")),
+            vertex_entry: vs_entry.as_str(),
+            fragment_entry: fs_resolved.as_ref().map(|(_, e)| e.as_str()),
             vertex_buffers: &vbs,
             targets: &targets,
             primitive: desc.primitive,
@@ -648,7 +683,7 @@ impl Device {
             multisample: desc.multisample,
             cache: desc.cache.and_then(|c| c.raw.as_deref()),
         };
-        match self.0.create_render_pipeline(&raw_desc, vs, fs) {
+        match super::multiview::create_render_pipeline(&self.0, &raw_desc, desc.multiview_mask, vs, fs, fragment_density_map) {
             Ok(p) => RenderPipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -667,8 +702,10 @@ impl Device {
                 .report_validation("ComputePipeline requires an explicit layout");
             return ComputePipeline { raw: None, layouts: saved_layouts };
         };
-        let Some(module_arc) = self.resolve_specialized_module(
+        let Some((module_arc, cs_entry)) = self.resolve_stage_module(
             desc.module,
+            HookShaderStage::Compute,
+            desc.entry_point,
             desc.compilation_options.constants,
         ) else {
             self.0
@@ -680,7 +717,7 @@ impl Device {
         let module = module_arc.as_ref();
         let raw_desc = ComputePipelineDesc {
             layout,
-            entry_point: desc.entry_point.unwrap_or("main"),
+            entry_point: cs_entry.as_str(),
             cache: desc.cache.and_then(|c| c.raw.as_deref()),
         };
         match self.0.create_compute_pipeline(&raw_desc, module) {
@@ -688,19 +725,6 @@ impl Device {
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
                 ComputePipeline { raw: None, layouts: saved_layouts }
-            }
-        }
-    }
-
-    /// # Safety
-    /// Caller guarantees serialized cache bytes came from a trusted source (header is validated).
-    #[must_use]
-    pub unsafe fn create_pipeline_cache(&self, desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
-        match self.0.create_pipeline_cache(desc.data) {
-            Ok(c) => PipelineCache { raw: Some(Arc::new(c)) },
-            Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
-                PipelineCache { raw: None }
             }
         }
     }
@@ -762,7 +786,11 @@ const INLINE_BIND_GROUP_ENTRIES: usize = 12;
 const INLINE_PIPELINE_LAYOUTS: usize = 8;
 
 #[cfg(test)]
+mod density_map_tests;
+#[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod raw_create_tests;
 #[cfg(test)]
 mod resources_tests;
 #[cfg(test)]

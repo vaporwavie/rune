@@ -3,9 +3,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::{ElementsReadFn, FrameDamageReadFn, PickRead};
+use crate::el::{ElementsReadFn, FrameDamageReadFn, LinksReadFn, PickRead};
 use crate::states::StateAccess;
-use crate::{ElementInfo, FrameDamage, Tx};
+use crate::{ElementInfo, FrameDamage, ShownLink, Tx};
 
 /// Deferred callback for [`Tx::read_gpu_resources`] and [`Tx::read_gpu_resources_erased`].
 #[doc(hidden)] pub type GpuResourcesReadFn =
@@ -63,6 +63,7 @@ impl Tx {
     /// assert_eq!(rt.state.bordered, 1);
     /// ```
     pub fn read_elements<S: 'static>(&mut self, f: impl FnOnce(&mut S, &[ElementInfo], &mut Tx) + 'static) {
+        crate::el::used::mark_elements_read();
         let f: ElementsReadFn = Box::new(move |s, elements, tx| {
             if let Some(s) = s.cast::<S>() { f(s, elements, tx); }
         });
@@ -77,8 +78,47 @@ impl Tx {
         &mut self,
         f: impl FnOnce(StateAccess<'_>, &[ElementInfo], &mut Tx) + 'static,
     ) {
+        crate::el::used::mark_elements_read();
         let f: ElementsReadFn = Box::new(move |s, elements, tx| f(StateAccess::new(s), elements, tx));
         self.cold_mut().pick_reads.push(PickRead::Elements { f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    /// List the reachable inline links of the last presented frame whose `id` starts with
+    /// `prefix`, as [`Runtime::links`](crate::Runtime::links) returns them.
+    ///
+    /// Runs `f` after this handler, before its view commit, like [`Self::read_elements`]. Nothing
+    /// is computed when unused. Call [`Tx::live_only`] inside `f` when nothing the view reads
+    /// changed so the read does not trigger a view commit. Queries made by `f` itself wait until
+    /// the next frame.
+    pub fn find_links<S: 'static>(
+        &mut self,
+        prefix: impl Into<String>,
+        f: impl FnOnce(&mut S, Vec<ShownLink>, &mut Tx) + 'static,
+    ) {
+        let f: LinksReadFn = Box::new(move |s, links, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, links, tx); }
+        });
+        self.push_links_read(prefix.into(), f);
+    }
+
+    /// [`Self::find_links`] delivering the active state via [`StateAccess`] so non-generic
+    /// handlers can inspect reachable inline links without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn find_links_erased(
+        &mut self,
+        prefix: impl Into<String>,
+        f: impl FnOnce(StateAccess<'_>, Vec<ShownLink>, &mut Tx) + 'static,
+    ) {
+        let f: LinksReadFn = Box::new(move |s, links, tx| f(StateAccess::new(s), links, tx));
+        self.push_links_read(prefix.into(), f);
+    }
+
+    #[inline(never)]
+    fn push_links_read(&mut self, prefix: String, f: LinksReadFn) {
+        self.cold_mut()
+            .pick_reads
+            .push(PickRead::Links { prefix, f: Rc::new(Cell::new(Some(f))) });
     }
 
     /// Read the last commit's rebuilt/repainted element paths and the last presented frame's
@@ -206,6 +246,10 @@ impl Tx {
     /// [`App::on_quit`](crate::App::on_quit) / web `pagehide`), before its view commit. Call
     /// [`Tx::live_only`] inside `f` when persisting the snapshot without changing view state so
     /// no extra view rebuild is triggered.
+    ///
+    /// Requires the `static-html-snapshot` Cargo feature on `rune` (implied by `default`,
+    /// `headless`, `devtools`, and `tooling`, and independent of `a11y-tree`). Otherwise, `f`
+    /// receives `Err(StaticHtmlError::FeatureDisabled)`.
     pub fn snapshot_static_html<S: 'static>(
         &mut self,
         opts: crate::StaticHtmlOptions,

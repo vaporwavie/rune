@@ -3,9 +3,12 @@
 //! `platform/web.rs`, which only builds on `wasm32`, so the tests run headless.
 #![cfg_attr(not(test), allow(dead_code))]
 
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(crate) mod a11y_split;
 pub(crate) mod canvas;
 pub(crate) mod click_through;
 pub(crate) mod cpu_canvas;
+pub(crate) mod document_band;
 pub(crate) mod draw_mode;
 pub(crate) mod focus_policy;
 pub(crate) mod gpu_recovery;
@@ -20,6 +23,7 @@ pub(crate) mod page_fonts;
 pub(crate) mod panic;
 pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
+pub(crate) mod popup;
 pub(crate) mod present;
 pub(crate) mod raf_wake;
 pub(crate) mod ready;
@@ -27,7 +31,6 @@ pub(crate) mod runtime_start;
 pub(crate) mod startup;
 pub(crate) mod touch_selection;
 pub(crate) mod viewport_keyboard;
-pub(crate) mod wasm_worker;
 
 #[allow(unused_imports)]
 pub(crate) use runtime_start::*;
@@ -36,7 +39,8 @@ pub(crate) use startup::{
     CONFIGURE_MAX_FAILURES, CONFIGURE_RETRY_BASE, GPU_START_QUIET, GPU_START_QUIET_LIMIT,
     GpuStartPhase, GpuStartup, GpuStartupEffect, GpuStartupEvent, SurfaceHealth,
     SurfaceHealthEffect, SurfaceHealthEvent, WebResizeSurfaceAction, WebStartupWake,
-    gpu_reveal_needs_redraw, initial_web_suspended, needs_ready_yield, plan_web_surface_resize,
+    gpu_reveal_needs_redraw, gpu_reveal_needs_redraw_for, initial_web_suspended, needs_ready_yield,
+    plan_web_surface_resize,
     should_report_surface_loss, should_unconfigure_web_surface, web_startup_wake,
     web_surface_covered,
 };

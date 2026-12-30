@@ -23,7 +23,7 @@ const PHASED_HOLD_SLACK: f64 = 1e-6;
 /// many seconds of the last and the pointer within this many points of where it began, as
 /// Chromium latches a wheel's scroll (`content/browser/renderer_host/input/
 /// mouse_wheel_phase_handler.cc`: `kDefaultMouseWheelLatchingTransaction`, `kWheelLatchingSlopRegion`).
-const RUN_IDLE: f64 = 0.5;
+#[doc(hidden)] pub const RUN_IDLE: f64 = 0.5;
 const RUN_SLOP: f32 = 10.0;
 
 /// The wheel or trackpad gesture in progress, and who has it. Its phase carries when its last
@@ -50,8 +50,10 @@ const RUN_SLOP: f32 = 10.0;
     /// order. Cleared when that pass exits (including early break or unwind).
     draining_wheels: std::collections::VecDeque<(Attempt, u32)>,
     /// Parked scroll-axis state (`Unpicked` subpixel delta, `Vertical`, or `Horizontal`) for
-    /// active gestures whose `WheelOwner::Handler` is retained by `Tx::forward_wheel_event_to`.
+    /// active gestures whose `WheelOwner::Handler` is retained while forwarding wheel deltas.
     policy_owners: [Option<(Attempt, NodeId, WheelOwner)>; 2],
+    /// Scoped `WheelCurve` overrides for active forwarded gestures (`Tx::forward_wheel_with`).
+    pub(crate) forward_curves: [Option<(Attempt, crate::WheelCurve)>; 2],
 }
 
 /// What a run of wheel deltas is while its deltas keep coming (within `RUN_IDLE`): a notched
@@ -73,7 +75,8 @@ enum DeltaKind {
 
 impl DeltaKind {
     /// Read-only preview of [`Self::step`] without mutating the run's delta kind.
-    fn preview(self, now: f64, whole: bool) -> bool {
+    fn preview(self, now: f64, whole: bool, known: bool) -> bool {
+        if known { return whole; }
         match self {
             DeltaKind::Notched { at } | DeltaKind::Precise { at } if now - at > RUN_IDLE => whole,
             // A fraction ends a run of whole lines' easing: a touchpad swipe whose first delta was
@@ -85,8 +88,8 @@ impl DeltaKind {
     }
 
     /// A delta at `now`, whole lines (`whole`) or not: what the run it belongs to is.
-    fn step(&mut self, now: f64, whole: bool) -> bool {
-        let notched = self.preview(now, whole);
+    fn step(&mut self, now: f64, whole: bool, known: bool) -> bool {
+        let notched = self.preview(now, whole, known);
         *self = if notched {
             DeltaKind::Notched { at: now }
         } else {
@@ -308,14 +311,14 @@ impl WheelPhase {
 
 impl WheelLock {
     /// Whether a delta at `now` that is whole lines (`whole`) is a notch: the run it belongs to decides.
-    #[doc(hidden)] pub fn notched(&mut self, now: f64, whole: bool) -> bool {
-        self.kind.step(now, whole)
+    #[doc(hidden)] pub fn notched(&mut self, now: f64, whole: bool, known: bool) -> bool {
+        self.kind.step(now, whole, known)
     }
 
     /// Read-only preview of [`Self::notched`] so web wheel claim checks do not mutate `DeltaKind`.
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn would_be_notched(&self, now: f64, whole: bool) -> bool {
-        self.kind.preview(now, whole)
+    #[doc(hidden)] pub fn would_be_notched(&self, now: f64, whole: bool, known: bool) -> bool {
+        self.kind.preview(now, whole, known)
     }
 
     /// Who has the gesture arriving now: deltas of older gestures don't reach it.
@@ -420,6 +423,9 @@ impl WheelLock {
         for slot in &mut self.policy_owners {
             if slot.as_ref().is_some_and(|(g, _, _)| *g != self.gesture && *g != gesture) { *slot = None; }
         }
+        for slot in &mut self.forward_curves {
+            if slot.is_some_and(|(g, _)| g != self.gesture && g != gesture) { *slot = None; }
+        }
     }
 
     /// The gesture is the momentum of one that ended (`WheelEvent::momentum`).
@@ -508,6 +514,9 @@ impl WheelLock {
         };
         for slot in &mut self.policy_owners {
             if slot.as_ref().is_some_and(|(g, _, _)| Some(*g) != pending) { *slot = None; }
+        }
+        for slot in &mut self.forward_curves {
+            if slot.is_some_and(|(g, _)| Some(g) != pending) { *slot = None; }
         }
     }
 
@@ -664,31 +673,28 @@ impl WheelLock {
     /// The platform began a gesture at `now`: its first delta picks the axis afresh, unless it
     /// is the momentum of one that just ended (`os_momentum`: macOS sends its own momentum phase;
     /// hosts with synthesized momentum start a fresh gesture on every `Began`).
-    #[doc(hidden)] pub fn began(
-        &mut self,
-        now: f64,
-        active: bool,
-        queued: bool,
-        pending: Option<Attempt>,
-        os_momentum: bool,
-    ) {
-        let momentum = os_momentum
-            && !self.phase.momentum()
-            && (active || queued)
-            && self
-                .phase
-                .ended_for_momentum()
-                .is_some_and(|e| now - e <= MOMENTUM_GAP);
-        // A new touch is a new run; its momentum keeps the one it has.
-        if !momentum {
+    #[doc(hidden)] pub fn began(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>, os_momentum: bool) {
+        self.began_with_momentum(now, active, queued, pending, os_momentum, None);
+    }
+
+    /// Variant of [`Self::began`] honoring an explicit momentum flag (`None` infers via [`MOMENTUM_GAP`]).
+    #[doc(hidden)] pub fn began_with_momentum(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>, os_momentum: bool, explicit: Option<bool>) {
+        let can_continue = !self.phase.momentum() && (active || queued);
+        let ended = self.phase.ended_for_momentum();
+        let (momentum, keep_run) = match explicit {
+            Some(true) => (true, can_continue && ended.is_some()),
+            Some(false) => (false, false),
+            None => {
+                let m = os_momentum && can_continue && ended.is_some_and(|e| now - e <= MOMENTUM_GAP);
+                (m, m)
+            }
+        };
+        // A new touch (or standalone momentum) is a new run; continuing momentum keeps its run.
+        if !keep_run {
             self.restart(pending);
             self.vertical = None;
         }
-        self.phase = if momentum {
-            WheelPhase::Momentum { at: now }
-        } else {
-            WheelPhase::Phased { at: now }
-        };
+        self.phase = if momentum { WheelPhase::Momentum { at: now } } else { WheelPhase::Phased { at: now } };
     }
 
     /// The platform ended (or cancelled) the gesture at `now`, keeping the phase it had.

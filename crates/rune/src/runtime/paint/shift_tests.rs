@@ -128,6 +128,7 @@ pub(super) fn assert_matches_fresh<S: 'static>(rt: &mut Runtime<S>, fresh: &mut 
 
 #[test]
 fn virtual_rows_scroll_copies_rows_and_matches_fresh_paint() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     for scale in [1.0, 1.25, 1.5, 2.0] {
         let mut rt = Runtime::new(
             TableState { rows: 10_000, clicks: Vec::new(), rich: false },
@@ -489,7 +490,7 @@ fn on_visible_on_drawn_layout_and_drawn_rect_into_offscreen_match_fresh_paint() 
         assert_eq!(rt.state.live_onscreen.get(), fresh.state.live_onscreen.get(), "step={step}: onscreen drawn_rect_into differs");
     }
     assert_ne!(rt.state.live_onscreen.get(), [0.0; 4], "onscreen drawn_rect_into must track real shifted rect");
-    assert_ne!(rt.state.live_offscreen.get(), [0.0; 4], "offscreen drawn_rect_into must track real shifted rect (nodes={})", rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("o180")));
+    assert_ne!(rt.state.live_offscreen.get(), [0.0; 4], "offscreen drawn_rect_into must track real shifted rect (nodes={})", rt.tree.find_slot(|n| n.key.as_deref() == Some("o180")).is_some());
     assert_eq!(rt.state.visible_log, fresh.state.visible_log, "on_visible sequence differs");
     assert!(!rt.state.visible_log.is_empty(), "on_visible must fire as rows cross the viewport");
     assert_eq!(rt.state.drawn_log, fresh.state.drawn_log, "on_drawn_layout sequence differs");
@@ -757,8 +758,8 @@ fn rows_with_strokes_and_wrapped_images_copy_on_scroll_and_match_fresh_paint() {
         for _ in 0..120 { if !rt.frame(1.0 / 120.0) { break; } }
         rt.update(|_, tx| { tx.scroll_to_y("list", 100.0 * ROW_H); });
         for _ in 0..120 { rt.frame(1.0 / 120.0); }
-        let wrapped = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_IMAGE && i.params[3] > 1.5).count();
-        let segments = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_SEGMENT).count();
+        let wrapped = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Image) && i.params[3] > 1.5).count();
+        let segments = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count();
         assert!(wrapped > 10 && segments > 10, "scale={scale}: rows draw wrapped images ({wrapped}) and strokes ({segments})");
         let mut kept = 0usize;
         for step in 0..8 {
@@ -774,6 +775,7 @@ fn rows_with_strokes_and_wrapped_images_copy_on_scroll_and_match_fresh_paint() {
 
 #[test]
 fn fractional_scroll_cached_svg_icon_matches_fresh_repaint_across_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{Icon, icon};
     static SQUARE: Icon = Icon {
         name: "square-shift-repro",
@@ -830,6 +832,7 @@ fn fractional_scroll_cached_svg_icon_matches_fresh_repaint_across_scales() {
 
 #[test]
 fn fractional_scroll_sibling_primitives_match_fresh_repaint_across_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{Icon, LineCap, Shape, canvas, icon};
     static DOT: Icon = Icon {
         name: "dot-shift-sibling",

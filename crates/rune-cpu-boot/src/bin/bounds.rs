@@ -5,13 +5,13 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rune_paint::{EffectBackdropInput, Kind, slot_scissor};
+use rune_paint::{EffectBackdropInput, Instance, Kind, SpatialNode, slot_scissor};
 #[cfg(any(feature = "layer-effects", test))]
 use rune_paint::{LayerStep, plan_effect_backdrop_batches};
 
 use super::super::effect::{EffectMember, rect_tiles};
 use super::super::{Scene, backdrop, raster};
-use super::{Layer, Show, TOP, covers_any_full_tile, non_scope_bounds, region_tiles};
+use super::{Layer, Show, TOP, covers_any_full_tile, cut, non_scope_bounds, pixel_bounds, region_tiles};
 
 /// Minimum total visible non-scope instances across all runs before `pixel_bounds` fans out
 /// across pool workers.
@@ -81,29 +81,35 @@ impl Barrier {
 /// Marks every `Show::Render` layer whose scope contains a `Kind::Effect` when `scene.cpu_effects`
 /// is enabled. Returns `true` if any layer was marked.
 pub(super) fn mark_cpu_effect_layers(scene: &Scene<'_>, layers: &mut [Layer]) -> bool {
-    if !scene.cpu_effects || layers.is_empty() {
+    let (want_fx, want_blur) = (scene.cpu_effects, scene.sw_fx.enabled);
+    if (!want_fx && !want_blur) || layers.is_empty() {
         return false;
     }
-    if !scene.instances.iter().any(|i| i.kind() == Some(Kind::Effect)) {
+    let has_any = scene.instances.iter().any(|i| match i.kind() {
+        Some(Kind::Effect) => want_fx,
+        Some(Kind::BackdropBlur) => want_blur,
+        _ => false,
+    });
+    if !has_any {
         return false;
     }
-    let mut any = false;
+    let mut any_fx = false;
     for l in layers.iter_mut() {
         if l.show != Show::Render || l.end <= l.begin + 1 {
             continue;
         }
         let start = (l.begin as usize) + 1;
         let end = (l.end as usize).min(scene.instances.len());
-        if start < end
-            && scene.instances[start..end]
-                .iter()
-                .any(|i| i.kind() == Some(Kind::Effect))
-        {
+        if start >= end { continue; }
+        let slice = &scene.instances[start..end];
+        let has_fx = want_fx && slice.iter().any(|i| i.kind() == Some(Kind::Effect));
+        let has_blur = want_blur && slice.iter().any(|i| i.kind() == Some(Kind::BackdropBlur));
+        if has_fx || has_blur {
             l.cpu_effect = true;
-            any = true;
+            any_fx |= has_fx;
         }
     }
-    any
+    any_fx
 }
 
 #[inline]
@@ -340,7 +346,7 @@ pub(super) fn compute_bounds(
                     let idx = lo + off;
                     let kind = i.kind();
                     if kind == Some(Kind::BackdropBlur) {
-                        if r.stack_empty {
+                        if r.stack_empty || (scene.sw_fx.enabled && track_full) {
                             local_blur = true;
                         }
                         *slot = [0; 4];
@@ -372,7 +378,7 @@ pub(super) fn compute_bounds(
         });
         if saw_blur.load(Ordering::Relaxed) {
             for r in runs {
-                if !r.stack_empty {
+                if !r.stack_empty && !(scene.sw_fx.enabled && r.within_val == TOP) {
                     continue;
                 }
                 let (start, end) = (r.start as usize, r.end as usize);
@@ -381,7 +387,8 @@ pub(super) fn compute_bounds(
                         continue;
                     }
                     let at = start + off;
-                    bounds[at] = backdrop::bounds(i, (w, h));
+                    let bb = backdrop::bounds(i, (w, h));
+                    bounds[at] = r.inside.map_or(bb, |o| super::cut(bb, o));
                     if let Some(rec) = backdrop::plan(i, (w, h)) {
                         for t in region_tiles(rec.region, cols, rows) {
                             quiet[t] = true;
@@ -427,8 +434,9 @@ pub(super) fn compute_bounds(
                 let idx = start + off;
                 let kind = i.kind();
                 if kind == Some(Kind::BackdropBlur) {
-                    if r.stack_empty {
-                        *slot = backdrop::bounds(i, (w, h));
+                    if r.stack_empty || (scene.sw_fx.enabled && track_full) {
+                        let bb = backdrop::bounds(i, (w, h));
+                        *slot = r.inside.map_or(bb, |o| super::cut(bb, o));
                         if let Some(rec) = backdrop::plan(i, (w, h)) {
                             for t in region_tiles(rec.region, cols, rows) {
                                 quiet[t] = true;
@@ -497,7 +505,7 @@ fn plan_barriers(
     for (blur_idx, &(at, _)) in blurs.iter().enumerate() {
         barriers.push(Barrier::Blur { at, blur_idx });
     }
-    if !scene.cpu_effects {
+    if !scene.cpu_effects && !scene.sw_fx.enabled {
         return;
     }
     // `layers` is sorted by strictly ascending `begin`, so tracking the furthest `end` of prior
@@ -526,7 +534,7 @@ fn plan_barriers(
         barriers.push(Barrier::EffectLayer { at: l.end, plan: p as u32 });
         added_effect_layers = true;
     }
-    if !saw_effect_slot {
+    if !scene.cpu_effects || !saw_effect_slot {
         if added_effect_layers {
             rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
         }
@@ -656,4 +664,129 @@ fn plan_barriers(
         });
     }
     rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
+}
+/// Computes target-clipped pixel bounds for an instance carrying a non-zero `spatial_id`,
+/// translating a stack copy by `SpatialNode::offset` and intersecting with up to 4 ancestor
+/// spatial clip rectangles (matching `shader.wgsl`'s `base_vs` / `eval_spatial`).
+#[inline]
+pub(super) fn spatial_pixel_bounds(scene: &Scene<'_>, i: &Instance, w: i32, h: i32) -> [i32; 4] {
+    let sid = i.spatial_id();
+    let sn0 = scene.spatial_node(sid);
+    if sn0.opacity <= 0.0 || sn0.opacity.is_nan() {
+        return [0; 4];
+    }
+    let mut shifted = *i;
+    shifted.translate(sn0.offset[0], sn0.offset[1]);
+    let mut b = pixel_bounds(&shifted, w, h);
+    if b[2] == 0
+        && let Some(fb) = shifted.effect_fallback_rect()
+    {
+        b = fb.pixel_bounds(w, h);
+    }
+    if b[2] <= b[0] || b[3] <= b[1] {
+        return [0; 4];
+    }
+    let mut cur = sid;
+    for _ in 0..4 {
+        let node = scene.spatial_node(cur);
+        let c = node.clip;
+        if !(c[2] > c[0] && c[3] > c[1]) {
+            return [0; 4];
+        }
+        let cx0 = ((c[0] - 0.5).floor().max(0.0) as i32).clamp(0, w);
+        let cy0 = ((c[1] - 0.5).floor().max(0.0) as i32).clamp(0, h);
+        let cx1 = ((c[2] + 0.5).ceil().max(0.0) as i32).clamp(0, w);
+        let cy1 = ((c[3] + 0.5).ceil().max(0.0) as i32).clamp(0, h);
+        b = cut(b, [cx0, cy0, cx1, cy1]);
+        if b[2] <= b[0] || b[3] <= b[1] {
+            return [0; 4];
+        }
+        let parent = ((node.meta >> 8) & 0xFF) as u16;
+        if parent == 0 {
+            break;
+        }
+        cur = parent;
+    }
+    b
+}
+
+/// Conservative layer-contribution bounds for a non-scope instance with `spatial_id != 0`.
+#[inline]
+pub(super) fn spatial_layer_bounds(nodes: &[SpatialNode], i: &Instance) -> (f32, f32, f32, f32) {
+    let sn = crate::spatial_node_at(nodes, i.spatial_id());
+    if sn.opacity <= 0.0 || sn.opacity.is_nan() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mut shifted = *i;
+    shifted.translate(sn.offset[0], sn.offset[1]);
+    let (x0, y0, x1, y1) = shifted.layer_bounds_non_scope();
+    let c = sn.clip;
+    if !(x1 > x0 && y1 > y0 && c[2] > c[0] && c[3] > c[1]) {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let (ox0, oy0, ox1, oy1) = (x0.max(c[0]), y0.max(c[1]), x1.min(c[2]), y1.min(c[3]));
+    if ox1 > ox0 && oy1 > oy0 { (ox0, oy0, ox1, oy1) } else { (0.0, 0.0, 0.0, 0.0) }
+}
+
+/// Window-space spatial state resolved for a `Kind::Layer` marker in `plan_layers_inner`.
+pub(super) struct ResolvedLayerSpatial {
+    pub(super) sp_off: [f32; 2],
+    pub(super) eff_clip: [f32; 4],
+    pub(super) hole: [f32; 4],
+    pub(super) hidden: bool,
+}
+
+#[inline]
+pub(super) fn resolve_layer_spatial(
+    nodes: &[SpatialNode],
+    i: &Instance,
+    is_cache_marker: bool,
+) -> ResolvedLayerSpatial {
+    let sid = i.spatial_id();
+    if sid == 0 {
+        return ResolvedLayerSpatial {
+            sp_off: [0.0, 0.0],
+            eff_clip: i.clip,
+            hole: if is_cache_marker { [0.0; 4] } else { i.radii },
+            hidden: false,
+        };
+    }
+    let sn = crate::spatial_node_at(nodes, sid);
+    let sp_off = sn.offset;
+    let mut hidden = sn.opacity <= 0.0
+        || sn.opacity.is_nan()
+        || !sp_off[0].is_finite()
+        || !sp_off[1].is_finite();
+    let mut shifted = *i;
+    if !hidden && (sp_off[0] != 0.0 || sp_off[1] != 0.0) {
+        shifted.translate(sp_off[0], sp_off[1]);
+    }
+    let mut eff_clip = shifted.clip;
+    if !hidden {
+        let mut cur = sid;
+        for _ in 0..4 {
+            let node = crate::spatial_node_at(nodes, cur);
+            if !(node.clip[2] > node.clip[0] && node.clip[3] > node.clip[1]) {
+                hidden = true;
+                break;
+            }
+            eff_clip = [
+                eff_clip[0].max(node.clip[0]),
+                eff_clip[1].max(node.clip[1]),
+                eff_clip[2].min(node.clip[2]),
+                eff_clip[3].min(node.clip[3]),
+            ];
+            let fp = ((node.meta >> 8) & 0xFF) as u16;
+            if fp == 0 {
+                break;
+            }
+            cur = fp;
+        }
+    }
+    ResolvedLayerSpatial {
+        sp_off,
+        eff_clip,
+        hole: if is_cache_marker { [0.0; 4] } else { shifted.radii },
+        hidden,
+    }
 }

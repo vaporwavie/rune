@@ -59,6 +59,17 @@ impl ReadySource {
     #[doc(hidden)] pub const fn clears_on_exit(self) -> bool {
         !matches!(self, Self::Forwarded)
     }
+
+    #[inline]
+    #[doc(hidden)] pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Presented => "presented",
+            Self::WindowlessTurn => "windowless_turn",
+            Self::SkippedOrMinimized => "skipped_or_minimized",
+            Self::Forwarded => "forwarded",
+            Self::Headless => "headless",
+        }
+    }
 }
 
 static RUN: OnceLock<Instant> = OnceLock::new();
@@ -103,6 +114,13 @@ enum Written {
     if READY.load(Ordering::Relaxed) {
         return;
     }
+    // During a live handover the outgoing window must remain visible until a real first frame is
+    // presented, so do not let windowless/fallback readiness signal `'R'` early.
+    if rune_core::handover::is_incoming()
+        && matches!(source, ReadySource::WindowlessTurn | ReadySource::SkippedOrMinimized)
+    {
+        return;
+    }
     let dir = rune_core::handoff::resolve_ready_dir();
     note_ready_in(source, dir.as_deref().map(Path::as_os_str));
 }
@@ -114,11 +132,19 @@ enum Written {
     }
     READY.store(true, Ordering::Release);
     rune_core::handoff::signal_ready();
+    #[cfg(target_os = "macos")]
+    if matches!(source, ReadySource::Presented) {
+        crate::platform::macos::handover::on_first_frame_presented();
+    }
+    #[cfg(target_os = "windows")]
+    if matches!(source, ReadySource::Presented) {
+        crate::platform::win32::handover::on_first_frame_presented();
+    }
     let Some(dir) = dir.filter(|dir| !dir.is_empty()) else {
         *written = Written::NoFile;
         return;
     };
-    let ready_ms = crate::runtime::tooling_hooks::process_age()
+    let ready_ms = crate::platform::process_age::process_age()
         .or_else(|| RUN.get().map(Instant::elapsed))
         .map_or(0, |age| age.as_millis() as u64);
     let receipt = ReadyReceipt::new(
@@ -127,7 +153,7 @@ enum Written {
         ready_ms,
         env!("CARGO_PKG_VERSION"),
     );
-    *written = match receipt.write_in(Some(dir)) {
+    *written = match receipt.write_in_with_source(Some(dir), Some(source.as_str())) {
         Some(Ok(path)) => {
             if source.clears_on_exit() {
                 on_exit();

@@ -153,7 +153,7 @@ impl RuntimeCore {
         kind: PointerKind,
     ) -> Option<NodeId> {
         let can_drag = |i: usize, st: &ScrollState| {
-            let edges = &self.tree.nodes[i].scroll_edges;
+            let edges = &self.tree.node(i).scroll_edges;
             if !edges.allows_drag_pointer_kind(kind) {
                 return false;
             }
@@ -179,29 +179,29 @@ impl RuntimeCore {
                 if self
                     .scroll
                     .scrolls
-                    .get(&self.tree.nodes[i].id)
+                    .get(&self.tree.node(i).id)
                     .is_some_and(|st| can_drag(i, st))
                 {
-                    return Some(self.tree.nodes[i].id);
+                    return Some(self.tree.node(i).id);
                 }
                 if self.node_overscroll(i, horizontal).stops_chaining() {
                     return None;
                 }
             }
-            if self.tree.nodes[i].handlers.modal.is_some() {
+            if self.tree.node(i).handlers.modal.is_some() {
                 break;
             }
-            at = self.tree.nodes[i].parent();
+            at = self.tree.node(i).parent();
         }
         None
     }
 
     fn viewport_allows_drag_kind(&self, id: NodeId, kind: PointerKind) -> bool {
-        self.tree.node_index.get(&id).is_some_and(|&i| {
+        self.tree.slot_of_id(id).is_some_and(|i| {
             !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
                 && self.allowed(i)
-                && self.tree.nodes[i].scroll_edges.allows_drag_pointer_kind(kind)
+                && self.tree.node(i).scroll_edges.allows_drag_pointer_kind(kind)
         })
     }
 
@@ -218,10 +218,10 @@ impl RuntimeCore {
     }
 
     fn has_direct_drag_inside(&self, ti: usize, caught_idx: usize) -> bool {
-        focus::ancestor_indices(&self.tree.nodes, Some(ti))
+        focus::ancestor_indices(&self.tree, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
-                let n = &self.tree.nodes[p];
+                let n = self.tree.node(p);
                 let h = &*n.handlers;
                 let has_payload = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
                 let has_drag = !self.drags_out(n) && h.on_drag.is_some();
@@ -230,39 +230,31 @@ impl RuntimeCore {
     }
 
     fn has_same_axis_drag_claimer(&self, start: usize, viewport: NodeId, horizontal: bool) -> bool {
-        let Some(&vp_idx) = self.tree.node_index.get(&viewport) else { return false };
+        let Some(vp_idx) = self.tree.slot_of_id(viewport) else { return false };
         if start == vp_idx || !self.node_holds(vp_idx, start) {
             return false;
         }
-        let mut p = self.tree.nodes[start].parent();
+        let mut p = self.tree.node(start).parent();
         while let Some(a) = p {
             let is_vp = a == vp_idx;
             if !self.subtree_exiting(a)
                 && !self.subtree_unmounted(a)
                 && self.allowed(a)
                 && self.drags_with(a, crate::PointerButton::Primary)
-                && self.tree.nodes[a].handlers.claims_drag_axis == Some(horizontal)
+                && self.tree.node(a).handlers.claims_drag_axis == Some(horizontal)
             {
                 return true;
             }
             if is_vp {
                 break;
             }
-            p = self.tree.nodes[a].parent();
+            p = self.tree.node(a).parent();
         }
         false
     }
 
     fn apply_mouse_scroll_pan_move(&mut self, id: NodeId, along: f32) {
-        let before_offset = self
-            .paint
-            .has_active_retained_layers()
-            .then(|| self.scroll.scrolls.get(&id).map(|s| (s.x.offset, s.offset)))
-            .flatten();
         self.touch_scroll_move(id, along);
-        if self.paint.has_active_retained_layers() {
-            let _ = self.route_touch_scroll_to_retained_pose(id, before_offset);
-        }
     }
 
     fn begin_mouse_scroll_pan(
@@ -346,7 +338,7 @@ impl RuntimeCore {
         let bypass = match target {
             None => self.host.titlebar.in_native_band(y) || self.point_in_any_modal(x, y),
             Some(ti) => {
-                let n = &self.tree.nodes[ti];
+                let n = self.tree.node(ti);
                 let press_on_down = !self.node_disabled(ti)
                     && n.handlers.press_on_down
                     && n.handlers.on_press.is_some();
@@ -360,7 +352,7 @@ impl RuntimeCore {
                         .as_ref()
                         .is_some_and(|s| s.payload.is_some())
                     || press_on_down
-                    || self.tree.node_index.get(&caught.id).is_none_or(|&ci| {
+                    || self.tree.slot_of_id(caught.id).is_none_or(|ci| {
                         !self.node_holds(ci, ti) || self.has_direct_drag_inside(ti, ci)
                     })
             }
@@ -407,6 +399,7 @@ impl RuntimeCore {
         if self.pointer_position_locked()
             || self.edit.input_click.captured()
             || self.edit.selectable.phase.drag_active()
+            || self.edit.text_drag.is_engaged()
             || self.pointer.gesture_arena.has_mouse_contact()
             || self.host.titlebar.action.is_some()
             || self.host.titlebar.resize.is_some()
@@ -425,7 +418,7 @@ impl RuntimeCore {
             return;
         }
         let only_axis = if let Some(ti) = target {
-            let n = &self.tree.nodes[ti];
+            let n = self.tree.node(ti);
             if self.drags_out(n)
                 || n.handlers.app_drag.as_ref().is_some_and(|s| s.payload.is_some())
                 || self.is_selectable(ti)

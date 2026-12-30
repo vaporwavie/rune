@@ -545,11 +545,11 @@ fn pipeline_runs_matches_reference_across_valid_unknown_and_out_of_bounds_spans(
     ];
     for lcd in [false, true] {
         for pinned in [
-            [true, true, true, true, true, true, false, true, true, true],
-            [true, true, true, true, true, false, false, false, false, true],
-            [true, true, false, true, false, true, false, true, true, false],
-            [true, false, false, false, false, false, false, false, false, false],
-            [false, false, false, false, false, false, false, false, false, false],
+            [true, true, true, true, true, true, false, true, true, true, false, true],
+            [true, true, true, true, true, false, false, false, false, true, false, false],
+            [true, true, false, true, false, true, false, true, true, false, false, true],
+            [true, false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false, false],
         ] {
             for span in [0..0, 0..1, 0..9, 2..7, 3..6, 7..13, 9..13, 11..11] {
                 let got: Vec<_> = pipeline_runs(&kinds, span.clone(), pinned, lcd).collect();
@@ -806,9 +806,14 @@ fn shader_consts_and_clip_radii_invariants() {
     assert_eq!(sc::IMAGE_WRAP_MIRROR, 4);
 
     // `variant::LCD_MEAN_EPSILON` matches the threshold literal in `variant::DUAL_ENTRY`.
-    let eps_start = variant::DUAL_ENTRY.find("mean < ").expect("DUAL_ENTRY mean threshold") + "mean < ".len();
-    let eps_end = eps_start + variant::DUAL_ENTRY[eps_start..].find(')').expect("DUAL_ENTRY threshold paren");
-    let dual_eps: f32 = variant::DUAL_ENTRY[eps_start..eps_end].trim().parse().expect("parse DUAL_ENTRY epsilon");
+    let eps_str = variant::DUAL_ENTRY
+        .split("mean")
+        .skip(1)
+        .find_map(|rest| rest.trim_start().strip_prefix('<'))
+        .and_then(|rest| rest.split_once(')'))
+        .expect("DUAL_ENTRY mean threshold")
+        .0;
+    let dual_eps: f32 = eps_str.trim().parse().expect("parse DUAL_ENTRY epsilon");
     assert_eq!(dual_eps.to_bits(), variant::LCD_MEAN_EPSILON.to_bits());
 
     // `pack_clip_radii` / `unpack_clip_radii` agree on fine, coarse, uniform and continuous corners.
@@ -855,7 +860,7 @@ fn wgsl_generated_constants_match_naga_ir() {
     assert_eq!(windfoil.const_bool("OUTLINE_SUBPIXEL").unwrap(), sc::OUTLINE_SUBPIXEL);
 
     // Every pinned variant (Windfoil and outline-free Classic) and dual-source resolve cleanly.
-    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], Kind::Triangle.as_u32(), Kind::Image.as_u32(), Kind::Layer.as_u32()] {
+    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], Kind::Gradient.as_u32(), Kind::Triangle.as_u32(), Kind::Image.as_u32(), Kind::Layer.as_u32()] {
         let src = variant::pinned_wgsl(kind).expect("pinned_wgsl");
         let m = parse_and_validate(&src).expect("parse pinned WGSL");
         assert_eq!(m.const_f32("PINNED_KIND").unwrap(), kind as f32);

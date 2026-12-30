@@ -331,7 +331,7 @@ pub(crate) mod decode {
         }
 
         #[inline]
-        #[track_caller]
+        #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
         pub fn get_pixel(&self, x: u32, y: u32) -> RgbaPixel {
             panic!(
                 "pixel coordinates ({x}, {y}) out of bounds for {}x{} image",
@@ -484,6 +484,7 @@ pub(crate) mod probe {
         Exr,
         Ktx2,
         Heif,
+        Webm,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -547,6 +548,7 @@ const _: fn() = || {
     assert_send_sync::<blocks::BlockPageMeta>();
     assert_send_sync::<blocks::Blocks>();
     assert_send_sync::<cache::ImageCache>();
+    assert_send_sync::<cache::ImageSlot>();
     assert_send_sync::<cache::RgbaError>();
     assert_send_sync::<crate::CropRect>();
     assert_send_sync::<crate::EncodeFormat>();

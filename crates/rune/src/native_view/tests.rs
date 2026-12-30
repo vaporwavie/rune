@@ -83,6 +83,13 @@ fn handle_clone_identity_equality_hash_and_support() {
     a.set_occupied(false);
     assert!(!a.is_occupied());
     assert!(!a.has_subviews());
+    let shared = a.clone();
+    assert!(!a.passes_scroll());
+    a.set_passes_scroll(true);
+    assert!(a.passes_scroll());
+    assert!(shared.passes_scroll());
+    shared.set_passes_scroll(false);
+    assert!(!a.passes_scroll());
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
@@ -679,4 +686,284 @@ fn presented_detects_native_view_changes_without_retaining_slot() {
     rt.frame(0.048);
     assert_eq!(weak.strong_count(), 0, "Presented must not keep a dropped NativeView alive");
     assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
+}
+
+#[test]
+fn rounded_ancestor_clip_propagates_scales_nests_insets_and_clears() {
+    use super::cutout::{ClipCutout, ClipMask};
+    use crate::NativeViewRoundedClip;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        None,
+        Zero,
+        ZeroCorners,
+        CardBottomFlush,
+        CardInsetClear,
+        CardWithBorder,
+        NestedInnerWins,
+        NestedInnerClearFallsThrough,
+    }
+
+    struct State {
+        slot: NativeView,
+        mode: Mode,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let content = match s.mode {
+            Mode::None => el().key("nv").absolute(10.0, 60.0).size(120.0, 60.0).native_view(&s.slot),
+            Mode::Zero => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).clip_rounded(0.0).child(
+                el().key("nv").absolute(0.0, 40.0).size(120.0, 60.0).native_view(&s.slot),
+            ),
+            Mode::ZeroCorners => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).clip_corners([0.0; 4]).child(
+                el().key("nv").absolute(0.0, 40.0).size(120.0, 60.0).native_view(&s.slot),
+            ),
+            Mode::CardBottomFlush => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).radius(12.0).clip_rounded(12.0).child(
+                el().key("nv").absolute(0.0, 40.0).size(120.0, 60.0).native_view(&s.slot),
+            ),
+            Mode::CardInsetClear => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).clip_rounded(12.0).child(
+                el().key("nv").absolute(20.0, 20.0).size(80.0, 60.0).native_view(&s.slot),
+            ),
+            Mode::CardWithBorder => el().key("c").absolute(10.0, 20.0).size(120.0, 100.0).border(2.0, Color::WHITE).clip_rounded(12.0).child(
+                el().key("nv").absolute(0.0, 0.0).size(120.0, 100.0).native_view(&s.slot),
+            ),
+            Mode::NestedInnerWins => el().key("outer").absolute(10.0, 20.0).size(120.0, 100.0).clip_rounded(24.0).child(
+                el().key("inner").absolute(0.0, 0.0).size(120.0, 100.0).clip_corners([4.0, 8.0, 12.0, 6.0]).child(
+                    el().key("nv").absolute(0.0, 40.0).size(120.0, 60.0).native_view(&s.slot),
+                ),
+            ),
+            Mode::NestedInnerClearFallsThrough => el().key("outer").absolute(10.0, 20.0).size(120.0, 100.0).clip_rounded(24.0).child(
+                el().key("inner").absolute(0.0, 0.0).size(120.0, 100.0).clip_corners([0.0, 0.0, 10.0, 10.0]).child(
+                    el().key("nv").absolute(0.0, 0.0).size(120.0, 30.0).native_view(&s.slot),
+                ),
+            ),
+        };
+        el().size(300.0, 200.0).instant_changes().child(content)
+    }
+
+    let mut rt = Runtime::new(State { slot: NativeView::new(), mode: Mode::None }, view, (300.0, 200.0), test_env(2.0));
+    let mut now = 0.0_f64;
+    let mut step = |rt: &mut Runtime<State>, mode: Mode| {
+        rt.update(|s, tx| {
+            s.mode = mode;
+            tx.instant();
+        });
+        rt.frame(now);
+        now += 0.016;
+        assert_eq!(rt.native_views().len(), 1);
+        rt.native_views()[0].clone()
+    };
+
+    assert_eq!(step(&mut rt, Mode::None).rounded_clip, None);
+    assert_eq!(step(&mut rt, Mode::Zero).rounded_clip, None);
+    assert_eq!(step(&mut rt, Mode::ZeroCorners).rounded_clip, None);
+
+    // Bottom-flush child inside 2x-scaled card at (10, 20, 120, 100), r = 12pt -> 24px.
+    let card = step(&mut rt, Mode::CardBottomFlush);
+    assert_eq!(card.rounded_clip, Some(NativeViewRoundedClip { rect: [20.0, 40.0, 240.0, 200.0], radii: [24.0; 4] }));
+    assert_eq!(card.rounded_clip_points(2.0), Some(([10.0, 20.0, 120.0, 100.0], [12.0; 4])));
+
+    // AppliedState translates into ClipView-local window points ([0, 0, 120, 60] -> card at y = -40).
+    let applied = AppliedState::from_draw(&card, 2.0);
+    assert_eq!(applied.rounded_clip, Some(ClipCutout { rect: [0.0, -40.0, 120.0, 100.0], radii: [12.0; 4] }));
+    let mask = ClipMask::new(applied.clip_frame[2], applied.clip_frame[3], Vec::new()).with_rounded_clip(applied.rounded_clip);
+    assert!(mask.occludes_point(1.0, 59.0), "bottom-left corner spandrel must pass through hit tests");
+    assert!(mask.occludes_point(119.0, 59.0), "bottom-right corner spandrel must pass through hit tests");
+    assert!(!mask.occludes_point(1.0, 1.0), "top-left corner is clear of card's top curve");
+    assert!(!mask.occludes_point(60.0, 30.0), "interior must remain interactive");
+    let shown = vec![applied];
+    assert!(shown_matches_draws(&shown, rt.native_views(), 2.0));
+
+    // Padded child clear of all four corner zones stays None.
+    assert_eq!(step(&mut rt, Mode::CardInsetClear).rounded_clip, None);
+
+    // 2pt border insets card rect by 2pt (4px) and reduces radii to 10pt (20px).
+    let bordered = step(&mut rt, Mode::CardWithBorder);
+    assert_eq!(bordered.rounded_clip, Some(NativeViewRoundedClip { rect: [24.0, 44.0, 232.0, 192.0], radii: [20.0; 4] }));
+
+    // Nested rounded clips: nearest touching ancestor wins; non-touching inner falls through.
+    let nested = step(&mut rt, Mode::NestedInnerWins);
+    assert_eq!(nested.rounded_clip, Some(NativeViewRoundedClip { rect: [20.0, 40.0, 240.0, 200.0], radii: [8.0, 16.0, 24.0, 12.0] }));
+    let through = step(&mut rt, Mode::NestedInnerClearFallsThrough);
+    assert_eq!(through.rounded_clip, Some(NativeViewRoundedClip { rect: [20.0, 40.0, 240.0, 200.0], radii: [48.0; 4] }));
+
+    // Removing the rounded clip clears back to None and invalidates `shown_matches_draws`.
+    let cleared = step(&mut rt, Mode::None);
+    assert_eq!(cleared.rounded_clip, None);
+    assert!(!shown_matches_draws(&shown, rt.native_views(), 2.0));
+    assert!(ClipMask::default().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn presented_detects_rounded_ancestor_clip_changes() {
+    use crate::window::Presented;
+
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        width: 200,
+        height: 120,
+        present_mode: rune_gpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
+        view_formats: Vec::new(),
+        color_space: Default::default(),
+    };
+    struct State {
+        slot: NativeView,
+        radius: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(200.0, 120.0).child(
+            el().key("card").absolute(0.0, 0.0).size(200.0, 120.0).clip_rounded(s.radius).child(
+                el().key("nv").absolute(0.0, 20.0).size(200.0, 100.0).native_view(&s.slot),
+            ),
+        )
+    }
+
+    let mut rt = Runtime::new(State { slot: NativeView::new(), radius: 12.0 }, view, (200.0, 120.0), test_env(1.0));
+    rt.frame(0.0);
+    let mut presented = None;
+    Presented::record(&mut presented, &rt, &cfg, false);
+    assert!(presented.as_ref().is_some_and(|p| p.unchanged(&rt, &cfg, false, None)));
+
+    rt.state.radius = 0.0;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(rt.native_views()[0].rounded_clip, None);
+    assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
+}
+#[test]
+fn named_slot_and_forwards_keys_are_shared_across_clones() {
+    let unnamed = NativeView::new();
+    assert_eq!(unnamed.name(), None);
+    assert!(!unnamed.forwards_keys());
+
+    let empty = NativeView::named("");
+    assert_eq!(empty.name(), None);
+
+    let named = NativeView::named("details-pane");
+    let clone = named.clone();
+    assert_eq!(named.name(), Some("details-pane"));
+    assert_eq!(clone.name(), Some("details-pane"));
+
+    let owned = NativeView::named(String::from("inspector"));
+    assert_eq!(owned.name(), Some("inspector"));
+
+    assert!(!named.forwards_keys());
+    named.set_forwards_keys(true);
+    assert!(named.forwards_keys());
+    assert!(clone.forwards_keys());
+    clone.set_forwards_keys(false);
+    assert!(!named.forwards_keys());
+}
+
+#[test]
+fn web_key_native_view_routes_keymap_and_escape_without_stealing_typing() {
+    use crate::{ActionScope, KeyBinding, KeySequence, Keymap};
+    use rune_json::json;
+
+    struct State {
+        slot: NativeView,
+        fired: Vec<&'static str>,
+        popover_open: bool,
+        modal_open: bool,
+        app_on_key_calls: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col()
+            .size(400.0, 300.0)
+            .on_action_id("palette.open", |s: &mut State, _| {
+                s.fired.push("palette.open");
+                true
+            })
+            .on_action_id("fallback.j", |s: &mut State, _| {
+                s.fired.push("fallback.j");
+                true
+            })
+            .child(el().key("nv").size(300.0, 200.0).native_view(&s.slot));
+        if s.popover_open {
+            root = root.child(
+                el().key("pop").size(100.0, 60.0).on_escape(|s: &mut State, _| {
+                    s.popover_open = false;
+                }),
+            );
+        }
+        if s.modal_open {
+            root = root.child(
+                el().key("dlg").size(120.0, 80.0).modal(true, |s: &mut State| {
+                    s.modal_open = false;
+                }),
+            );
+        }
+        root
+    }
+
+    let slot = NativeView::named("editor");
+    slot.set_occupied(true);
+    slot.set_forwards_keys(true);
+    let init = State { slot, fired: Vec::new(), popover_open: false, modal_open: false, app_on_key_calls: 0 };
+    let mut rt = Runtime::new(init, view, (400.0, 300.0), test_env(1.0));
+    rt.on_key = Some(|s, _, _| { s.app_on_key_calls += 1; true });
+    rt.frame(0.0);
+
+    let mac = cfg!(target_os = "macos");
+    let nv_key = |key: &str, code: &str, primary: bool| json!({
+        "kind": "key", "key": key, "code": code,
+        "ctrl": primary && !mac, "meta": primary && mac, "shift": false, "alt": false,
+        "native_view": true, "editable": true,
+    });
+    // Without a keymap installed, non-Escape forwarded keys do not even queue work.
+    assert!(!rt.web_key(&nv_key("k", "KeyK", true)));
+
+    rt.set_keymap(Keymap::new().bind("mod+k", "palette.open").with_binding(
+        KeyBinding::new(KeySequence::new("j"), "fallback.j").scope(ActionScope::WindowFallback),
+    ));
+    rt.frame(0.0);
+
+    // Bound chord fires once and reports consumed.
+    rt.core_mut().take_key_consumed();
+    assert!(rt.web_key(&nv_key("k", "KeyK", true)));
+    rt.frame(0.0);
+    assert!(rt.core_mut().take_key_consumed());
+    assert_eq!(rt.state.fired, vec!["palette.open"]);
+
+    // Unbound chord (e.g. Cmd/Ctrl+B) is ignored and never falls through to App::on_key.
+    assert!(rt.web_key(&nv_key("b", "KeyB", true)));
+    rt.frame(0.0);
+    assert!(!rt.core_mut().take_key_consumed());
+    assert_eq!(rt.state.app_on_key_calls, 0);
+
+    // Bare typing key from an editable hosted target does not trigger WindowFallback bindings.
+    assert!(rt.web_key(&nv_key("j", "KeyJ", false)));
+    rt.frame(0.0);
+    assert!(!rt.core_mut().take_key_consumed());
+    assert_eq!(rt.state.fired, vec!["palette.open"]);
+
+    // Escape is ignored when no popover or modal is open.
+    let esc = nv_key("Escape", "Escape", false);
+    assert!(rt.web_key(&esc));
+    rt.frame(0.0);
+    assert!(!rt.core_mut().take_key_consumed());
+
+    // Escape closes an open `El::on_escape` popover and reports consumed.
+    rt.state.popover_open = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.web_key(&esc));
+    rt.frame(0.0);
+    assert!(rt.core_mut().take_key_consumed());
+    assert!(!rt.state.popover_open);
+
+    // Escape dismisses an open `El::modal` and reports consumed.
+    rt.state.modal_open = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.web_key(&esc));
+    rt.frame(0.0);
+    assert!(rt.core_mut().take_key_consumed());
+    assert!(!rt.state.modal_open);
 }

@@ -1,7 +1,7 @@
 //! Application-owned graph state, configuration, and node/edge CRUD.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use rune::{Live, LiveShape, Path, Shape};
@@ -15,6 +15,7 @@ use super::routing::EdgeRouting;
 use super::types::{
     ConnectionError, ConnectionRequest, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_PORT_SNAP_RADIUS,
     EdgeRouter, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GridStyle, GroupLayout,
+    MarqueeAction,
     NodeGraphChange, NodeMove, PortEndpoint, PortSide, sanitize_point,
 };
 use super::validation::{
@@ -42,6 +43,8 @@ pub struct NodeGraphState {
     pub(super) hovered_edge: Option<GraphEdgeId>,
     pub(super) camera: ZoomPan,
     pub(super) phase: NodeGraphPhase,
+    pub(super) box_zoom_mode: bool,
+    pub(super) active_marquee_action: MarqueeAction,
     pub(super) snap_grid: Option<[f32; 2]>,
     pub(super) rules: ConnectionRules,
     pub(super) allow_self_loops: bool,
@@ -59,6 +62,7 @@ pub struct NodeGraphState {
     pub(super) cached_look: Cell<NodeGraphLook>,
     pub(super) cached_grid: Cell<GridStyle>,
     pub(super) cached_overscan: Cell<f32>,
+    pub(super) cached_show_ports: Cell<bool>,
     pub(super) cached_port_style_for: RefCell<Option<PortStyleFn>>,
 }
 
@@ -83,6 +87,7 @@ impl std::fmt::Debug for NodeGraphState {
             .field("hovered_edge", &self.hovered_edge)
             .field("camera", &self.camera)
             .field("phase", &self.phase)
+            .field("box_zoom_mode", &self.box_zoom_mode)
             .field("snap_grid", &self.snap_grid)
             .field("rules", &self.rules)
             .field("allow_self_loops", &self.allow_self_loops)
@@ -109,6 +114,8 @@ impl NodeGraphState {
             hovered_edge: None,
             camera: ZoomPan::new_unbounded(),
             phase: NodeGraphPhase::Idle,
+            box_zoom_mode: false,
+            active_marquee_action: MarqueeAction::Select,
             snap_grid: None,
             rules: ConnectionRules::default(),
             allow_self_loops: false,
@@ -126,6 +133,7 @@ impl NodeGraphState {
             cached_look: Cell::new(NodeGraphLook::default()),
             cached_grid: Cell::new(GridStyle::default()),
             cached_overscan: Cell::new(120.0),
+            cached_show_ports: Cell::new(true),
             cached_port_style_for: RefCell::new(None),
         }
     }
@@ -673,9 +681,75 @@ impl NodeGraphState {
 
     /// Removes every edge whose ID appears in `ids`, returning the IDs actually removed.
     pub fn remove_edges(&mut self, ids: &[GraphEdgeId]) -> Vec<GraphEdgeId> {
-        let mut out = Vec::with_capacity(ids.len());
+        const SMALL_REMOVE_LIMIT: usize = 8;
+        if ids.is_empty() || self.edges.is_empty() {
+            return Vec::new();
+        }
+        if ids.len() < SMALL_REMOVE_LIMIT {
+            let mut matched = [false; SMALL_REMOVE_LIMIT];
+            let mut any_removed = false;
+            self.edges.retain(|e| {
+                let Some(pos) =
+                    ids.iter().enumerate().position(|(i, id)| !matched[i] && id == &e.id)
+                else {
+                    return true;
+                };
+                matched[pos] = true;
+                any_removed = true;
+                self.edge_strokes.remove(&e.id);
+                self.edge_markers.remove(&e.id);
+                self.selected_edges.remove(&e.id);
+                if self.hovered_edge.as_ref() == Some(&e.id) {
+                    self.hovered_edge = None;
+                }
+                false
+            });
+            if !any_removed {
+                return Vec::new();
+            }
+            self.sync_live_shapes();
+            return ids
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| matched[i])
+                .map(|(_, id)| id.clone())
+                .collect();
+        }
+        // SipHash map of `(remaining, removed)` counts: edge IDs may originate from untrusted
+        // app or serialized graph payloads, and stored edges can share duplicate IDs.
+        let mut counts: HashMap<&GraphEdgeId, (usize, usize)> = HashMap::with_capacity(ids.len());
         for id in ids {
-            if self.remove_edge(id).is_some() {
+            counts.entry(id).or_insert((0, 0)).0 += 1;
+        }
+        let mut removed_count = 0usize;
+        self.edges.retain(|e| {
+            let Some(entry) = counts.get_mut(&e.id) else {
+                return true;
+            };
+            if entry.0 == 0 {
+                return true;
+            }
+            entry.0 -= 1;
+            entry.1 += 1;
+            removed_count += 1;
+            self.edge_strokes.remove(&e.id);
+            self.edge_markers.remove(&e.id);
+            self.selected_edges.remove(&e.id);
+            if self.hovered_edge.as_ref() == Some(&e.id) {
+                self.hovered_edge = None;
+            }
+            false
+        });
+        if removed_count == 0 {
+            return Vec::new();
+        }
+        self.sync_live_shapes();
+        let mut out = Vec::with_capacity(removed_count);
+        for id in ids {
+            if let Some((_, left)) = counts.get_mut(id)
+                && *left > 0
+            {
+                *left -= 1;
                 out.push(id.clone());
             }
         }
@@ -690,14 +764,13 @@ impl NodeGraphState {
             return changes;
         }
         let node_ids: Vec<GraphNodeId> = self.selected_nodes.iter().cloned().collect();
-        let mut edge_ids: Vec<GraphEdgeId> = self.selected_edges.iter().cloned().collect();
+        let edge_ids: Vec<GraphEdgeId> = self.selected_edges.iter().cloned().collect();
         if !node_ids.is_empty() {
             let (ids, removed_edges) = self.remove_nodes(&node_ids);
             if !ids.is_empty() {
                 changes.push(NodeGraphChange::RemoveNodes { ids, removed_edges });
             }
         }
-        edge_ids.retain(|id| self.edges.iter().any(|e| &e.id == id));
         if !edge_ids.is_empty() {
             let ids = self.remove_edges(&edge_ids);
             if !ids.is_empty() {

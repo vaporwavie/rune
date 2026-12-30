@@ -10,6 +10,7 @@
 //! [`clear_stroke_cache`].
 
 use std::cell::{RefCell, RefMut};
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
 use crate::render::Instance;
@@ -203,22 +204,22 @@ impl CachedStroke {
 
     fn shrink_to_exact(&mut self) {
         if self.dash_array.capacity() > self.dash_array.len() {
-            self.dash_array = self.dash_array.to_vec();
+            self.dash_array.shrink_to_fit();
         }
         if self.points.capacity() > self.points.len() {
-            self.points = self.points.to_vec();
+            self.points.shrink_to_fit();
         }
         if self.verts.capacity() > self.verts.len() {
-            self.verts = self.verts.to_vec();
+            self.verts.shrink_to_fit();
         }
         if self.tris.capacity() > self.tris.len() {
-            self.tris = self.tris.to_vec();
+            self.tris.shrink_to_fit();
         }
     }
 }
 
 #[doc(hidden)] pub struct StrokeCache {
-    #[doc(hidden)] pub entries: Vec<CachedStroke>,
+    #[doc(hidden)] pub entries: VecDeque<CachedStroke>,
     #[doc(hidden)] pub total_verts: usize,
     #[doc(hidden)] pub total_tris: usize,
     #[doc(hidden)] pub total_bytes: usize,
@@ -231,7 +232,7 @@ impl CachedStroke {
 impl StrokeCache {
     #[doc(hidden)] pub const fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             total_verts: 0,
             total_tris: 0,
             total_bytes: 0,
@@ -243,7 +244,8 @@ impl StrokeCache {
     }
 
     #[doc(hidden)] pub fn clear(&mut self) {
-        self.entries = Vec::new();
+        self.entries.clear();
+        self.entries.shrink_to_fit();
         self.total_verts = 0;
         self.total_tris = 0;
         self.total_bytes = 0;
@@ -280,7 +282,7 @@ impl StrokeCache {
         self.total_tris = tris;
         self.total_bytes = bytes;
         if self.entries.is_empty() {
-            self.entries = Vec::new();
+            self.entries.shrink_to_fit();
         }
     }
 
@@ -306,7 +308,10 @@ impl StrokeCache {
     }
 
     fn evict_oldest(&mut self) -> CachedStroke {
-        let evicted = self.entries.remove(0);
+        let evicted = self
+            .entries
+            .pop_front()
+            .expect("StrokeCache::evict_oldest requires non-empty entries");
         self.total_verts = self.total_verts.saturating_sub(evicted.verts.len());
         self.total_tris = self.total_tris.saturating_sub(evicted.tris.len());
         self.total_bytes = self.total_bytes.saturating_sub(evicted.heap_bytes());
@@ -388,11 +393,11 @@ impl StrokeCache {
         self.total_verts = self.total_verts.saturating_add(entry.verts.len());
         self.total_tris = self.total_tris.saturating_add(entry.tris.len());
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-        self.entries.push(entry);
+        self.entries.push_back(entry);
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static PAINT_STROKE_SCRATCH: RefCell<PaintStrokeScratch> =
         const { RefCell::new(PaintStrokeScratch::new()) };
     static STROKE_CACHE: RefCell<StrokeCache> = const { RefCell::new(StrokeCache::new()) };
@@ -522,6 +527,28 @@ fn hash_stroke_key(
 /// `expand_stroke_into` rather than post-snapping to the 1/64 px grid, so `push_shape` marks
 /// emitted expanded strokes non-shiftable for `PaintKeep` scroll-shift reuse; scroll frames
 /// re-place cached `STROKE_CACHE` vertices directly at the new `origin` with bit-exact geometry.
+fn stroke_exceeds_clip(pts: &[[f32; 2]], width_px: f32, style: &StrokeStyle, lc: [f32; 4]) -> bool {
+    if pts.is_empty() {
+        return false;
+    }
+    if lc[0] >= lc[2] || lc[1] >= lc[3] {
+        return true;
+    }
+    let hw = f64::from(width_px) * 0.5;
+    let pad_scale = match style.join() {
+        LineJoin::Miter => f64::from(style.miter_limit()).max(std::f64::consts::SQRT_2),
+        LineJoin::Round | LineJoin::Bevel => {
+            if style.cap() == LineCap::Square { std::f64::consts::SQRT_2 } else { 1.0 }
+        }
+    };
+    let pad = hw * pad_scale + 4.0;
+    let (cx0, cy0, cx1, cy1) = (f64::from(lc[0]), f64::from(lc[1]), f64::from(lc[2]), f64::from(lc[3]));
+    pts.iter().any(|&[x, y]| {
+        let (fx, fy) = (f64::from(x), f64::from(y));
+        !fx.is_finite() || !fy.is_finite() || fx - pad < cx0 || fx + pad > cx1 || fy - pad < cy0 || fy + pad > cy1
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_expanded_stroke(
     out: &mut Vec<Instance>,
@@ -538,6 +565,31 @@ fn hash_stroke_key(
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
+    let _ = push_expanded_stroke_culled(
+        out, points, closed, width, style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, clip, fade,
+    );
+}
+
+/// Like [`push_expanded_stroke`], culling off-screen dashes against `cull_clip` (bypassing
+/// `STROKE_CACHE` whenever the padded dashed polyline exceeds `cull_clip`). Returns `true` when
+/// any dashed edge was trimmed or culled.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn push_expanded_stroke_culled(
+    out: &mut Vec<Instance>,
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    origin: [f32; 2],
+    k: [f32; 2],
+    stroke_k_px: f32,
+    quantize: bool,
+    turn_sc: Option<(f32, f32, [f32; 2])>,
+    fill: [f32; 4],
+    clip: [f32; 4],
+    cull_clip: [f32; 4],
+    fade: [f32; 4],
+) -> bool {
     let raw_width_px = width * stroke_k_px;
     if !raw_width_px.is_finite()
         || raw_width_px <= 0.0
@@ -546,13 +598,13 @@ fn hash_stroke_key(
         || !k[0].is_finite()
         || !k[1].is_finite()
     {
-        return;
+        return false;
     }
     let width_px = raw_width_px.max(1.0);
     let weight = raw_width_px.min(1.0);
     let eff_fill = [fill[0] * weight, fill[1] * weight, fill[2] * weight, fill[3] * weight];
     if eff_fill[3] <= 0.0005 {
-        return;
+        return false;
     }
     let scaled_style;
     let dev_style = if !style.is_dashed() || (stroke_k_px - 1.0).abs() <= f32::EPSILON {
@@ -587,8 +639,14 @@ fn hash_stroke_key(
             }
         }
 
+        let local_clip = if dev_style.is_dashed() {
+            super::dashed::local_cull_clip(cull_clip, origin, turn_sc)
+                .filter(|&lc| stroke_exceeds_clip(&scratch.local_px, width_px, dev_style, lc))
+        } else {
+            None
+        };
         let width_bits = width_px.to_bits();
-        let cacheable = scratch.local_px.len() <= MAX_CACHE_ENTRY_PTS;
+        let cacheable = local_clip.is_none() && scratch.local_px.len() <= MAX_CACHE_ENTRY_PTS;
         let hash = if cacheable {
             hash_stroke_key(&scratch.local_px, closed, width_bits, dev_style)
         } else {
@@ -606,9 +664,10 @@ fn hash_stroke_key(
                     .position(|e| e.matches(hash, &scratch.local_px, closed, width_bits, dev_style))
                 {
                     let last = cache.entries.len() - 1;
-                    if pos != last {
-                        let entry = cache.entries.remove(pos);
-                        cache.entries.push(entry);
+                    if pos != last
+                        && let Some(entry) = cache.entries.remove(pos)
+                    {
+                        cache.entries.push_back(entry);
                     }
                     let frame_gen = cache.frame_gen;
                     cache.frame_hits = cache.frame_hits.saturating_add(1);
@@ -621,20 +680,21 @@ fn hash_stroke_key(
                 false
             });
             if hit {
-                return;
+                return false;
             }
         }
 
-        crate::shape::expand_stroke_into(
+        let clip_culled = crate::shape::expand_stroke_clipped_into(
             &scratch.local_px,
             closed,
             width_px,
             dev_style,
             &mut scratch.verts,
             &mut scratch.tris,
+            local_clip,
         );
         if scratch.tris.is_empty() {
-            return;
+            return clip_culled;
         }
         super::push_triangles(out, &scratch.verts, &scratch.tris, true, to_window, |_| eff_fill, clip, fade);
 
@@ -653,5 +713,6 @@ fn hash_stroke_key(
                 }
             });
         }
-    });
+        clip_culled
+    })
 }

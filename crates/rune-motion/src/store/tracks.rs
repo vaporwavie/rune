@@ -85,6 +85,15 @@ impl AnimationStore {
         self.touch_seq
     }
 
+    /// Monotonic count of all deactivated/settled and ticked-`set` touches, including properties
+    /// excluded from [`Self::touch_seq`] by [`Self::set_touch_log_filter`] (such as opacity,
+    /// hover-group opacity tracks, and masks).
+    #[inline]
+    #[doc(hidden)]
+    pub fn any_touch_seq(&self) -> u64 {
+        self.any_touch_seq
+    }
+
     /// Returns `Some((head, tail))` covering every `(NodeId, PropId)` that settled, deactivated,
     /// or was directly `set` and ticked since `since`, or `None` if more than the ring capacity
     /// elapsed (callers should treat all tracked state as dirty). Allocation-free.
@@ -159,9 +168,28 @@ impl AnimationStore {
         })
     }
 
+    /// True when at least one live track for `prop` is currently active, was sampled or `set` in
+    /// the last [`tick`](Self::tick), or has a pending `set` awaiting the next `tick`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_active_or_touched_prop(&self, prop: PropId) -> bool {
+        if !self.has_prop_bucket(prop) {
+            return false;
+        }
+        let matches = |&id: &TrackId| {
+            self.t_meta
+                .get(id.index as usize)
+                .is_some_and(|m| m.is_alive() && m.generation == id.generation && m.prop == prop)
+        };
+        self.active.iter().any(|&t| self.t_meta[t as usize].prop == prop)
+            || self.touched.iter().any(matches)
+            || self.set_touched.iter().any(matches)
+    }
+
     /// True when `node` currently owns at least one live track in this store.
     #[inline]
-    pub(crate) fn has_node_tracks(&self, node: NodeId) -> bool {
+    #[doc(hidden)]
+    pub fn has_node_tracks(&self, node: NodeId) -> bool {
         if self.node_head.is_empty() {
             return false;
         }
@@ -174,6 +202,67 @@ impl AnimationStore {
             t = meta.node_next;
         }
         false
+    }
+
+    /// Order-independent `(count, hash)` fingerprint of every live track currently owned by
+    /// `node` (property ID, lane count, and raw `l_value` bit patterns), returning `(0, 0)` when
+    /// `node` owns no live tracks. Distinguishes absent tracks from any present value (including
+    /// `0.0` and `NaN` bit patterns) and is invariant to track insertion order.
+    #[inline]
+    pub fn node_tracks_fingerprint(&self, node: NodeId) -> (u32, u64) {
+        self.node_tracks_fingerprint_inner(node, None).1
+    }
+
+    /// Like [`Self::node_tracks_fingerprint`], skipping live tracks matching `skip_prop`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn node_tracks_fingerprint_except(&self, node: NodeId, skip_prop: PropId) -> (u32, u64) {
+        self.node_tracks_fingerprint_inner(node, Some(skip_prop)).1
+    }
+
+    /// Returns `(is_animating, fingerprint)` for `node` in at most one `node_head` probe.
+    /// `skip_prop` is omitted from `fingerprint` while still counting toward `is_animating`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn node_animating_and_fingerprint_except(&self, node: NodeId, skip_prop: PropId) -> (bool, (u32, u64)) {
+        self.node_tracks_fingerprint_inner(node, Some(skip_prop))
+    }
+
+    #[inline]
+    fn node_tracks_fingerprint_inner(&self, node: NodeId, skip_prop: Option<PropId>) -> (bool, (u32, u64)) {
+        if self.node_head.is_empty() {
+            return (false, (0, 0));
+        }
+        let Some(&head) = self.node_head.get(&node.0) else {
+            return (false, (0, 0));
+        };
+        let (mut animating, mut count, mut acc) = (false, 0_u32, 0_u64);
+        let mut t = head;
+        while t != super::NONE {
+            let idx = t as usize;
+            let meta = self.t_meta[idx];
+            if self.t_slot[idx] != super::NONE {
+                animating = true;
+            }
+            if meta.is_alive() && skip_prop != Some(meta.prop) {
+                let l0 = self.t_lane0[idx] as usize;
+                let n = self.t_n[idx] as usize;
+                let mut h = (u64::from(meta.prop.0) << 8) | n as u64;
+                for &v in &self.l_value[l0..l0 + n] {
+                    h ^= u64::from(v.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    h = h.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                }
+                h ^= h >> 30;
+                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                h ^= h >> 27;
+                h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+                h ^= h >> 31;
+                acc = acc.wrapping_add(h);
+                count = count.wrapping_add(1);
+            }
+            t = meta.node_next;
+        }
+        (animating, (count, acc))
     }
 
     /// Visits every live `(prop, track_id)` currently linked to `node`.
@@ -215,3 +304,7 @@ impl AnimationStore {
         self.mark_set_touched(t);
     }
 }
+
+#[cfg(test)]
+#[path = "tracks_tests.rs"]
+mod tests;

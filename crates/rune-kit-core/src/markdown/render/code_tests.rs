@@ -359,10 +359,10 @@ fn unweighted_theme_uses_compact_color_spans_and_weighted_falls_back_to_certifie
 }
 
 #[test]
-fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit_shrink_and_rest() {
+fn code_overflows_streaming_prefix_memo_matches_fresh_scan_across_append_edit_shrink_and_rest() {
     let font = rune::TextStyle::new(13.0, 400.0).mono();
     let width = Some(260.0);
-    let (inset, pad_x, scale) = (0.0, 12.0, 1.0);
+    let (inset, pad_x) = (0.0, 12.0);
     let wide_line = "let wide = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";";
 
     let steps = vec![
@@ -385,7 +385,7 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
         .iter()
         .map(|s| {
             super::test_rest_code_caches();
-            super::code_overflows_at(s, None, font, width, inset, pad_x, scale)
+            super::code_overflows(s, None, None, font, width, inset, pad_x)
         })
         .collect();
     assert!(!expected[0] && !expected[3] && expected[4] && !expected[5] && expected[6] && expected[7] && !expected[8]);
@@ -394,7 +394,7 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
     super::test_rest_code_caches();
     let mut after_seed_overflow_entries = 0usize;
     for (i, (src, want)) in steps.iter().zip(expected.iter()).enumerate() {
-        let got = super::code_overflows_at(src, None, font, width, inset, pad_x, scale);
+        let got = super::code_overflows(src, None, None, font, width, inset, pad_x);
         assert_eq!(got, *want, "step {i} mismatch for {src:?}");
         if i == 0 {
             after_seed_overflow_entries = super::test_overflow_cache_counts().0;
@@ -405,7 +405,7 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
         } else if i == 7 {
             // Settled `digest: None` redraw after `prefix_overflows` skips OverflowCache::insert.
             let ov_before = super::test_overflow_cache_counts().0;
-            assert!(super::code_overflows_at(src, None, font, width, inset, pad_x, scale));
+            assert!(super::code_overflows(src, None, None, font, width, inset, pad_x));
             assert_eq!(super::test_overflow_cache_counts().0, ov_before);
         }
     }
@@ -413,7 +413,7 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
     // 5 distinct blocks stay bounded by the 4-slot LRU streaming memo, and rest() clears both.
     for k in 0..5 {
         let blk = format!("// block {k}\nlet v = {k};\n");
-        let _ = super::code_overflows_at(&blk, None, font, width, inset, pad_x, scale);
+        let _ = super::code_overflows(&blk, None, None, font, width, inset, pad_x);
     }
     assert!(super::test_overflow_cache_counts().1 <= 4);
     super::test_rest_code_caches();
@@ -588,11 +588,13 @@ fn table_radius_applies_across_outlined_framed_scroll_wide_hover_and_plan() {
                     && (i.rect[1] - r1[1]).abs() < 1.0
             })
             .expect("hovered last row instance");
-        let want_inner = (radius - 0.5).max(0.0);
+        // Outlined tables draw `border(0.5, ring)` (snapped to 1.0 device px at 1x) on the
+        // `clip_rounded(radius)` frame; `r1` inherits that inset padding-box mask directly.
+        let want_inner = (radius - 1.0).max(0.0);
         assert_eq!(
             rune::render::unpack_clip_radii(r1_inst.fade[3]),
-            [0.0, 0.0, want_inner, want_inner],
-            "last-row hover bottom clip for table_radius({radius})",
+            [want_inner; 4],
+            "last-row hover clip for table_radius({radius})",
         );
 
         // 2. Framed + table_body + scroll_wide: outer frame takes table_radius, inner body keeps 4.0.
@@ -823,4 +825,173 @@ fn crlf_diff_fence_highlights_clamp_to_stripped_lines_and_skip_empty_cr_rows() {
         vec![("whole", "+alpha"), ("whole", "+beta"), ("beta", "beta")],
         "CRLF diff highlights must clamp to stripped lines and preserve raw line offsets: {marks:?}",
     );
+}
+
+#[test]
+fn fenced_code_blocks_wrap_trimmed_language_in_named_group_without_labeling_code() {
+    use std::rc::Rc;
+
+    use rune::rune_json::{Value, parse_owned};
+
+    use crate::markdown::Source;
+    use crate::markdown::render::test_renderer;
+
+    const DOC: &str = "```rust\nlet x = 1;\n```\n\n```ts,ignore\nconst y = 2;\n```\n\n```\nplain\n```\n";
+
+    fn collect_text(v: &Value, out: &mut String) {
+        if v["role"].as_str() == Some("label")
+            && let Some(t) = v["name"].as_str()
+        {
+            out.push_str(t);
+        }
+        if let Some(children) = v["children"].as_array() {
+            for c in children {
+                collect_text(c, out);
+            }
+        }
+    }
+
+    fn collect_code(v: &Value, group_name: Option<&str>, out: &mut Vec<(Option<String>, Option<String>, String)>) {
+        let role = v["role"].as_str();
+        let name = v["name"].as_str();
+        if role == Some("code") {
+            let mut body = String::new();
+            collect_text(v, &mut body);
+            out.push((group_name.map(str::to_owned), name.map(str::to_owned), body));
+            return;
+        }
+        let next_group = if role == Some("group") && name.is_some() { name } else { group_name };
+        if let Some(children) = v["children"].as_array() {
+            for c in children {
+                collect_code(c, next_group, out);
+            }
+        }
+    }
+
+    fn has_ancestor(items: &[Value], mut idx: usize, target: usize) -> bool {
+        while let Some(p) = items[idx]["a"].as_u64() {
+            let p = p as usize;
+            if p == target {
+                return true;
+            }
+            idx = p;
+        }
+        false
+    }
+
+    for scroll_wide in [false, true] {
+        for framed in [false, true] {
+            let mut rt = Runtime::new(
+                (MarkdownStyle::neutral(true), scroll_wide, framed),
+                |(style, wide, framed): &(MarkdownStyle, bool, bool), _: &mut Cx<(MarkdownStyle, bool, bool)>| {
+                    let mut md = Markdown::new(DOC).scroll_wide(*wide);
+                    if *framed {
+                        md = md.code_frame(|card, c| col().key(format!("code-{}", c.index)).w_full().child(card));
+                    }
+                    col().w(360.0).child(md.render(style).key("md"))
+                },
+                (400.0, 300.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+
+            let els = rt.elements();
+            if framed {
+                let cards: Vec<_> = els.iter().filter(|e| !e.exiting && e.key.as_deref() == Some("card")).collect();
+                assert_eq!(cards.len(), 3);
+                assert!(cards.iter().all(|e| e.role == "code" && e.label.is_none()));
+                if scroll_wide { assert!(els.iter().any(|e| !e.exiting && e.path.ends_with("md/b0/code-0/card/scroll"))); }
+            } else if scroll_wide {
+                assert!(els.iter().any(|e| !e.exiting && e.path.ends_with("md/b0/scroll")));
+            }
+
+            let mut a11y = Vec::new();
+            collect_code(&rt.accessibility_json(), None, &mut a11y);
+            assert_eq!(a11y, vec![(Some("rust".into()), None, "let x = 1;".into()), (Some("ts".into()), None, "const y = 2;".into()), (None, None, "plain".into())], "scroll_wide={scroll_wide} framed={framed}");
+
+            let items = parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
+            let mut web = Vec::new();
+            for (ci, item) in items.iter().enumerate() {
+                if item["o"].as_str() != Some("code") {
+                    continue;
+                }
+                assert!(item["t"].as_str().is_none_or(str::is_empty), "role=code must not carry aria-label: {item}");
+                let (mut grp, mut cur) = (None, ci);
+                while let Some(p) = items[cur]["a"].as_u64() {
+                    let p = p as usize;
+                    if items[p]["o"].as_str() == Some("group")
+                        && let Some(t) = items[p]["t"].as_str().filter(|t| !t.is_empty())
+                    {
+                        grp = Some(t.to_owned());
+                        break;
+                    }
+                    cur = p;
+                }
+                let mut body = String::new();
+                for (ti, it) in items.iter().enumerate() {
+                    if ti != ci && it["k"].as_str() == Some("text") && has_ancestor(&items, ti, ci) {
+                        if let Some(t) = it["t"].as_str().filter(|t| !t.is_empty()) {
+                            body.push_str(t);
+                        } else if let Some(runs) = it["u"].as_array() {
+                            for r in runs {
+                                if let Some(t) = r["t"].as_str() {
+                                    body.push_str(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                web.push((grp, body));
+            }
+            assert_eq!(
+                web,
+                vec![(Some("rust".into()), "let x = 1;".into()), (Some("ts".into()), "const y = 2;".into()), (None, "plain".into())],
+                "web mirror scroll_wide={scroll_wide} framed={framed}",
+            );
+        }
+    }
+
+    let mut rt = Runtime::new(
+        MarkdownStyle::neutral(true),
+        |style: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
+            let md = Markdown::new("");
+            let r = test_renderer(&md, style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+            let padded = Source { lang: Some("  py  ".into()), len: 1, coloured: 1, open: false, verbatim: false };
+            let blank = Source { lang: Some("   ".into()), len: 1, coloured: 1, open: false, verbatim: false };
+            col()
+                .w(360.0)
+                .child(r.code("x", Some(&padded), None, false))
+                .child(r.code("y", Some(&blank), None, false))
+                .child(r.code("z", None, None, false))
+        },
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut direct = Vec::new();
+    collect_code(&rt.accessibility_json(), None, &mut direct);
+    assert_eq!(direct, vec![(Some("py".into()), None, "x".into()), (None, None, "y".into()), (None, None, "z".into())]);
+
+    for scroll_wide in [false, true] {
+        let mut rt = Runtime::new(
+            (MarkdownStyle::neutral(true), scroll_wide, true),
+            |(style, wide, framed): &(MarkdownStyle, bool, bool), _: &mut Cx<(MarkdownStyle, bool, bool)>| {
+                let md = Markdown::new("```rust\nlet x = 1;\n```\n").scroll_wide(*wide);
+                let md = if *framed { md.code_frame(|card, c| col().key(format!("code-{}", c.index)).w_full().child(card)) } else { md.code_wrap(|_, _| false) };
+                col().w(360.0).child(md.render(style).key("md"))
+            },
+            (400.0, 200.0), Env::new(true, 1.0),
+        );
+        for (step, framed) in [true, false, true].into_iter().enumerate() {
+            if step > 0 { rt.update(|s, _| s.2 = framed); }
+            rt.frame(step as f64 / 60.0);
+            let els = rt.elements();
+            assert_eq!(els.iter().any(|e| !e.exiting && e.path.ends_with("md/b0/code-0/card") && e.role == "code" && e.label.is_none()), framed);
+            assert_eq!(els.iter().any(|e| !e.exiting && e.key.as_deref() == Some("card")), framed);
+            assert_eq!(els.iter().any(|e| !e.exiting && e.path.ends_with("md/b0/scroll")), !framed && scroll_wide);
+            assert_eq!(els.iter().filter(|e| !e.exiting && e.role == "group" && e.label.as_deref() == Some("rust")).count(), 1);
+            assert_eq!(els.iter().filter(|e| !e.exiting && e.role == "code" && e.label.is_none()).count(), 1);
+            assert!(rt.duplicate_keys().is_empty());
+        }
+    }
 }

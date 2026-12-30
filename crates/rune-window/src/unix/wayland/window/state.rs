@@ -41,9 +41,9 @@ use super::super::icon::ToplevelIcon;
 use super::super::state::WaylandState;
 
 use super::configure::{
-    ActiveTouches, ConfigureOutcome, ConfirmedConfigure, PendingConfigure, XdgDecorationMode,
-    XdgSizeConstraintOp, XdgSizeConstraints, clamp_u32_to_xdg_i32, clamp_xdg_extent,
-    commit_pending_configure, opaque_region_rects, plan_xdg_size_constraint_ops,
+    ActiveTouches, ConfigureOutcome, ConfirmedConfigure, PendingConfigure, XdgSizeConstraintOp,
+    XdgSizeConstraints, clamp_u32_to_xdg_i32, clamp_xdg_extent, commit_pending_configure,
+    opaque_region_rects, plan_xdg_size_constraint_ops, resolve_effective_corner_radius,
     resolve_resize_bounds, resolve_xdg_size_constraints, xdg_window_geometry,
 };
 
@@ -159,6 +159,8 @@ pub(crate) struct WaylandWindowState {
     pub(crate) icon_manager: Option<XdgToplevelIconManagerV1>,
     #[cfg(feature = "wayland-full")]
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) color: super::super::color::WindowColorState,
 
     pub(crate) size: LogicalSize<u32>,
     pub(crate) floating_size: LogicalSize<u32>,
@@ -169,6 +171,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) scale_factor: f64,
     pub(crate) preferred_buffer_scale: Option<i32>,
     pub(crate) has_fractional_scale: bool,
+    pub(crate) has_subcompositor: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) entered_outputs: Vec<WlOutput>,
 
     pub(crate) title: String,
@@ -177,7 +180,8 @@ pub(crate) struct WaylandWindowState {
     pub(crate) resizable: bool,
     pub(crate) enabled_buttons: WindowButtons,
     pub(crate) theme: Option<Theme>,
-    pub(crate) content_corner_radius: f32,
+    pub(crate) content_corner_radius: Option<f32>,
+    pub(crate) input_region: Option<Vec<[i32; 4]>>,
 
     pub(crate) initial_configure_done: bool,
     pub(crate) frame_callback_state: FrameCallbackState,
@@ -342,21 +346,11 @@ impl WaylandWindowState {
     }
 
     pub(crate) fn effective_corner_radius(&self) -> f32 {
-        let floating = self.last_configure.is_none_or(ConfirmedConfigure::is_floating);
-        if !floating {
-            return 0.0;
-        }
-        if self.content_corner_radius > 0.0 {
-            return self.content_corner_radius;
-        }
-        if self.decorate
-            && self
-                .last_configure
-                .is_some_and(|c| c.decoration_mode == XdgDecorationMode::Client)
-        {
-            return 10.0;
-        }
-        0.0
+        resolve_effective_corner_radius(
+            self.content_corner_radius,
+            self.decorate,
+            self.last_configure,
+        )
     }
 
     pub(crate) fn reload_opaque_region(&self) {
@@ -506,6 +500,7 @@ impl WaylandWindowState {
         }
         #[cfg(feature = "wayland-full")]
         {
+            self.color.destroy();
             self.toplevel_icon = None;
         }
         self.xdg_toplevel.destroy();

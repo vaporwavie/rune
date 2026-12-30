@@ -79,6 +79,8 @@ use crate::{App, Env, Waker};
     rt.core_mut().set_preserve_host_focus(preserve_host_focus);
     rt.core_mut().host.set_color_scheme(color_scheme);
     rt.core_mut().host.confirm_leave.seed(confirm_leave);
+    #[cfg(target_arch = "wasm32")]
+    rt.core_mut().set_system_caret_blink(crate::platform::caret_blink::current());
     // Live values wake on their own lane so a value already drawn in the frame that published
     // it does not trigger Wake::App's invalidate and redundant redraw.
     rt.set_live_waker(live_wake);
@@ -120,6 +122,8 @@ use crate::{App, Env, Waker};
         rt.core_mut().set_preserve_host_focus(preserve_host_focus);
         rt.core_mut().host.set_color_scheme(color_scheme);
         rt.core_mut().host.confirm_leave.seed(confirm_leave);
+        #[cfg(target_arch = "wasm32")]
+        rt.core_mut().set_system_caret_blink(crate::platform::caret_blink::current());
         // Live values wake on their own lane so a value already drawn in the frame that published
         // it does not trigger Wake::App's invalidate and redundant redraw.
         rt.set_live_waker(live_wake);
@@ -137,6 +141,21 @@ use crate::{App, Env, Waker};
 /// Returns `(had_updates_or_title, any_changed_or_title)`.
 #[doc(hidden)] pub fn drain_runtime_updates_checked<S: 'static>(
     rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+) -> (bool, bool) {
+    let updates = shared.take_updates();
+    let had_updates = !updates.is_empty();
+    let mut any_changed = false;
+    for update in updates {
+        any_changed |= rt.update_if(update);
+    }
+    let title_changed = shared.menus.sync_app_menu_title(rt.core_mut());
+    (had_updates || title_changed, any_changed || title_changed)
+}
+
+/// Same as [`drain_runtime_updates_checked`] for a [`crate::runtime::shared_state::SplitRuntime`].
+pub(super) fn drain_split_runtime_updates_checked<S: 'static>(
+    rt: &mut crate::runtime::shared_state::SplitRuntime<S>,
     shared: &crate::app::Shared<S>,
 ) -> (bool, bool) {
     let updates = shared.take_updates();

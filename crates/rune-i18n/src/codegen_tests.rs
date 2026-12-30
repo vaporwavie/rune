@@ -267,8 +267,12 @@ fn generate_later_emits_manifest_and_hashed_later_web_paths() {
     assert_eq!(fr_spans_asset, format!("i18n/fr.{expected_spans_hash}.spans"));
 
     let generated_rs = fs::read_to_string(out_dir.join("i18n.rs")).expect("read i18n.rs");
-    let expected_call = format!("::rune_i18n::Messages::later_web({fr_txt_asset:?}, {fr_spans_asset:?})");
-    assert!(generated_rs.contains(&expected_call), "missing later_web in i18n.rs:\n{generated_rs}");
+    let expected_pool = format!("const WEB_ASSET_POOL: &str = concat!(\n    {fr_txt_asset:?},\n    {fr_spans_asset:?},\n);");
+    let expected_offs = format!("0, {}, {},", fr_txt_asset.len(), fr_txt_asset.len() + fr_spans_asset.len());
+    assert!(generated_rs.contains(&expected_pool), "missing WEB_ASSET_POOL in i18n.rs:\n{generated_rs}");
+    assert!(generated_rs.contains(&expected_offs), "missing WEB_ASSET_OFFS in i18n.rs:\n{generated_rs}");
+    assert!(generated_rs.contains("static LATER_MESSAGES: [::rune_i18n::Messages; 1] = [const { ::rune_i18n::Messages::later() }; 1];"));
+    assert!(generated_rs.contains(".with_split_messages(&SOURCE_MESSAGES, &LATER_MESSAGES, WEB_ASSET_POOL, &WEB_ASSET_OFFS);"));
 
     fs::remove_dir_all(&root).expect("cleanup");
 }
@@ -359,8 +363,8 @@ fn generate_with_pseudo_locales_en_xa_and_ar_xb() {
     .expect("always pseudo generate");
 
     let rs = fs::read_to_string(out_dir.join("i18n.rs")).expect("read i18n.rs");
-    assert!(rs.contains(r#"LocaleInfo::new("en-XA", "en-XA", "Pseudo (en-XA)", false)"#));
-    assert!(rs.contains(r#"LocaleInfo::new("ar-XB", "ar-XB", "Pseudo RTL (ar-XB)", true)"#));
+    assert!(rs.contains(r#"LocaleInfo::from_packed(concat!("en-XA", "en-XA", "Pseudo (en-XA)"), 5, 5, false)"#));
+    assert!(rs.contains(r#"LocaleInfo::from_packed(concat!("ar-XB", "ar-XB", "Pseudo RTL (ar-XB)"), 5, 5, true)"#));
 
     let sample_xa = super::pseudo::transform_en_xa("Hello {{name}}");
     assert!(sample_xa.starts_with('[') && sample_xa.ends_with(']'));
@@ -472,6 +476,115 @@ fn codegen_icu_and_pseudo_preserve_quoted_plural_hash_and_u64_selectors() {
         fs::write(layer_dir.join("en.json"), invalid).expect("write invalid en.json");
         assert!(super::generate_with(&src_dir, &out_dir, opts).is_err(), "expected error: {invalid}");
     }
+
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn pseudo_caps_icu_nesting_at_max_depth_and_handles_deep_messages() {
+    let max_depth = crate::icu::MAX_DEPTH;
+
+    // Nesting at exactly MAX_DEPTH remains valid ICU and still transforms its innermost branch.
+    let at_cap = format!(
+        "{}ok{}",
+        "{a, select, other {".repeat(max_depth),
+        "}}".repeat(max_depth)
+    );
+    assert!(crate::validate_icu(&at_cap).is_ok());
+    let at_cap_xa = super::pseudo::transform_en_xa(&at_cap);
+    assert!(crate::validate_icu(&at_cap_xa).is_ok());
+    assert!(at_cap_xa.contains("öķ"), "depth == MAX_DEPTH must still accent: {at_cap_xa}");
+    let at_cap_xb = super::pseudo::transform_ar_xb(&at_cap);
+    assert!(
+        at_cap_xb.contains("\u{202E}ok\u{202C}"),
+        "depth == MAX_DEPTH must still RLO/PDF wrap: {at_cap_xb:?}"
+    );
+
+    // One level past MAX_DEPTH falls back to verbatim copy for the deeper branch body.
+    let over_cap = format!(
+        "{}ok{}",
+        "{a, select, other {".repeat(max_depth + 1),
+        "}}".repeat(max_depth + 1)
+    );
+    assert!(crate::validate_icu(&over_cap).is_err());
+    let over_cap_xa = super::pseudo::transform_en_xa(&over_cap);
+    assert!(
+        over_cap_xa.contains("{ok}"),
+        "depth > MAX_DEPTH must copy verbatim in en-XA: {over_cap_xa}"
+    );
+    assert!(
+        !over_cap_xa.contains("öķ"),
+        "depth > MAX_DEPTH must not accent deeper branch: {over_cap_xa}"
+    );
+    assert_eq!(
+        super::pseudo::transform_ar_xb(&over_cap),
+        over_cap,
+        "depth > MAX_DEPTH must copy verbatim in ar-XB"
+    );
+
+    // Deeply nested select/plural/selectordinal messages must not overflow the stack,
+    // including via `generate_with` when `options.icu` is left at its default (`false`).
+    let deep_select = format!(
+        "{}x{}",
+        "{a,select,other{".repeat(50_000),
+        "}}".repeat(50_000)
+    );
+    let deep_plural = format!(
+        "{}#x{}",
+        "{n,plural,other{".repeat(5_000),
+        "}}".repeat(5_000)
+    );
+    let deep_ordinal = format!(
+        "{}#x{}",
+        "{r,selectordinal,other{".repeat(5_000),
+        "}}".repeat(5_000)
+    );
+
+    let plural_xa = super::pseudo::transform_en_xa(&deep_plural);
+    assert!(plural_xa.starts_with('[') && plural_xa.ends_with(']'));
+    assert!(plural_xa.contains("{#x}"));
+    assert_eq!(super::pseudo::transform_ar_xb(&deep_plural), deep_plural);
+
+    let ordinal_xa = super::pseudo::transform_en_xa(&deep_ordinal);
+    assert!(ordinal_xa.starts_with('[') && ordinal_xa.ends_with(']'));
+    assert!(ordinal_xa.contains("{#x}"));
+    assert_eq!(super::pseudo::transform_ar_xb(&deep_ordinal), deep_ordinal);
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "rune-i18n-codegen-pseudo-depth-{}-{id}",
+        std::process::id()
+    ));
+    let src_dir = root.join("src");
+    let layer_dir = src_dir.join("base");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&layer_dir).expect("create layer dir");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    fs::write(
+        src_dir.join("locales.json"),
+        r#"{"layers":["base"],"locales":[{"id":"en","tag":"en","label":"English"}]}"#,
+    )
+    .expect("write locales.json");
+    fs::write(
+        layer_dir.join("en.json"),
+        format!(r#"{{"k":"{deep_select}"}}"#),
+    )
+    .expect("write en.json");
+
+    super::generate_with(
+        &src_dir,
+        &out_dir,
+        super::Options::new().with_pseudo(super::Pseudo::new().always()),
+    )
+    .expect("deep pseudo codegen must not overflow stack");
+
+    let en_xa_txt = fs::read_to_string(out_dir.join("i18n/en-XA.txt")).expect("read en-XA.txt");
+    assert!(en_xa_txt.starts_with('[') && en_xa_txt.ends_with(']'));
+    assert!(en_xa_txt.contains("{x}"));
+    let ar_xb_txt = fs::read_to_string(out_dir.join("i18n/ar-XB.txt")).expect("read ar-XB.txt");
+    assert_eq!(ar_xb_txt, deep_select);
 
     fs::remove_dir_all(&root).expect("cleanup");
 }

@@ -35,17 +35,21 @@ pub(super) const GST_SEEK_TYPE_SET: c_int = 1;
 pub(super) const GST_MAP_READ: c_int = 1 << 0;
 
 // `GstAppStreamType` (`<gst/app/gstappsrc.h>`).
+pub(super) const GST_APP_STREAM_TYPE_STREAM: c_int = 0;
 pub(super) const GST_APP_STREAM_TYPE_RANDOM_ACCESS: c_int = 2;
 
 // `GstMessageType` bitmasks (`<gst/gstmessage.h>`).
 pub(super) const GST_MESSAGE_EOS: c_int = 1 << 0;
 pub(super) const GST_MESSAGE_ERROR: c_int = 1 << 1;
+pub(super) const GST_MESSAGE_BUFFERING: c_int = 1 << 5;
+pub(super) const GST_MESSAGE_ELEMENT: c_int = 1 << 15;
 pub(super) const GST_MESSAGE_DURATION_CHANGED: c_int = 1 << 18;
 pub(super) const GST_MESSAGE_ASYNC_DONE: c_int = 1 << 21;
 
 // `GstStreamType` (`<gst/gststreams.h>`).
 pub(super) const GST_STREAM_TYPE_AUDIO: c_uint = 1 << 1;
 pub(super) const GST_STREAM_TYPE_VIDEO: c_uint = 1 << 2;
+pub(super) const GST_STREAM_FLAG_SELECT: c_uint = 1 << 1;
 
 // `GstIteratorResult` (`<gst/gstiterator.h>`).
 pub(super) const GST_ITERATOR_DONE: c_int = 0;
@@ -55,7 +59,7 @@ pub(super) const GST_ITERATOR_RESYNC: c_int = 2;
 /// `GstState` values (`<gst/gstelement.h>`).
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GstState {
+pub(crate) enum GstState {
     Null = 1,
     Paused = 3,
     Playing = 4,
@@ -63,7 +67,7 @@ pub(super) enum GstState {
 
 /// `GstStateChangeReturn` values (`<gst/gstelement.h>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GstStateChange {
+pub(crate) enum GstStateChange {
     Failure,
     Success,
     Async,
@@ -232,17 +236,37 @@ pub(super) struct GstVideoMeta {
     pub(super) stride: [c_int; 4],
 }
 
+/// Stable GStreamer 1.0 `GstAppSinkCallbacks` C ABI layout (`<gst/app/gstappsink.h>`).
+///
+/// `propose_allocation` occupies the fifth pointer slot (added in GStreamer 1.24, carved out of
+/// `_gst_reserved[GST_PADDING]`, keeping total size fixed at 7 pointers across GStreamer 1.x).
+#[repr(C)]
+pub(super) struct GstAppSinkCallbacks {
+    pub(super) eos: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    pub(super) new_preroll: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) new_sample: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) new_event: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) propose_allocation:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> c_int>,
+    pub(super) gst_reserved: [*mut c_void; 2],
+}
+
+const _: () = assert!(size_of::<GstAppSinkCallbacks>() == 7 * size_of::<*mut c_void>());
+
 /// Resolved runtime function table across GLib, GObject, GStreamer, `gstapp`, and `gstvideo`.
 #[derive(Clone, Copy)]
-pub(super) struct GstApi {
+pub(crate) struct GstApi {
     // libglib-2.0.so.0
     pub(super) g_free: unsafe extern "C" fn(*mut c_void),
     pub(super) g_error_free: unsafe extern "C" fn(*mut GError),
+    pub(super) g_list_append: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void>,
+    pub(super) g_list_free: Option<unsafe extern "C" fn(*mut c_void)>,
 
     // libgobject-2.0.so.0
     pub(super) g_value_init: unsafe extern "C" fn(*mut GValue, usize) -> *mut GValue,
     pub(super) g_value_unset: unsafe extern "C" fn(*mut GValue),
     pub(super) g_value_set_boolean: unsafe extern "C" fn(*mut GValue, c_int),
+    pub(super) g_value_set_int: unsafe extern "C" fn(*mut GValue, c_int),
     pub(super) g_value_set_double: unsafe extern "C" fn(*mut GValue, f64),
     pub(super) g_value_set_string: unsafe extern "C" fn(*mut GValue, *const c_char),
     pub(super) g_value_set_object: unsafe extern "C" fn(*mut GValue, *mut c_void),
@@ -277,6 +301,14 @@ pub(super) struct GstApi {
     pub(super) gst_structure_get_type: unsafe extern "C" fn() -> usize,
     pub(super) gst_element_factory_make:
         unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void,
+    pub(super) gst_element_factory_find: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    pub(super) gst_element_factory_get_metadata:
+        Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char>,
+    pub(super) gst_element_factory_get_uri_type:
+        Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    pub(super) gst_pipeline_new: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    pub(super) gst_bin_add: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) gst_element_link: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
     pub(super) gst_object_ref: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub(super) gst_object_ref_sink: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub(super) gst_object_unref: unsafe extern "C" fn(*mut c_void),
@@ -305,6 +337,10 @@ pub(super) struct GstApi {
     pub(super) gst_iterator_free: Option<unsafe extern "C" fn(*mut c_void)>,
     pub(super) gst_message_parse_error:
         unsafe extern "C" fn(*mut c_void, *mut *mut GError, *mut *mut c_char),
+    pub(super) gst_message_parse_buffering:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_int)>,
+    pub(super) gst_message_get_structure:
+        Option<unsafe extern "C" fn(*mut c_void) -> *const c_void>,
     pub(super) gst_message_type_get_name: Option<unsafe extern "C" fn(c_int) -> *const c_char>,
     pub(super) gst_message_parse_stream_collection:
         Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_void)>,
@@ -312,6 +348,16 @@ pub(super) struct GstApi {
     pub(super) gst_stream_collection_get_stream:
         Option<unsafe extern "C" fn(*mut c_void, c_uint) -> *mut c_void>,
     pub(super) gst_stream_get_stream_type: Option<unsafe extern "C" fn(*mut c_void) -> c_uint>,
+    pub(super) gst_stream_get_stream_id: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    pub(super) gst_stream_get_stream_flags: Option<unsafe extern "C" fn(*mut c_void) -> c_uint>,
+    pub(super) gst_stream_get_tags: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub(super) gst_stream_get_caps: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub(super) gst_tag_list_get_string:
+        Option<unsafe extern "C" fn(*const c_void, *const c_char, *mut *mut c_char) -> c_int>,
+    pub(super) gst_tag_list_get_uint:
+        Option<unsafe extern "C" fn(*const c_void, *const c_char, *mut c_uint) -> c_int>,
+    pub(super) gst_event_new_select_streams:
+        Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub(super) gst_caps_from_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     pub(super) gst_caps_get_size: unsafe extern "C" fn(*const c_void) -> c_uint,
     pub(super) gst_caps_get_structure: unsafe extern "C" fn(*const c_void, c_uint) -> *const c_void,
@@ -325,6 +371,8 @@ pub(super) struct GstApi {
     pub(super) gst_structure_free: unsafe extern "C" fn(*mut c_void),
     pub(super) gst_structure_get_int:
         unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int) -> c_int,
+    pub(super) gst_structure_get_uint:
+        Option<unsafe extern "C" fn(*const c_void, *const c_char, *mut c_uint) -> c_int>,
     pub(super) gst_structure_get_fraction:
         unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int, *mut c_int) -> c_int,
     pub(super) gst_structure_get_name:
@@ -361,12 +409,31 @@ pub(super) struct GstApi {
     pub(super) gst_event_new_reconfigure: Option<unsafe extern "C" fn() -> *mut c_void>,
     pub(super) gst_pad_push_event:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) gst_pad_link:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) gst_pad_is_linked: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    pub(super) gst_pad_get_current_caps:
+        Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub(super) gst_pad_query_caps:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void>,
+    pub(super) gst_query_parse_allocation:
+        Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut c_int)>,
+    pub(super) gst_query_add_allocation_meta:
+        Option<unsafe extern "C" fn(*mut c_void, usize, *const c_void)>,
 
     // libgstapp-1.0.so.0
     pub(super) gst_app_sink_set_caps: unsafe extern "C" fn(*mut c_void, *const c_void),
     pub(super) gst_app_sink_set_drop: unsafe extern "C" fn(*mut c_void, c_int),
     pub(super) gst_app_sink_set_max_buffers: unsafe extern "C" fn(*mut c_void, c_uint),
     pub(super) gst_app_sink_set_emit_signals: unsafe extern "C" fn(*mut c_void, c_int),
+    pub(super) gst_app_sink_set_callbacks: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *mut GstAppSinkCallbacks,
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+        ),
+    >,
     pub(super) gst_app_sink_try_pull_sample: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
     pub(super) gst_app_sink_try_pull_preroll: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
     pub(super) gst_app_src_set_size: unsafe extern "C" fn(*mut c_void, i64),
@@ -383,9 +450,18 @@ pub(super) struct GstApi {
 }
 
 impl GstApi {
+    /// Whether all optional GStreamer pipeline-graph construction symbols (`gst_pipeline_new`,
+    /// `gst_element_factory_find`, `gst_bin_add`, `gst_element_link`) loaded cleanly.
+    pub(crate) fn supports_pipeline_graph(&self) -> bool {
+        self.gst_pipeline_new.is_some()
+            && self.gst_element_factory_find.is_some()
+            && self.gst_bin_add.is_some()
+            && self.gst_element_link.is_some()
+    }
+
     /// Whether all optional GStreamer dmabuf inspection symbols (`libgstallocators-1.0.so.0`,
     /// `libgstvideo-1.0.so.0`, and buffer/caps feature queries) loaded cleanly.
-    pub(super) fn supports_dmabuf(&self) -> bool {
+    pub(crate) fn supports_dmabuf(&self) -> bool {
         self.gst_is_dmabuf_memory.is_some()
             && self.gst_dmabuf_memory_get_fd.is_some()
             && self.gst_buffer_n_memory.is_some()
@@ -401,7 +477,7 @@ impl GstApi {
 static GST_API: OnceLock<Result<GstApi, String>> = OnceLock::new();
 
 /// Loads and initializes GStreamer once per process via `dlopen`.
-pub(super) fn gst_api() -> Result<GstApi, String> {
+pub(crate) fn gst_api() -> Result<GstApi, String> {
     GST_API.get_or_init(load_and_init_api).clone()
 }
 
@@ -476,10 +552,13 @@ fn load_and_init_api() -> Result<GstApi, String> {
         GstApi {
             g_free: dlsym_fn(glib, c"g_free")?,
             g_error_free: dlsym_fn(glib, c"g_error_free")?,
+            g_list_append: dlsym_opt(glib, c"g_list_append"),
+            g_list_free: dlsym_opt(glib, c"g_list_free"),
 
             g_value_init: dlsym_fn(gobj, c"g_value_init")?,
             g_value_unset: dlsym_fn(gobj, c"g_value_unset")?,
             g_value_set_boolean: dlsym_fn(gobj, c"g_value_set_boolean")?,
+            g_value_set_int: dlsym_fn(gobj, c"g_value_set_int")?,
             g_value_set_double: dlsym_fn(gobj, c"g_value_set_double")?,
             g_value_set_string: dlsym_fn(gobj, c"g_value_set_string")?,
             g_value_set_object: dlsym_fn(gobj, c"g_value_set_object")?,
@@ -501,6 +580,12 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_element_get_type: dlsym_fn(gst, c"gst_element_get_type")?,
             gst_structure_get_type: dlsym_fn(gst, c"gst_structure_get_type")?,
             gst_element_factory_make: dlsym_fn(gst, c"gst_element_factory_make")?,
+            gst_element_factory_find: dlsym_opt(gst, c"gst_element_factory_find"),
+            gst_element_factory_get_metadata: dlsym_opt(gst, c"gst_element_factory_get_metadata"),
+            gst_element_factory_get_uri_type: dlsym_opt(gst, c"gst_element_factory_get_uri_type"),
+            gst_pipeline_new: dlsym_opt(gst, c"gst_pipeline_new"),
+            gst_bin_add: dlsym_opt(gst, c"gst_bin_add"),
+            gst_element_link: dlsym_opt(gst, c"gst_element_link"),
             gst_object_ref: dlsym_opt(gst, c"gst_object_ref"),
             gst_object_ref_sink: dlsym_fn(gst, c"gst_object_ref_sink")?,
             gst_object_unref: dlsym_fn(gst, c"gst_object_unref")?,
@@ -522,11 +607,20 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_iterator_resync: dlsym_opt(gst, c"gst_iterator_resync"),
             gst_iterator_free: dlsym_opt(gst, c"gst_iterator_free"),
             gst_message_parse_error: dlsym_fn(gst, c"gst_message_parse_error")?,
+            gst_message_parse_buffering: dlsym_opt(gst, c"gst_message_parse_buffering"),
+            gst_message_get_structure: dlsym_opt(gst, c"gst_message_get_structure"),
             gst_message_type_get_name: dlsym_opt(gst, c"gst_message_type_get_name"),
             gst_message_parse_stream_collection: dlsym_opt(gst, c"gst_message_parse_stream_collection"),
             gst_stream_collection_get_size: dlsym_opt(gst, c"gst_stream_collection_get_size"),
             gst_stream_collection_get_stream: dlsym_opt(gst, c"gst_stream_collection_get_stream"),
             gst_stream_get_stream_type: dlsym_opt(gst, c"gst_stream_get_stream_type"),
+            gst_stream_get_stream_id: dlsym_opt(gst, c"gst_stream_get_stream_id"),
+            gst_stream_get_stream_flags: dlsym_opt(gst, c"gst_stream_get_stream_flags"),
+            gst_stream_get_tags: dlsym_opt(gst, c"gst_stream_get_tags"),
+            gst_stream_get_caps: dlsym_opt(gst, c"gst_stream_get_caps"),
+            gst_tag_list_get_string: dlsym_opt(gst, c"gst_tag_list_get_string"),
+            gst_tag_list_get_uint: dlsym_opt(gst, c"gst_tag_list_get_uint"),
+            gst_event_new_select_streams: dlsym_opt(gst, c"gst_event_new_select_streams"),
             gst_caps_from_string: dlsym_fn(gst, c"gst_caps_from_string")?,
             gst_caps_get_size: dlsym_fn(gst, c"gst_caps_get_size")?,
             gst_caps_get_structure: dlsym_fn(gst, c"gst_caps_get_structure")?,
@@ -536,6 +630,7 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_structure_set_value: dlsym_fn(gst, c"gst_structure_set_value")?,
             gst_structure_free: dlsym_fn(gst, c"gst_structure_free")?,
             gst_structure_get_int: dlsym_fn(gst, c"gst_structure_get_int")?,
+            gst_structure_get_uint: dlsym_opt(gst, c"gst_structure_get_uint"),
             gst_structure_get_fraction: dlsym_fn(gst, c"gst_structure_get_fraction")?,
             gst_structure_get_name: dlsym_opt(gst, c"gst_structure_get_name"),
             gst_structure_get_string: dlsym_fn(gst, c"gst_structure_get_string")?,
@@ -554,11 +649,18 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_element_get_static_pad: dlsym_opt(gst, c"gst_element_get_static_pad"),
             gst_event_new_reconfigure: dlsym_opt(gst, c"gst_event_new_reconfigure"),
             gst_pad_push_event: dlsym_opt(gst, c"gst_pad_push_event"),
+            gst_pad_link: dlsym_opt(gst, c"gst_pad_link"),
+            gst_pad_is_linked: dlsym_opt(gst, c"gst_pad_is_linked"),
+            gst_pad_get_current_caps: dlsym_opt(gst, c"gst_pad_get_current_caps"),
+            gst_pad_query_caps: dlsym_opt(gst, c"gst_pad_query_caps"),
+            gst_query_parse_allocation: dlsym_opt(gst, c"gst_query_parse_allocation"),
+            gst_query_add_allocation_meta: dlsym_opt(gst, c"gst_query_add_allocation_meta"),
 
             gst_app_sink_set_caps: dlsym_fn(gstapp, c"gst_app_sink_set_caps")?,
             gst_app_sink_set_drop: dlsym_fn(gstapp, c"gst_app_sink_set_drop")?,
             gst_app_sink_set_max_buffers: dlsym_fn(gstapp, c"gst_app_sink_set_max_buffers")?,
             gst_app_sink_set_emit_signals: dlsym_fn(gstapp, c"gst_app_sink_set_emit_signals")?,
+            gst_app_sink_set_callbacks: dlsym_opt(gstapp, c"gst_app_sink_set_callbacks"),
             gst_app_sink_try_pull_sample: dlsym_fn(gstapp, c"gst_app_sink_try_pull_sample")?,
             gst_app_sink_try_pull_preroll: dlsym_fn(gstapp, c"gst_app_sink_try_pull_preroll")?,
             gst_app_src_set_size: dlsym_fn(gstapp, c"gst_app_src_set_size")?,

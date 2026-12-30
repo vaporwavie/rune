@@ -181,13 +181,17 @@ use super::resolve_stepper_capture_plan;
     let _encode = StageGuard::enter(FrameStage::Encode);
     let clear = rt_core.clear_color_for([wp as f32, hp as f32]);
     renderer.set_fade_stops(rt_core.fade_stops());
+    renderer.set_dither(rt_core.dither());
     renderer.set_element_shaders(rt_core.element_shaders());
     renderer.set_layer_masks(rt_core.layer_masks());
     renderer.set_layer_motion_blurs(rt_core.layer_motion_blurs());
     renderer.set_layer_drop_shadows(rt_core.layer_drop_shadows());
+    renderer.set_layer_render_effects(rt_core.layer_render_effects());
     renderer.set_presence_blur_cohort(rt_core.presence_blur_cohort());
     renderer.set_backdrop_filters(rt_core.backdrop_filters());
+    renderer.set_backdrop_blur_batching(rt_core.backdrop_blur_batching());
     renderer.set_effect_backdrops(rt_core.effect_backdrops());
+    renderer.set_spatial_nodes(rt_core.spatial_nodes());
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt_core.text.atlas, &rt_core.instances, (wp, hp));
     #[cfg(not(target_arch = "wasm32"))]
     let timestamps = gpu_timer.map(GpuTimer::pass_writes);
@@ -285,6 +289,7 @@ use super::resolve_stepper_capture_plan;
     #[doc(hidden)] pub time_s: f64,
     #[doc(hidden)] pub encode_start: crate::time::Instant,
     #[doc(hidden)] pub upload_ms: f64,
+    #[doc(hidden)] pub merge_sampled_surfaces: bool,
 }
 
 #[doc(hidden)] pub struct SubmitOut {
@@ -321,7 +326,10 @@ use super::resolve_stepper_capture_plan;
     mut args: SubmitArgs,
 ) -> Result<SubmitOut, SubmitErr> {
     #[cfg(not(target_arch = "wasm32"))]
-    if recorded_gpu_timestamps && let Some(timer) = gpu_timer.as_ref() {
+    if recorded_gpu_timestamps
+        && let Some(timer) = gpu_timer.as_ref()
+        && !timer.needs_deferred_resolve()
+    {
         timer.resolve_into(&mut args.encoder);
     }
 
@@ -344,7 +352,11 @@ use super::resolve_stepper_capture_plan;
     }
     let submit_ms = sanitize_ms(submit_start.elapsed().as_secs_f64() * 1000.0);
     let encode_ms = sanitize_ms(args.upload_ms + args.encode_start.elapsed().as_secs_f64() * 1000.0);
-    let encoded_stamp = reports.stamp();
+    let encoded_stamp = if args.merge_sampled_surfaces {
+        crate::frame::encoded::stamp_encoded_merged(reports, renderer)
+    } else {
+        crate::frame::encoded::stamp_encoded(reports, renderer)
+    };
 
     let gpu_sink_err = if let Some(gf) = args.acquired
         && let Some(driver) = gpu_sink.as_mut()
@@ -374,7 +386,7 @@ use super::resolve_stepper_capture_plan;
 
     #[cfg(not(target_arch = "wasm32"))]
     let gpu_ms = if recorded_gpu_timestamps {
-        gpu_timer.and_then(|timer| timer.read_ms(&gpu.device))
+        gpu_timer.and_then(|timer| timer.resolve_and_read_ms(&gpu.device, &gpu.queue))
     } else {
         None
     };

@@ -40,10 +40,12 @@ impl OverlayCore {
             }
         }
         shared.init_pointer_edge(pointer_edge);
+        shared.init_pointer_insets(options.pointer_insets);
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);
-        crate::platform::accent::watch();
-        rt.set_system_accent(crate::system_accent());
+        let accent_dark = crate::platform::accent::initial_dark(None);
+        crate::platform::accent::watch_for(accent_dark);
+        rt.set_system_accent(crate::platform::accent::current_for(accent_dark));
         crate::platform::scroll_bars::watch();
         rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current());
         rt.wall_start = Some(crate::time::now());
@@ -60,6 +62,7 @@ impl OverlayCore {
             animate_reveal,
             options,
             pointer_edge,
+            last_reported_placement: None,
             canvas_size: at.size,
             name,
             at,
@@ -82,6 +85,8 @@ impl OverlayCore {
             surface: Default::default(),
             release: Release::new(release_after),
             cursor: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            drop_target: Default::default(),
             #[cfg(target_os = "macos")]
             panel: None,
             #[cfg(target_os = "windows")]
@@ -96,6 +101,16 @@ impl OverlayCore {
                 not(any(target_os = "macos", target_os = "ios", target_os = "android"))
             ))]
             wayland_globals: None,
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            owned_display: None,
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
+            layer_drop_sync: None,
             mods: Default::default(),
             control_click: false,
             ime: Default::default(),
@@ -119,6 +134,7 @@ impl OverlayCore {
             backoff: Default::default(),
             hidden_pace: Default::default(),
             app_woken: None,
+            a11y_woken: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_wake: None,
             #[cfg(target_os = "windows")]
@@ -156,8 +172,10 @@ impl OverlayCore {
             #[cfg(target_os = "windows")]
             cpu: None,
             last_work_area: None,
+            pending_scale: None,
             pending_layer: layer_configure::PendingLayer::default(),
             wayland_resize: sizing::WaylandResize::Ready,
+            staged_layer_deadline: None,
             sizing: sizing::SizingConfig::default(),
             wayland_layer: wayland_layer::WaylandLayerConfig::default(),
             key_hold: keys::KeyHold::default(),
@@ -180,6 +198,10 @@ impl OverlayCore {
             test_present_mode: None,
             #[cfg(any(test, feature = "test-hooks"))]
             test_layer_can_present: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_layer_staged: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_layer_staged_scale_only: false,
             #[cfg(any(test, feature = "test-hooks"))]
             test_window_backing: false,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -247,7 +269,25 @@ impl OverlayCore {
         app: &mut dyn OverlayApp,
         button: crate::PointerButton,
     ) {
-        if !app.notify_outside_press(button) {
+        self.deliver_outside_press_detail(
+            app,
+            crate::OutsidePress { button, position: (0.0, 0.0), display: None },
+        );
+    }
+
+    #[cfg_attr(
+        not(any(
+            test, feature = "test-hooks",
+            all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))
+        )),
+        allow(dead_code)
+    )]
+    #[doc(hidden)] pub fn deliver_outside_press_detail(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        press: crate::OutsidePress,
+    ) {
+        if !app.notify_outside_press_detail(press) {
             return;
         }
         let close = matches!(
@@ -265,5 +305,51 @@ impl OverlayCore {
         }
         self.dirty = true;
         self.release_frame_hold();
+    }
+
+    /// Delivers [`OverlaySpec::on_placement`] when `(origin, size)` changed, skipping plain
+    /// same-size `FollowPointer` pointer moves so they remain zero-rebuild.
+    #[doc(hidden)] pub fn report_placement(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        origin: (f32, f32),
+        size: (f32, f32),
+        pointer: Option<(f32, f32)>,
+    ) {
+        if !app.has_on_placement() {
+            return;
+        }
+        let key = (origin, size);
+        if let Some((_, prev_size)) = self.last_reported_placement {
+            if self.last_reported_placement == Some(key) {
+                return;
+            }
+            if matches!(self.options.placement, Some(crate::OverlayPlacement::FollowPointer { .. }))
+                && prev_size == size
+            {
+                self.last_reported_placement = Some(key);
+                return;
+            }
+        }
+        self.last_reported_placement = Some(key);
+        let ptr = if self.options.placement.is_some_and(|p| p.pointer_offset().is_some()) {
+            pointer.filter(|(x, y)| x.is_finite() && y.is_finite())
+        } else {
+            None
+        };
+        if app.notify_placement(crate::ResolvedPlacement { origin, size, pointer: ptr }) {
+            self.dirty = true;
+        }
+    }
+
+    /// Flushes any pending resolved placement notification before stepping a visible frame.
+    #[doc(hidden)] pub fn flush_placement(&mut self, app: &mut dyn OverlayApp) {
+        if !app.has_on_placement() || !self.presence.shown() {
+            return;
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        if let Some((origin, ptr)) = self.active_layer().and_then(|l| l.resolved_placement()) {
+            self.report_placement(app, origin, self.at.size, ptr);
+        }
     }
 }

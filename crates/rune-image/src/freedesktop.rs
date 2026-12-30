@@ -40,6 +40,10 @@ pub(crate) struct ThemedIconRequest {
 ///   freedesktop icon themes are not installed).
 /// - Returns `Err(ImageError)` when `px` is outside `1..=1024`, `scale` is `0`, or a matched
 ///   icon file fails to read or decode.
+/// - SVG `<text>` elements require the opt-in `svg-text` feature and fonts registered via
+///   [`ImageCache::set_default_svg_fonts`] (or `AppSpec::fonts`). Host OS fonts are never
+///   scanned, so without them `<text>` is omitted and text-only SVG icons (such as
+///   `mini.xterm.svg`) return `Ok` with fully transparent pixels.
 ///
 /// # Example
 /// ```
@@ -75,6 +79,9 @@ impl ImageCache {
     /// `Inherits` breadth-first ending at `hicolor`, then `pixmaps`) across all theme contexts
     /// (`apps/`, `mimetypes/`, `places/`, etc.), rasterizing PNG and SVG icons off the UI thread
     /// on the cache's decoder workers. Handles are shared by `(names, theme, size_pt, scale)`.
+    /// SVG `<text>` elements require the opt-in `svg-text` feature and fonts registered via
+    /// [`ImageCache::set_default_svg_fonts`] (or `AppSpec::fonts`); host OS fonts are never
+    /// scanned, so without them `<text>` is omitted and text-only SVG icons render transparent.
     ///
     /// When no matching icon exists (including on non-Linux platforms), the returned [`Image`]
     /// settles with [`Image::is_not_found`] returning `true` and [`Image::error`] returning
@@ -93,8 +100,9 @@ impl ImageCache {
     /// ```
     pub fn themed_icon(&self, names: &[&str], theme: Option<&str>, size_pt: f32, scale: f32) -> Image {
         let (nominal_px, scale_int, raster_px) = themed_icon_dims(size_pt, scale);
-        let id = themed_icon_id(names, theme, nominal_px, scale_int, raster_px);
-        self.request(id, Input::ThemedIcon(Box::new(ThemedIconRequest {
+        let svg_fonts = crate::cache::SvgFontSnapshot::capture();
+        let id = themed_icon_id(names, theme, nominal_px, scale_int, raster_px, &svg_fonts);
+        self.request(id, svg_fonts, Input::ThemedIcon(Box::new(ThemedIconRequest {
             names: names.iter().map(|s| (*s).to_owned()).collect(),
             theme: theme.map(str::to_owned),
             nominal_px, scale: scale_int, raster_px,
@@ -109,11 +117,12 @@ impl ImageCache {
         &self, names: &[&str], theme: Option<&str>, size_pt: f32, scale: f32, data_dirs: Vec<std::path::PathBuf>,
     ) -> Image {
         let (nominal_px, scale_int, raster_px) = themed_icon_dims(size_pt, scale);
+        let svg_fonts = crate::cache::SvgFontSnapshot::capture();
         let mut hash = rune_core::blake3::Hasher::new();
-        hash.update(&themed_icon_id(names, theme, nominal_px, scale_int, raster_px));
+        hash.update(&themed_icon_id(names, theme, nominal_px, scale_int, raster_px, &svg_fonts));
         hash.update(b"\0dirs\0");
         for dir in &data_dirs { hash.update(dir.as_os_str().as_encoded_bytes()); hash.update(&[0]); }
-        self.request(*hash.finalize().as_bytes(), Input::ThemedIcon(Box::new(ThemedIconRequest {
+        self.request(*hash.finalize().as_bytes(), svg_fonts, Input::ThemedIcon(Box::new(ThemedIconRequest {
             names: names.iter().map(|s| (*s).to_owned()).collect(),
             theme: theme.map(str::to_owned),
             nominal_px, scale: scale_int, raster_px, data_dirs: Some(data_dirs),
@@ -121,20 +130,23 @@ impl ImageCache {
     }
 }
 
-pub(crate) fn decode_themed_request(req: ThemedIconRequest) -> Result<super::Decoded, super::DecodeFailure> {
+pub(crate) fn decode_themed_request(
+    req: ThemedIconRequest,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
+) -> Result<super::Decoded, super::DecodeFailure> {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     if let Some(dirs) = req.data_dirs {
-        return decode_themed_icon_in(&req.names, req.theme.as_deref(), req.nominal_px, req.scale, req.raster_px, &dirs, None);
+        return decode_themed_icon_in(&req.names, req.theme.as_deref(), req.nominal_px, req.scale, req.raster_px, &dirs, None, svg_fonts);
     }
     #[cfg(target_os = "linux")]
     {
         let dirs = data_dirs();
         let home = home_dir();
-        decode_themed_icon_in(&req.names, req.theme.as_deref(), req.nominal_px, req.scale, req.raster_px, &dirs, home.as_deref())
+        decode_themed_icon_in(&req.names, req.theme.as_deref(), req.nominal_px, req.scale, req.raster_px, &dirs, home.as_deref(), svg_fonts)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = req;
+        let _ = (req, svg_fonts);
         Err(super::DecodeFailure::not_found("themed icons are only supported on Linux"))
     }
 }
@@ -147,7 +159,10 @@ pub(crate) fn themed_icon_dims(size_pt: f32, scale: f32) -> (u32, u32, u32) {
     (nominal_px, scale_int, icon_pixels(size_pt, scale))
 }
 
-fn themed_icon_id(names: &[&str], theme: Option<&str>, nominal_px: u32, scale_int: u32, raster_px: u32) -> super::ImageId {
+fn themed_icon_id(
+    names: &[&str], theme: Option<&str>, nominal_px: u32, scale_int: u32, raster_px: u32,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
+) -> super::ImageId {
     let mut hash = rune_core::blake3::Hasher::new();
     hash.update(b"rune-themed-icon\0");
     hash.update(&(names.len() as u64).to_le_bytes());
@@ -159,6 +174,7 @@ fn themed_icon_id(names: &[&str], theme: Option<&str>, nominal_px: u32, scale_in
     hash.update(&nominal_px.to_le_bytes());
     hash.update(&scale_int.to_le_bytes());
     hash.update(&raster_px.to_le_bytes());
+    svg_fonts.mix_hash(&mut hash);
     *hash.finalize().as_bytes()
 }
 

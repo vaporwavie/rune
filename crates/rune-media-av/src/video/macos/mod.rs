@@ -2,6 +2,8 @@
 //! posters and headless frames, and a bare AVPlayer for audio.
 
 mod asset;
+mod audio_tracks;
+mod compose;
 mod park;
 #[cfg(target_os = "macos")]
 mod pip;
@@ -70,7 +72,9 @@ use super::turn::{self, Turn};
 use super::{Control, Kind, Shared, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::{NativeSurface, Orient};
-use rune_objc::av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
+use rune_objc::av_foundation::{
+    AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput, AVPlayerLooper, AVQueuePlayer,
+};
 use rune_objc::core_media::CMTime;
 use rune_objc::{AnyObject, Retained};
 use port::Av;
@@ -133,6 +137,9 @@ pub(super) struct Player {
     pub(super) objects: Option<Objects>,
     /// Video: how its buffers turn upright (they ignore the track's `preferredTransform`).
     pub(super) orient: Orient,
+    /// Video: non-empty presentation time ranges `[start, end)` of the first video track, used to
+    /// detect audio-only gaps while the surface has not shown a picture yet.
+    pub(super) picture_ranges: Vec<(f64, f64)>,
     /// Exact `CMTime` of the last picture delivered by `AVPlayerItemVideoOutput`, preserved
     /// without an `f64` round-trip so snapping to the frame start cannot round into a neighbour.
     pub(super) shown_cm: Option<CMTime>,
@@ -162,18 +169,52 @@ pub(super) struct Player {
     pub(super) last_raw_item_time: Option<f64>,
     /// Tracks silent local-video stalls where `currentTime()` stays frozen past startup.
     pub(super) stalls: playback::StallTracker,
+    /// Latest `looping` intent synced from `Control` once the item is ready.
+    pub(super) want_looping: bool,
+    /// Set when `AVPlayerLooper` is ineligible or failed, falling back to seek-to-zero restarts.
+    pub(super) looper_failed: bool,
+    /// Latched when `AVPlayerLooper` advances across a loop seam; drained by `Port::take_loop_wrap`.
+    pub(super) loop_wrapped: bool,
+    /// Whether audio tracks have been read from the ready `AVPlayerItem`.
+    pub(super) audio_tracks_read: bool,
+    /// Last `AudioTrackState::request_gen` applied to this player.
+    pub(super) applied_audio_track_gen: u64,
 }
+
+/// Active (or draining-after-disable) `AVPlayerLooper` and its per-replica video outputs.
+pub(super) struct LooperState {
+    pub(super) looper: Retained<AVPlayerLooper>,
+    /// One `AVPlayerItemVideoOutput` per replica in `looper.loopingPlayerItems` (empty for audio).
+    pub(super) outputs: Vec<(Retained<AVPlayerItem>, Retained<AVPlayerItemVideoOutput>)>,
+    /// Last observed (or item-transition-projected) `AVPlayerLooper.loopCount`.
+    pub(super) loop_count: isize,
+    /// Raw pointer address of the last observed `currentItem` replica (`0` before first read).
+    pub(super) active_item: usize,
+    /// `false` once `disableLooping` has been called; kept alive until teardown or replacement so
+    /// the in-flight replica finishes cleanly instead of being evicted on `dealloc`.
+    pub(super) active: bool,
+}
+
 pub(super) struct Objects {
+    /// Same underlying `AVQueuePlayer` instance as `queue`, typed as `AVPlayer` for shared callers.
     pub(super) player: Retained<AVPlayer>,
+    pub(super) queue: Retained<AVQueuePlayer>,
     pub(super) item: Retained<AVPlayerItem>,
     /// None for audio.
     pub(super) output: Option<Retained<AVPlayerItemVideoOutput>>,
+    /// Whether attached video outputs request `32BGRA` to preserve a track's alpha channel.
+    pub(super) has_alpha: bool,
+    /// Gapless native looper when `set_looping(true)` is active (or draining after disable).
+    pub(super) looper: Option<LooperState>,
     /// `NSNotificationCenter` token for `AVPlayerItemDidPlayToEndTimeNotification`, removed on drop.
     pub(super) end_observer: Option<Retained<AnyObject>>,
     /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
     pub(super) ended: Arc<AtomicBool>,
     /// Keeps an in-memory stream's loader delegate alive while the item can still load.
-    pub(super) _stream: Option<stream::StreamHandle>,
+    pub(super) _stream: Vec<stream::StreamHandle>,
+    /// Shared refcounted iOS `AVAudioSessionCategoryPlayback` lease held by `Player::audio`.
+    #[cfg(target_os = "ios")]
+    pub(super) _ios_session: Option<crate::audio::ios::IosSessionLease>,
     pip: Option<pip::PipController>,
 }
 
@@ -182,6 +223,7 @@ impl Player {
         Self {
             objects: Some(objects),
             orient: Orient::UP,
+            picture_ranges: Vec::new(),
             shown_cm: None,
             suppress_cm: None,
             is_local,
@@ -194,6 +236,11 @@ impl Player {
             shown_since_seek: None,
             last_raw_item_time: None,
             stalls: playback::StallTracker::default(),
+            want_looping: false,
+            looper_failed: false,
+            loop_wrapped: false,
+            audio_tracks_read: false,
+            applied_audio_track_gen: 0,
         }
     }
 }
@@ -202,6 +249,9 @@ impl Drop for Player {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         let Some(objects) = self.objects.take() else { return };
+        for stream in &objects._stream {
+            stream.cancel();
+        }
         if MainThreadMarker::new().is_some() {
             port::release_objects(objects);
             return;
@@ -223,10 +273,20 @@ impl Drop for Player {
 static AUDIO: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 /// Some audio clip wants ticking. Written on the main thread.
 static AUDIO_BUSY: AtomicBool = AtomicBool::new(false);
-/// The tick thread is running.
+/// A delayed main-queue audio tick is currently scheduled or running.
 static TICKING: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn created(shared: &Arc<Shared>) {
+    if let Some(audio) = &shared.audio {
+        if let Some(e) = compose::validate_paired(&shared.source, &audio.source) {
+            lock(&shared.ctl).fail(e);
+        }
+        return;
+    }
+    if shared.source.is_live() && !shared.source.is_live_segments() {
+        lock(&shared.ctl).fail(stream::LIVE_UNSUPPORTED_ERROR.to_owned());
+        return;
+    }
     if let Some(e) = asset::unsupported_format(&shared.source, shared.kind) {
         lock(&shared.ctl).fail(e);
         return;
@@ -333,7 +393,9 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         if !c.playing() {
             native.pending_recreates = 0;
         }
-        turn::reconcile(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), now);
+        let mut av = Av::new(shared, &mut native, Some(mtm), None);
+        turn::reconcile(&mut c, &mut av, now);
+        turn::sync_buffering(&mut c, &av);
         let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
         (c.playing(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now))
     };
@@ -345,6 +407,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     } else if playing {
         park::unpark(shared);
     }
+    shared.settle(true);
 }
 
 /// Main thread: completes an asynchronous `AVPlayer` seek, retrying cancelled or drifted exact
@@ -419,6 +482,14 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
         return false;
     }
     lock(&shared.ctl).is_seeking()
+}
+
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    if !playback_enabled() {
+        return false;
+    }
+    let c = lock(&shared.ctl);
+    c.playing() && !c.failed() && !c.ended() && c.buffering
 }
 
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
@@ -497,9 +568,25 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     finish(shared, native, c, turn, asked, now)
 }
 
-/// The display link draws a playing clip every refresh.
-pub(super) fn due(_: &Shared) -> Option<Instant> {
-    None
+/// The display link draws a playing clip every refresh. A paused video waiting on an in-flight
+/// seek (or an empty non-local playback buffer) backs off to [`playback::PAUSED_SEEK_POLL`];
+/// `seek_done` wakes its windows immediately once AVFoundation finishes the seek.
+pub(super) fn due(shared: &Shared) -> Option<Instant> {
+    let (playing, failed, waiting_seek) = {
+        let c = lock(&shared.ctl);
+        (c.playing(), c.failed(), c.is_seeking_stage())
+    };
+    if playing || failed || !waiting_seek {
+        return None;
+    }
+    let native = shared.native.try_lock().ok()?;
+    let p = native.player.as_ref()?;
+    let has_pending = p.pending_seek.is_some();
+    let empty = !p.is_local
+        && !has_pending
+        && MainThreadMarker::new().is_some()
+        && p.objects.as_ref().is_some_and(port::buffer_empty);
+    playback::paused_seek_due(p.is_local, has_pending, empty, rune_core::time::now())
 }
 
 /// Poster requests and parking, shared by video pulls and audio drives. Returns whether the
@@ -526,8 +613,20 @@ fn finish(
         Turn::Finished => {
             let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
             let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now));
+            let need_chapters = c.opened() && !c.chapters_loaded && !c.failed();
+            let need_streams = c.opened() && !c.video_streams_loaded && !c.failed();
+            let poster_req = asked.map(|(at, attempt)| (at, attempt, native.posters.clone(), native.decoded.clone()));
             drop(c);
             drop(native);
+            if need_chapters {
+                super::chapters::spawn_if_needed(shared);
+            }
+            if need_streams {
+                super::stream_info::spawn_if_needed(shared);
+            }
+            if let Some((at, attempt, posters, decoded)) = poster_req {
+                request_poster(shared, &posters, &decoded, at, attempt);
+            }
             if should_park { park::park(shared) } else { park::unpark(shared) }
             active
         }
@@ -557,41 +656,86 @@ fn step_audio(shared: &Arc<Shared>) -> bool {
     finish(shared, native, c, turn, asked, now)
 }
 
-/// Main thread: drive every audio clip that might be playing.
-fn tick() {
-    let mut busy = false;
-    for clip in &live_audio_clips() {
-        busy |= step_audio(clip);
-        clip.settle(true);
-    }
-    AUDIO_BUSY.store(busy, Ordering::SeqCst);
+const DISPATCH_TIME_NOW: u64 = 0;
+
+#[allow(unsafe_code)]
+#[link(name = "System", kind = "dylib")]
+// SAFETY: `_dispatch_main_q`, `dispatch_time`, and `dispatch_after_f` are public libdispatch C
+// ABI symbols exported by Darwin `libSystem` on macOS and iOS.
+unsafe extern "C" {
+    static _dispatch_main_q: std::ffi::c_void;
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_after_f(
+        when: u64,
+        queue: *const std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
 }
 
-/// A thread that posts `tick` to the main queue every `AUDIO_TICK` while audio is busy.
-fn start_ticking() {
+/// Main thread: drive every audio clip that might be playing.
+fn tick() {
+    // Clear before snapshotting so a `drive()` invoked re-entrantly (for example from a `settle`
+    // waker starting a newly created clip) sets `AUDIO_BUSY` back to `true` and is not overwritten
+    // by a stale `false`.
+    AUDIO_BUSY.store(false, Ordering::SeqCst);
+    let mut any_busy = false;
+    for clip in &live_audio_clips() {
+        // Isolate each clip so a panicking waker in `settle` (or `step_audio`) cannot skip
+        // remaining clips or prevent `AUDIO_BUSY` from being republished.
+        let Ok(still_busy) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step_audio(clip)))
+        else {
+            any_busy = true;
+            continue;
+        };
+        let settled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clip.settle(true))).is_ok();
+        any_busy |= still_busy || !settled;
+    }
+    if any_busy {
+        AUDIO_BUSY.store(true, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn tick_trampoline(_: *mut std::ffi::c_void) {
+    // Catch panics before returning across `extern "C"` into libdispatch (which would abort), and
+    // avoid `eprintln!` here because stderr writes can panic on a closed pipe.
+    std::panic::catch_unwind(tick).ok();
     // SeqCst throughout: each side stores one flag, then loads the other.
-    if TICKING.swap(true, Ordering::SeqCst) {
+    if AUDIO_BUSY.load(Ordering::SeqCst) {
+        schedule_tick();
         return;
     }
-    if std::thread::Builder::new()
-        .name("rune-audio-tick".into())
-        .spawn(|| {
-            loop {
-                std::thread::sleep(AUDIO_TICK);
-                if !AUDIO_BUSY.load(Ordering::SeqCst) {
-                    TICKING.store(false, Ordering::SeqCst);
-                    // Something started between the check and the store: keep going if no
-                    // other ticker took over.
-                    if !AUDIO_BUSY.load(Ordering::SeqCst) || TICKING.swap(true, Ordering::SeqCst) {
-                        return;
-                    }
-                }
-                on_main(tick);
-            }
-        })
-        .is_err()
-    {
-        TICKING.store(false, Ordering::SeqCst);
+    TICKING.store(false, Ordering::SeqCst);
+    // Something started between the check and the store: re-arm if no other caller took over.
+    if AUDIO_BUSY.load(Ordering::SeqCst) && !TICKING.swap(true, Ordering::SeqCst) {
+        schedule_tick();
+    }
+}
+
+#[allow(unsafe_code)]
+fn schedule_tick() {
+    let delta = i64::try_from(AUDIO_TICK.as_nanos()).unwrap_or(i64::MAX);
+    // SAFETY: `dispatch_time` accepts `DISPATCH_TIME_NOW` and any signed nanosecond delta;
+    // `_dispatch_main_q` is libdispatch's process-lifetime main queue; `tick_trampoline` ignores
+    // its null context pointer and catches panics before returning across the C ABI.
+    unsafe {
+        let when = dispatch_time(DISPATCH_TIME_NOW, delta);
+        dispatch_after_f(
+            when,
+            &raw const _dispatch_main_q,
+            std::ptr::null_mut(),
+            tick_trampoline,
+        );
+    }
+}
+
+/// Arms `tick` on the main dispatch queue after `AUDIO_TICK` if no tick is already scheduled.
+fn start_ticking() {
+    // SeqCst throughout: each side stores one flag, then loads the other.
+    if !TICKING.swap(true, Ordering::SeqCst) {
+        schedule_tick();
     }
 }
 

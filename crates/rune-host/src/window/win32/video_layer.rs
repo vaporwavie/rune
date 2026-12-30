@@ -268,6 +268,7 @@ impl VideoLayers {
                 && !status.refused
                 && !isolated
                 && !duplicate
+                && !entry.video.has_active_grade()
                 && d.opacity > 0.0
                 && d.filter == crate::ImageFilter::Linear;
             wanted |= layerable && still && env.enabled;
@@ -364,6 +365,12 @@ impl VideoLayers {
         out.again |= self.pending_alpha.is_some();
     }
 
+    /// Whether any entry is ready to retire its DirectComposition visual inside [`Self::drawn`].
+    #[inline]
+    #[doc(hidden)] pub fn has_retiring_visual(&self) -> bool {
+        self.entries.iter().any(|e| e.phase == Phase::Drawn && e.visual.is_some())
+    }
+
     /// After a frame was drawn: which clips it drew inside an isolated layer, and retiring any
     /// DirectComposition visual whose clip has returned to `Phase::Drawn` now that the
     /// non-punched UI frame has presented over it.
@@ -445,7 +452,7 @@ impl VideoLayers {
             || self.entries.iter().any(|e| match e.phase {
                 Phase::Drawn => false,
                 Phase::Placing { .. } => true,
-                Phase::Layered { size, .. } => e.isolated || !showing(&e.video, size),
+                Phase::Layered { size, .. } => e.isolated || e.video.has_active_grade() || !showing(&e.video, size),
             })
     }
 

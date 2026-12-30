@@ -151,12 +151,27 @@ pub use content::ContentSizing;
     pointer: Option<(f32, f32)>,
     policy: crate::PointerEdgePolicy,
 ) -> [f32; 4] {
+    local_rect_for_pointer_with_policy_and_insets(at, placement, area, sizing, pointer, policy, [0.0; 4])
+}
+
+/// Like [`local_rect_for_pointer_with_policy`], applying CSS-order `[top, right, bottom, left]`
+/// `insets` to pointer-anchored clamping and flipping.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub fn local_rect_for_pointer_with_policy_and_insets(
+    at: crate::overlay::Placement,
+    placement: Option<OverlayPlacement>,
+    area: (f32, f32),
+    sizing: ContentSizing,
+    pointer: Option<(f32, f32)>,
+    policy: crate::PointerEdgePolicy,
+    insets: [f32; 4],
+) -> [f32; 4] {
     if let Some(OverlayPlacement::Rect { x, y, width, height }) = placement {
         let w = sanitize_dim(if sizing.fits_width() { at.size.0 } else { width });
         let h = sanitize_dim(if sizing.fits_height() { at.size.1 } else { height });
         return [sanitize_coord(x), sanitize_coord(y), w, h];
     }
-    crate::overlay::options::local_rect_with_pointer_policy(at, placement, area, pointer, policy)
+    crate::overlay::options::local_rect_with_pointer_policy_and_insets(at, placement, area, pointer, policy, insets)
 }
 
 /// Like `overlay::options::local_rect_with_pointer`, preserving `(x, y)` on
@@ -341,6 +356,31 @@ impl WaylandResize {
         live_config_px,
         |size| super::surface::overlay_rescale_size(size, scale, max_surface_dim),
     )
+}
+
+/// Masks compositor `configure` axes superseded by an unflushed client-requested staged size
+/// (nonzero `geom.size` while not awaiting a `request_size_configure` `Fit*` roundtrip) to `0`
+/// so [`apply_wayland_configure_with_scale`] preserves `current_size` on those axes while still
+/// adopting compositor-controlled `0` stretched axes and pending `Fit*` responses.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))),
+))]
+#[doc(hidden)] pub const fn filter_stale_configure_size(
+    configured: (u32, u32),
+    staged_size: Option<(u32, u32)>,
+    pending_fit_resize: bool,
+) -> (u32, u32) {
+    if pending_fit_resize {
+        return configured;
+    }
+    match staged_size {
+        Some((sw, sh)) => (
+            if sw != 0 { 0 } else { configured.0 },
+            if sh != 0 { 0 } else { configured.1 },
+        ),
+        None => configured,
+    }
 }
 
 /// Like [`apply_wayland_configure`], computing expected swapchain dimensions from an exact

@@ -183,12 +183,22 @@ vk_plain_struct!(PhysicalDeviceProperties, {
 vk_out_struct!(PhysicalDeviceProperties2, PHYSICAL_DEVICE_PROPERTIES_2, {
     properties: PhysicalDeviceProperties,
 });
+vk_out_struct!(PhysicalDeviceIDProperties, PHYSICAL_DEVICE_ID_PROPERTIES, {
+    device_uuid: [u8; UUID_SIZE], driver_uuid: [u8; UUID_SIZE], device_luid: [u8; LUID_SIZE],
+    device_node_mask: u32, device_luid_valid: Bool32,
+});
 vk_out_struct!(PhysicalDeviceDrmPropertiesEXT, PHYSICAL_DEVICE_DRM_PROPERTIES_EXT, {
     has_primary: Bool32, has_render: Bool32, primary_major: i64, primary_minor: i64, render_major: i64,
     render_minor: i64,
 });
 vk_out_struct!(PhysicalDevicePCIBusInfoPropertiesEXT, PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT, {
     pci_domain: u32, pci_bus: u32, pci_device: u32, pci_function: u32,
+});
+vk_out_struct!(PhysicalDeviceSubgroupProperties, PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, {
+    subgroup_size: u32,
+    supported_stages: ShaderStageFlags,
+    supported_operations: SubgroupFeatureFlags,
+    quad_operations_in_all_stages: Bool32,
 });
 vk_plain_struct!(PhysicalDeviceFeatures, {
     robust_buffer_access: Bool32, full_draw_index_uint32: Bool32, image_cube_array: Bool32,
@@ -220,6 +230,25 @@ vk_out_struct!(PhysicalDeviceTimelineSemaphoreFeatures, PHYSICAL_DEVICE_TIMELINE
 });
 vk_out_struct!(PhysicalDeviceSamplerYcbcrConversionFeatures, PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES, {
     sampler_ycbcr_conversion: Bool32,
+});
+vk_out_struct!(PhysicalDevice16BitStorageFeatures, PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, {
+    storage_buffer16_bit_access: Bool32,
+    uniform_and_storage_buffer16_bit_access: Bool32,
+    storage_push_constant16: Bool32,
+    storage_input_output16: Bool32,
+});
+vk_out_struct!(PhysicalDeviceShaderFloat16Int8Features, PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, {
+    shader_float16: Bool32,
+    shader_int8: Bool32,
+});
+vk_out_struct!(PhysicalDeviceMultiviewFeatures, PHYSICAL_DEVICE_MULTIVIEW_FEATURES, {
+    multiview: Bool32,
+    multiview_geometry_shader: Bool32,
+    multiview_tessellation_shader: Bool32,
+});
+vk_out_struct!(PhysicalDeviceMultiviewProperties, PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES, {
+    max_multiview_view_count: u32,
+    max_multiview_instance_index: u32,
 });
 vk_out_struct!(PhysicalDeviceDescriptorIndexingFeatures, PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, {
     shader_input_attachment_array_dynamic_indexing: Bool32,
@@ -298,6 +327,9 @@ vk_out_struct!(ExternalImageFormatProperties, EXTERNAL_IMAGE_FORMAT_PROPERTIES, 
 });
 vk_plain_struct!(MemoryRequirements, { size: DeviceSize, alignment: DeviceSize, memory_type_bits: u32, });
 vk_out_struct!(MemoryRequirements2, MEMORY_REQUIREMENTS_2, { memory_requirements: MemoryRequirements, });
+vk_out_struct!(MemoryDedicatedRequirements, MEMORY_DEDICATED_REQUIREMENTS, {
+    prefers_dedicated_allocation: Bool32, requires_dedicated_allocation: Bool32,
+});
 vk_in_struct!(MemoryAllocateInfo, MEMORY_ALLOCATE_INFO, {
     allocation_size: DeviceSize, memory_type_index: u32,
 });
@@ -521,6 +553,24 @@ vk_in_struct!(RenderPassCreateInfo, RENDER_PASS_CREATE_INFO, {
     flags: Flags, attachment_count: u32, p_attachments: *const AttachmentDescription, subpass_count: u32,
     p_subpasses: *const SubpassDescription, dependency_count: u32, p_dependencies: *const SubpassDependency,
 });
+vk_in_struct!(RenderPassMultiviewCreateInfo, RENDER_PASS_MULTIVIEW_CREATE_INFO, {
+    subpass_count: u32, p_view_masks: *const u32, dependency_count: u32, p_view_offsets: *const i32,
+    correlation_mask_count: u32, p_correlation_masks: *const u32,
+});
+vk_out_struct!(PhysicalDeviceFragmentDensityMapFeaturesEXT, PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT, {
+    fragment_density_map: Bool32, fragment_density_map_dynamic: Bool32,
+    fragment_density_map_non_subsampled_images: Bool32,
+});
+vk_out_struct!(PhysicalDeviceFragmentDensityMap2FeaturesEXT, PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_FEATURES_EXT, {
+    fragment_density_map_deferred: Bool32,
+});
+vk_out_struct!(PhysicalDeviceFragmentDensityMapPropertiesEXT, PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT, {
+    min_fragment_density_texel_size: Extent2D, max_fragment_density_texel_size: Extent2D,
+    fragment_density_invocations: Bool32,
+});
+vk_in_struct!(RenderPassFragmentDensityMapCreateInfoEXT, RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT, {
+    fragment_density_map_attachment: AttachmentReference,
+});
 vk_in_struct!(FramebufferCreateInfo, FRAMEBUFFER_CREATE_INFO, {
     flags: Flags, render_pass: RenderPass, attachment_count: u32, p_attachments: *const ImageView,
     width: u32, height: u32, layers: u32,
@@ -656,6 +706,8 @@ const _: () = {
     assert!(size_of::<PhysicalDeviceFeatures>() == 220);
     assert!(size_of::<PhysicalDeviceMemoryProperties>() == 520);
     assert!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>() == 96);
+    assert!(size_of::<PhysicalDevice16BitStorageFeatures>() == 32);
+    assert!(size_of::<PhysicalDeviceShaderFloat16Int8Features>() == 24);
 };
 #[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
 const _: () = {
@@ -666,6 +718,8 @@ const _: () = {
     assert!(size_of::<PhysicalDeviceFeatures>() == 220);
     assert!(size_of::<PhysicalDeviceMemoryProperties>() == 520);
     assert!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>() == 88);
+    assert!(size_of::<PhysicalDevice16BitStorageFeatures>() == 24);
+    assert!(size_of::<PhysicalDeviceShaderFloat16Int8Features>() == 16);
 };
 #[cfg(target_arch = "x86")]
 const _: () = {
@@ -676,4 +730,6 @@ const _: () = {
     assert!(size_of::<PhysicalDeviceFeatures>() == 220);
     assert!(size_of::<PhysicalDeviceMemoryProperties>() == 456);
     assert!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>() == 88);
+    assert!(size_of::<PhysicalDevice16BitStorageFeatures>() == 24);
+    assert!(size_of::<PhysicalDeviceShaderFloat16Int8Features>() == 16);
 };

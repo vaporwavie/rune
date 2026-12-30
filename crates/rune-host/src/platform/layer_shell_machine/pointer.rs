@@ -2,15 +2,16 @@
 //! Wayland backend (`vendor/winit/src/platform_impl/linux/wayland/seat/pointer/mod.rs`) and
 //! Rune's Linux wheel path (`input/host_events.rs`, `runtime/scroll/x.rs`).
 
-use crate::input::host_events::{CompactOptF32, WheelInput};
+use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind};
 use crate::machine::Effects;
 
 /// Window points per logical wheel detent on Linux (matches `runtime::scroll::x::LINE_POINTS`
 /// on Linux, Chromium `kWheelDelta`).
 #[doc(hidden)] pub const WHEEL_LINE_POINTS: f32 = 120.0;
 /// Window points per Wayland `wl_pointer.axis` surface unit for finger/continuous scrolling
-/// (matches `vendor/winit/src/platform_impl/linux/wayland/seat/pointer/mod.rs`).
-#[doc(hidden)] pub const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
+/// (matches `rune-window`'s Wayland `seat/axis.rs`, GTK4's `MAGIC_SCROLL_FACTOR`, and Chromium's
+/// `WaylandUnscaledTouchpadScrolling`).
+#[doc(hidden)] pub const FINGER_POINTS_PER_AXIS_UNIT: f64 = 2.5;
 
 /// Rescales a non-precise layer-shell [`WheelInput`] (`axis_value120` / `axis_discrete`) from
 /// [`WHEEL_LINE_POINTS`] to `wheel_line`, leaving touchpad / continuous (`precise == true`)
@@ -177,7 +178,7 @@ impl State {
             Some(-(h.value120 as f32) / 120.0),
             Some(-(v.value120 as f32) / 120.0),
             false,
-            h.value120 % 120 == 0 && v.value120 % 120 == 0,
+            !matches!(frame.source, Some(AxisSource::Finger | AxisSource::Continuous)),
         )
     } else if has_discrete {
         (
@@ -186,7 +187,7 @@ impl State {
             Some(-(h.discrete as f32)),
             Some(-(v.discrete as f32)),
             false,
-            true,
+            !matches!(frame.source, Some(AxisSource::Finger | AxisSource::Continuous)),
         )
     } else {
         let gain = match frame.source {
@@ -248,5 +249,12 @@ impl State {
         precise,
         notch,
         pinch: true,
+        source: if has_value120 && !matches!(frame.source, Some(AxisSource::Finger | AxisSource::Continuous)) {
+            WheelSourceKind::HiResWheel
+        } else if has_value120 || has_discrete || frame.source.is_some() {
+            WheelSourceKind::Known
+        } else {
+            WheelSourceKind::Unknown
+        },
     }))
 }

@@ -56,13 +56,16 @@ impl Renderer {
         self.core.set_retained_damage_policy(
             rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
         );
+        self.core.set_mobile_tbdr(
+            rune_render_core::renderer_kind::is_mobile_tbdr_adapter(&gpu.adapter.get_info()),
+        );
         self.core
             .set_host_hooks(Some(std::sync::Arc::new(AttachedHostHooks {
                 callbacks: gpu.callbacks.clone(),
                 #[cfg(not(target_arch = "wasm32"))]
                 handle: gpu.handle(key),
             })));
-        self.gpu_host = Some(gpu.host());
+        self.gpu_host = Some(Box::new(gpu.host()));
     }
 
     #[doc(hidden)] pub fn gpu_instance(&self) -> Option<&rune_gpu::Instance> {
@@ -129,6 +132,26 @@ impl Renderer {
         )
     }
 
+    /// Nondestructive active spatial-node count and cumulative chunk-arena upload counter snapshot
+    /// tagged with this renderer's device key producer identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn fast_path_spatial_snapshot(
+        &self,
+        spatial_nodes_len: usize,
+    ) -> crate::frame::stage::SpatialFastPathSnapshot {
+        let s = self.core.chunk_arena_stats();
+        let mut snap = crate::frame::stage::SpatialFastPathSnapshot::new()
+            .with_producer(self.core.device_key().as_u64());
+        snap.spatial_nodes_active =
+            u32::try_from(spatial_nodes_len.saturating_sub(1)).unwrap_or(u32::MAX);
+        snap.spatial_upload_bytes = s.spatial_bytes_uploaded;
+        snap.chunk_hits = s.chunk_hits;
+        snap.chunk_misses = s.chunk_misses;
+        snap
+    }
+
     pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Renderer {
         Self::try_new(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }
@@ -137,13 +160,14 @@ impl Renderer {
         Self::try_new_classified(device, format).map_err(Into::into)
     }
 
+    #[inline(never)]
     #[doc(hidden)] pub fn try_new_classified(
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, ShaderError> {
         ensure_host_services();
         Ok(Renderer {
-            core: rune_render_core::RendererCore::try_new_classified(device, format)?,
+            core: Box::new(rune_render_core::RendererCore::try_new_classified(device, format)?),
             gpu_host: None,
         })
     }
@@ -163,13 +187,14 @@ impl Renderer {
     }
 
     #[doc(hidden)]
+    #[inline(never)]
     pub fn try_new_classic(
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, String> {
         ensure_host_services();
         Ok(Renderer {
-            core: rune_render_core::RendererCore::try_new_classic(device, format)?,
+            core: Box::new(rune_render_core::RendererCore::try_new_classic(device, format)?),
             gpu_host: None,
         })
     }
@@ -197,6 +222,7 @@ impl Renderer {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[inline(never)]
     #[doc(hidden)] pub fn try_create(
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
@@ -204,7 +230,7 @@ impl Renderer {
     ) -> Result<Renderer, ShaderError> {
         ensure_host_services();
         Ok(Renderer {
-            core: rune_render_core::RendererCore::try_create(device, format, classic)?,
+            core: Box::new(rune_render_core::RendererCore::try_create(device, format, classic)?),
             gpu_host: None,
         })
     }
@@ -340,8 +366,9 @@ impl Renderer {
     }
 
     /// Uploads a [`ScaledPaint`](crate::ScaledPaint)'s images, surfaces, element shaders, fade
-    /// stops, glyph atlas changes, and instances at `scaled.size`, lazily registering the
-    /// `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
+    /// stops, glyph atlas changes, and instances at `scaled.size` for the renderer's current
+    /// format, lazily registering the `rune-media-surface` backend hooks when `scaled.surfaces` is
+    /// non-empty. Use [`Self::prepare_scaled_for_format`] when targeting a different format.
     #[cfg(feature = "native-surface")]
     #[inline]
     pub fn prepare_scaled<S: rune_render_core::scaled::ScaledSurface>(
@@ -352,11 +379,28 @@ impl Renderer {
         atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
         scaled: &rune_render_core::ScaledPaint<S>,
     ) {
+        self.prepare_scaled_for_format(device, queue, images, atlas, scaled, self.core.format());
+    }
+
+    /// Uploads a [`ScaledPaint`](crate::ScaledPaint)'s images, surfaces, element shaders, fade
+    /// stops, glyph atlas changes, and instances at `scaled.size` for destination `format`, lazily
+    /// registering the `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
+    #[cfg(feature = "native-surface")]
+    #[inline]
+    pub fn prepare_scaled_for_format<S: rune_render_core::scaled::ScaledSurface>(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        images: &mut rune_image::pixels::ImageAtlas,
+        atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
+        scaled: &rune_render_core::ScaledPaint<S>,
+        format: rune_gpu::TextureFormat,
+    ) {
         if !scaled.surfaces.is_empty() {
             surface_backend::ensure_surface_backend_hooks();
         }
         self.core
-            .prepare_scaled(device, queue, images, atlas, scaled);
+            .prepare_scaled_for_format(device, queue, images, atlas, scaled, format);
     }
 
     /// Uploads `scaled`, encodes its isolated layers, and draws `range` into `view`, lazily
@@ -384,6 +428,65 @@ impl Renderer {
         self.core.draw_scaled_target_range_with(
             device, queue, encoder, images, atlas, scaled, view, format, load, range, hook,
         );
+    }
+
+    /// Renders an isolated [`SubtreeCapture`](super::SubtreeCapture) (including its own native
+    /// surfaces, if any) into a fresh readback buffer, lazily registering the `rune-media-surface`
+    /// backend hooks when `capture.surfaces` is non-empty.
+    #[inline]
+    pub(crate) fn render_subtree_paint_to_readback(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        images: &mut rune_image::pixels::ImageAtlas,
+        atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
+        capture: &super::SubtreeCapture,
+        target_format: rune_gpu::TextureFormat,
+    ) -> rune_staging::Readback {
+        #[cfg(feature = "native-surface")]
+        {
+            if !capture.surfaces.is_empty() {
+                surface_backend::ensure_surface_backend_hooks();
+            }
+            self.core.render_subtree_to_readback_with_surfaces(
+                device, queue, images, atlas, &capture.paint, &capture.surfaces, target_format,
+            )
+        }
+        #[cfg(not(feature = "native-surface"))]
+        {
+            self.core.render_subtree_to_readback(
+                device, queue, images, atlas, &capture.paint, target_format,
+            )
+        }
+    }
+
+    /// Synchronously renders an isolated [`SubtreeCapture`](super::SubtreeCapture) (including its
+    /// own native surfaces, if any) into straight-alpha sRGB [`Pixels`](crate::Pixels).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn capture_subtree_paint_pixels(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        images: &mut rune_image::pixels::ImageAtlas,
+        atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
+        capture: &super::SubtreeCapture,
+    ) -> Result<crate::Pixels, String> {
+        #[cfg(feature = "native-surface")]
+        {
+            if !capture.surfaces.is_empty() {
+                surface_backend::ensure_surface_backend_hooks();
+            }
+            self.core.capture_prepared_subtree_pixels_with_surfaces(
+                device, queue, images, atlas, &capture.paint, &capture.surfaces,
+            )
+        }
+        #[cfg(not(feature = "native-surface"))]
+        {
+            self.core.capture_prepared_subtree_pixels(
+                device, queue, images, atlas, &capture.paint,
+            )
+        }
     }
 
     /// Makes, times and drops every built-in pass Rune ships, in milliseconds each.

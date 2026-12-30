@@ -13,7 +13,9 @@ Fast, opt-in local checks for Rune (no Python required).
 Default steps:
   1. scripts/file-size.sh (includes scripts/folder-shape.sh)
   2. Public-repo hygiene scan on staged + unstaged diff (git diff HEAD)
-  3. cargo clippy --lib --bins (default workspace members; includes full cargo check)
+  3. scripts/check-android-tls.mjs (--self-test + scan, when node is installed)
+  4. scripts/check_docs_sync.py (hand-written docs vs api-index, examples, CLI, when python3 is installed)
+  5. cargo clippy --lib --bins (default workspace members; includes full cargo check)
 
 Options:
   --wasm        Also run cargo check-wasm and cargo check-webgl (warnings warn)
@@ -122,8 +124,27 @@ run_step() {
 
 total_start="$SECONDS"
 
+check_android_tls() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "node not found; skipping scripts/check-android-tls.mjs" >&2
+    return 0
+  fi
+  node scripts/check-android-tls.mjs --self-test
+  node scripts/check-android-tls.mjs
+}
+
+check_docs_sync() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 not found; skipping scripts/check_docs_sync.py" >&2
+    return 0
+  fi
+  python3 scripts/check_docs_sync.py
+}
+
 run_step "file-size" bash scripts/file-size.sh
 run_step "public-repo hygiene" check_hygiene
+run_step "android-tls" check_android_tls
+run_step "docs-sync" check_docs_sync
 
 if [ "$run_all" -eq 1 ]; then
   run_step "cargo lint-all" cargo lint-all

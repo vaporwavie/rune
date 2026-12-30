@@ -158,6 +158,29 @@ impl QueuedActionFence {
     #[doc(hidden)] pub proxy: Option<NodeId>,
 }
 
+/// Boxed payload for [`A11yAct::DelegateText`] so common accessibility actions stay `<= 32 B`.
+#[doc(hidden)] pub struct DelegateTextAct {
+    #[doc(hidden)] pub node_id: NodeId,
+    #[doc(hidden)] pub text_hash: Option<u64>,
+    #[doc(hidden)] pub payload: DelegateTextPayload,
+}
+
+/// Queued payload carried by [`DelegateTextAct`], zeroizing strings on drop until delivery.
+#[doc(hidden)] pub enum DelegateTextPayload {
+    SetTextSelection { anchor: usize, focus: usize },
+    ReplaceSelectedText(rune_core::zeroize::Zeroizing<String>),
+    SetValue(rune_core::zeroize::Zeroizing<String>),
+}
+
+/// Boxed payload for [`A11yAct::Edit`] so common accessibility actions stay `<= 32 B`.
+#[doc(hidden)] pub enum TextEditAct {
+    Insert(usize, rune_core::zeroize::Zeroizing<String>),
+    Delete(usize, usize),
+    Copy(usize, usize),
+    Cut(usize, usize),
+    Paste(usize),
+}
+
 /// An action request resolved against the tree it named, run at the next frame.
 #[doc(hidden)] pub enum A11yAct {
     /// Focus the element, or one of its text's links.
@@ -166,6 +189,8 @@ impl QueuedActionFence {
     SetNumericValue(f64),
     SetValue(rune_core::zeroize::Zeroizing<String>),
     Replace(rune_core::zeroize::Zeroizing<String>),
+    /// Range-based text edit (insert, delete, copy, cut, paste) resolved on the UI thread.
+    Edit(Box<TextEditAct>),
     /// Anchor and focus, in the field's display bytes.
     Select(usize, usize),
     /// Caret-browsing selection across one or two mounted selectable texts.
@@ -178,6 +203,8 @@ impl QueuedActionFence {
     ScrollTo { x: f64, y: f64, set_x: bool, set_y: bool },
     /// Delegate an unhandled element action to the nearest ancestor `El::on_a11y_action`.
     Delegate(Box<DelegateAct>),
+    /// Delegate a text action to the element's own `El::on_a11y_text_action`.
+    DelegateText(Box<DelegateTextAct>),
     /// Run a custom accessibility action registered via `El::a11y_action`.
     CustomAction(String),
 }
@@ -193,12 +220,24 @@ impl fmt::Debug for A11yAct {
             Self::SetNumericValue(value) => f.debug_tuple("SetNumericValue").field(value).finish(),
             Self::SetValue(_) => f.debug_tuple("SetValue").field(&"[redacted]").finish(),
             Self::Replace(_) => f.debug_tuple("Replace").field(&"[redacted]").finish(),
+            Self::Edit(op) => match op.as_ref() {
+                TextEditAct::Insert(at, _) => f.debug_tuple("Edit::Insert").field(at).field(&"[redacted]").finish(),
+                TextEditAct::Delete(a, b) => f.debug_tuple("Edit::Delete").field(a).field(b).finish(),
+                TextEditAct::Copy(a, b) => f.debug_tuple("Edit::Copy").field(a).field(b).finish(),
+                TextEditAct::Cut(a, b) => f.debug_tuple("Edit::Cut").field(a).field(b).finish(),
+                TextEditAct::Paste(at) => f.debug_tuple("Edit::Paste").field(at).finish(),
+            },
             Self::Select(a, b) => f.debug_tuple("Select").field(a).field(b).finish(),
             Self::SelectText(s) => f.debug_struct("SelectText").field("anchor_path", &s.anchor_path).field("anchor", &s.anchor).field("focus_path", &s.focus_path).field("focus", &s.focus).finish(),
             Self::ScrollIntoView => f.write_str("ScrollIntoView"),
             Self::Scroll { x, y, pages } => f.debug_struct("Scroll").field("x", x).field("y", y).field("pages", pages).finish(),
             Self::ScrollTo { x, y, set_x, set_y } => f.debug_struct("ScrollTo").field("x", &set_x.then_some(*x)).field("y", &set_y.then_some(*y)).finish(),
             Self::Delegate(d) => f.debug_struct("Delegate").field("target_key", &d.target_key).field("action", &d.action).finish(),
+            Self::DelegateText(d) => match &d.payload {
+                DelegateTextPayload::SetTextSelection { anchor, focus } => f.debug_struct("SetTextSelection").field("anchor", anchor).field("focus", focus).finish(),
+                DelegateTextPayload::ReplaceSelectedText(_) => f.debug_tuple("ReplaceSelectedText").field(&"[redacted]").finish(),
+                DelegateTextPayload::SetValue(_) => f.debug_tuple("SetValue").field(&"[redacted]").finish(),
+            },
             Self::CustomAction(id) => f.debug_tuple("CustomAction").field(id).finish(),
         }
     }
@@ -262,79 +301,11 @@ impl A11yModalMask {
     pub rtl: bool,
     pub continues_line: bool,
     pub spelling_error: bool,
+    pub highlighted: bool,
     pub lang: Option<crate::text::Language>,
 }
 
-/// Accessibility audit rule checked by [`Runtime::a11y_audit`](crate::Runtime::a11y_audit) and
-/// [`Runtime::a11y_audit_with`](crate::Runtime::a11y_audit_with).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum A11yAuditRule {
-    /// Interactive control role with no computed accessible name (WCAG 4.1.2).
-    UnnamedControl,
-    /// Focusable node with a non-interactive role, or interactive control role that cannot take focus.
-    FocusRoleMismatch,
-    /// Enabled visible focusable or pressable hit box smaller than the minimum target size (WCAG 2.5.8).
-    SmallTarget,
-    /// Visible `Image` node in the accessibility tree with no computed accessible name (WCAG 1.1.1).
-    UnnamedImage,
-    /// Control whose explicit `.label()` does not start with its visible text (WCAG 2.5.3).
-    LabelInNameMismatch,
-    /// Duplicate computed accessible names among focusable siblings in a list or toolbar.
-    DuplicateSiblingName,
-    /// Text contrast below threshold against the composited solid fill behind it (WCAG 1.4.3, opt-in).
-    LowTextContrast,
-    /// Control or disclosure whose `El::controls` (`aria-controls`) key does not resolve to a mounted node (opt-in).
-    DanglingControls,
-}
-
-impl A11yAuditRule {
-    const fn bit(self) -> u8 {
-        match self {
-            Self::UnnamedControl => 1 << 0,
-            Self::FocusRoleMismatch => 1 << 1,
-            Self::SmallTarget => 1 << 2,
-            Self::UnnamedImage => 1 << 3,
-            Self::LabelInNameMismatch => 1 << 4,
-            Self::DuplicateSiblingName => 1 << 5,
-            Self::LowTextContrast => 1 << 6,
-            Self::DanglingControls => 1 << 7,
-        }
-    }
-
-    /// Stable kebab-case rule slug used in JSON-RPC responses and `rune inspect a11y-audit`.
-    #[inline] pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::UnnamedControl => "unnamed-control",
-            Self::FocusRoleMismatch => "focus-role-mismatch",
-            Self::SmallTarget => "small-target",
-            Self::UnnamedImage => "unnamed-image",
-            Self::LabelInNameMismatch => "label-in-name-mismatch",
-            Self::DuplicateSiblingName => "duplicate-sibling-name",
-            Self::LowTextContrast => "low-text-contrast",
-            Self::DanglingControls => "dangling-controls",
-        }
-    }
-
-    /// Parses a kebab-case rule slug returned by [`Self::as_str`].
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "unnamed-control" => Some(Self::UnnamedControl),
-            "focus-role-mismatch" => Some(Self::FocusRoleMismatch),
-            "small-target" => Some(Self::SmallTarget),
-            "unnamed-image" => Some(Self::UnnamedImage),
-            "label-in-name-mismatch" => Some(Self::LabelInNameMismatch),
-            "duplicate-sibling-name" => Some(Self::DuplicateSiblingName),
-            "low-text-contrast" => Some(Self::LowTextContrast),
-            "dangling-controls" => Some(Self::DanglingControls),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for A11yAuditRule {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
-}
+pub use rune_core::a11y_audit::{A11yAuditRule, A11ySourceLocation};
 
 const DEFAULT_AUDIT_RULES: u8 = A11yAuditRule::UnnamedControl.bit()
     | A11yAuditRule::FocusRoleMismatch.bit()
@@ -346,6 +317,7 @@ const DEFAULT_AUDIT_RULES: u8 = A11yAuditRule::UnnamedControl.bit()
 const ALL_AUDIT_RULES: u8 = DEFAULT_AUDIT_RULES | A11yAuditRule::LowTextContrast.bit() | A11yAuditRule::DanglingControls.bit();
 
 /// One accessibility problem reported by [`Runtime::a11y_audit`](crate::Runtime::a11y_audit).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct A11yIssue {
     /// Authored element key (`El::key`), when the offending node has one.
@@ -356,6 +328,24 @@ pub struct A11yIssue {
     pub rule: A11yAuditRule,
     /// Human-readable explanation of the failure.
     pub detail: String,
+    /// Call site of the offending node's `El::key` / `El::set_key` in debug-assertion builds, or
+    /// `None` for unkeyed nodes and release builds.
+    pub location: Option<A11ySourceLocation>,
+}
+
+impl A11yIssue {
+    /// Internal constructor used across the `rune-runtime` / `rune-runtime-a11y` crate boundary.
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_parts(
+        key: Option<String>,
+        role: String,
+        rule: A11yAuditRule,
+        detail: String,
+        location: Option<A11ySourceLocation>,
+    ) -> Self {
+        Self { key, role, rule, detail, location }
+    }
 }
 
 /// Configuration for [`Runtime::a11y_audit_with`](crate::Runtime::a11y_audit_with).
@@ -551,6 +541,7 @@ pub struct PacedTurn {
     #[doc(hidden)] pub changes: fn(SemanticView<'_>) -> Changes,
     #[doc(hidden)] pub update_with_revision: fn(&mut SemanticHost<'_>, BoundsMode) -> Option<(TreeUpdate, SemanticRevision)>,
     #[doc(hidden)] pub sync_in_place: fn(&mut SemanticHost<'_>, BoundsMode, &mut dyn TreeCommitTarget, &mut dyn FnMut(SemanticRevision)) -> Option<SemanticRevision>,
+    #[cfg(any(feature = "a11y-tree", test))] #[doc(hidden)] pub prepare_batch: fn(&mut SemanticHost<'_>, BoundsMode, &mut crate::a11y::batch::RecycledBatchBufs, &mut dyn FnMut(SemanticRevision)) -> Option<crate::a11y::batch::PreparedBatch>,
     #[cfg(any(feature = "a11y-tree", test))] #[doc(hidden)] pub paced_bounds_mode: fn(SemanticView<'_>, &mut super::throttle::State, crate::time::Instant, std::time::Duration, PacedTurn) -> Option<BoundsMode>,
     #[doc(hidden)] pub log_enabled: fn() -> bool,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub current_revision: fn(SemanticView<'_>) -> SemanticRevision,
@@ -568,7 +559,7 @@ pub struct PacedTurn {
     #[doc(hidden)] pub accessibility_action: fn(&mut SemanticHost<'_>, &str, Action, Option<ActionData>) -> bool,
     #[doc(hidden)] pub run_action: fn(&mut SemanticHost<'_>, &mut dyn AppDriver, String, A11yAct, &mut Tx) -> bool,
     #[doc(hidden)] pub role: fn(SemanticView<'_>, usize) -> Option<Role>,
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))] #[doc(hidden)] pub role_description: for<'a> fn(SemanticView<'a>, usize) -> Option<&'a str>,
+    #[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))] #[doc(hidden)] pub role_description: for<'a> fn(SemanticView<'a>, usize) -> Option<&'a str>,
     #[doc(hidden)] pub active_descendant: fn(SemanticView<'_>, usize) -> Option<usize>,
     #[doc(hidden)] pub related_target: fn(SemanticView<'_>, usize, &str) -> Option<usize>,
     #[doc(hidden)] pub portal_owned: fn(SemanticView<'_>, usize) -> Vec<usize>,
@@ -577,7 +568,7 @@ pub struct PacedTurn {
     #[cfg(debug_assertions)] #[doc(hidden)] pub warn_nameless: fn(SemanticView<'_>),
     #[doc(hidden)] pub keyed: fn(SemanticView<'_>, usize, &str) -> Option<usize>,
     #[doc(hidden)] pub words: fn(SemanticView<'_>, usize) -> String,
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))] #[doc(hidden)] pub help_name: for<'a> fn(SemanticView<'a>, usize) -> Option<Cow<'a, str>>,
+    #[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))] #[doc(hidden)] pub help_name: for<'a> fn(SemanticView<'a>, usize) -> Option<Cow<'a, str>>,
     #[doc(hidden)] pub help_description: for<'a, 'b> fn(SemanticView<'a>, usize, Option<&'b str>) -> Option<Cow<'a, str>>,
     #[doc(hidden)] pub virtual_set_pos: fn(SemanticView<'_>, usize, Role) -> Option<(usize, Option<usize>, bool)>,
     #[doc(hidden)] pub caret_active_descendant: fn(SemanticView<'_>, usize) -> Option<usize>,
@@ -600,9 +591,9 @@ pub struct PacedTurn {
 fn noop_accessibility_tree(_: SemanticView<'_>) -> TreeUpdate {
     TreeUpdate { nodes: Vec::new(), tree: None, tree_id: TreeId::ROOT, focus: ROOT, kind: UpdateKind::Full }
 }
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
+#[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 fn noop_role_description<'a>(_: SemanticView<'a>, _: usize) -> Option<&'a str> { None }
-#[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))]
+#[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))]
 fn noop_help_name<'a>(_: SemanticView<'a>, _: usize) -> Option<Cow<'a, str>> { None }
 fn noop_help_description<'a>(_: SemanticView<'a>, _: usize, _: Option<&str>) -> Option<Cow<'a, str>> { None }
 #[cfg(any(test, feature = "test-helpers"))]
@@ -637,6 +628,7 @@ pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
     changes: |_| Changes::default(),
     update_with_revision: |_, _| None,
     sync_in_place: noop_sync_in_place,
+    #[cfg(any(feature = "a11y-tree", test))] prepare_batch: |_, _, _, _| None,
     #[cfg(any(feature = "a11y-tree", test))] paced_bounds_mode: |_, _, _, _, _| None,
     log_enabled: || false,
     #[cfg(any(test, feature = "test-helpers"))] current_revision: |_| SemanticRevision::NONE,
@@ -654,7 +646,7 @@ pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
     accessibility_action: |_, _, _, _| false,
     run_action: |_, _, _, _, _| false,
     role: |_, _| None,
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))] role_description: noop_role_description,
+    #[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))] role_description: noop_role_description,
     active_descendant: |_, _| None,
     related_target: |_, _, _| None,
     portal_owned: |_, _| Vec::new(),
@@ -663,7 +655,7 @@ pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
     #[cfg(debug_assertions)] warn_nameless: |_| {},
     keyed: |_, _, _| None,
     words: |_, _| String::new(),
-    #[cfg(any(target_arch = "wasm32", feature = "headless", any(test, feature = "test-helpers")))] help_name: noop_help_name,
+    #[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", any(test, feature = "test-helpers")))] help_name: noop_help_name,
     help_description: noop_help_description,
     virtual_set_pos: |_, _, _| None,
     caret_active_descendant: |_, _| None,

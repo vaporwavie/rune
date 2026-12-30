@@ -7,7 +7,7 @@ use rune_json::{Value, json};
 use crate::app::{SharedCore, WindowRequest};
 use crate::desktop::displays::VirtualDesktop;
 use crate::el::Shell;
-use crate::runtime::Env;
+use crate::runtime::{Env, Waker};
 use crate::tooling::{Args, runtime_for_configured};
 use crate::window::{Life, Sight, WakeEvent};
 use crate::WindowHandle;
@@ -152,7 +152,13 @@ impl HostedWindow {
             shared.core.connect(wake.waker());
             let shortcuts = rune_host::app::shell_hooks::ShortcutsGuard::attach(&shared, wake.waker(), true, false);
             let mut menus = rune_host::app::shell_hooks::MenuGuard::attach(&shared, true);
-            let mut rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
+            let setup_waker: Waker = {
+                let core = Arc::clone(&shared.core);
+                Arc::new(move || core.wake_app())
+            };
+            let mut rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), setup_waker, Some(runtime));
+            // Keep Live updates on their own wake lane so they do not trip `SharedCore::wake_app`'s `woken` flag.
+            rt.set_live_waker(wake.waker());
             menus.sync_app_menu_title(rt.core_mut());
             (spec, rt, shared, shortcuts, menus)
         };
@@ -283,6 +289,7 @@ impl HostedWindow {
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
+        self.app.cancel_auth_sessions();
         self.app.cancel_user_presence();
         self.app.rt_mut().cancel_pointer();
         self.publish_visible();
@@ -300,6 +307,7 @@ impl HostedWindow {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
+            self.app.cancel_auth_sessions();
             self.app.cancel_user_presence();
             self.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             self.app.drop_compositor();
@@ -376,6 +384,7 @@ impl HostedWindow {
         for event in queued {
             match event {
                 WakeEvent::Window(_, req) => self.request(req, &mut changes, quitting),
+                WakeEvent::FullScreen(_, _) => {}
                 WakeEvent::Place(_, place) => {
                     if is_capture {
                         changes.place = Some(*place);
@@ -449,7 +458,9 @@ impl HostedWindow {
                     self.app.cancel_popups();
                     self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
                     self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+                    self.app.rt_mut().refuse_auth_session("cannot open an authentication session while the window is hidden");
                     self.app.rt_mut().refuse_user_presence();
+                    self.app.rt_mut().refuse_payment("cannot open a payment sheet while the window is hidden");
                 }
                 if self.app.rt().shell_request.is_none()
                     && !self.app.rt().has_quit_consent()

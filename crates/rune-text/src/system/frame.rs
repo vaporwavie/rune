@@ -14,6 +14,7 @@ impl TextSystem {
     /// glyph as a text seen for the first time would (`RUNE_RASTER_CHECK`).
     #[doc(hidden)]
     pub fn forget_raster_state(&mut self) {
+        self.zoom_masks.clear();
         self.raster.paths = Default::default();
         self.atlas.bump_global_clock();
     }
@@ -40,6 +41,7 @@ impl TextSystem {
     /// or slot matches again. Compiled icon animations and classifications stay.
     #[doc(hidden)]
     pub fn release_masks(&mut self) {
+        self.zoom_masks.clear();
         self.raster
             .release_masks_inner(&mut self.atlas, &mut self.font_state.fonts, true);
     }
@@ -48,6 +50,7 @@ impl TextSystem {
     /// windows purge stale-scale masks without reverting to flat CPU page shadows.
     #[doc(hidden)]
     pub fn release_masks_keeping_backing(&mut self) {
+        self.zoom_masks.clear();
         self.raster
             .release_masks_inner(&mut self.atlas, &mut self.font_state.fonts, false);
     }
@@ -63,6 +66,7 @@ impl TextSystem {
         self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
         self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
         self.font_state.has_unresolved_fallback = false;
+        self.font_state.measured_unresolved_fallback = false;
         self.font_state.invalidation_epoch = self.font_state.invalidation_epoch.wrapping_add(1);
         self.font_state.clear_pending_invalidation();
         let layout_tracker = layout::cache::LayoutTracker::shared();
@@ -79,12 +83,14 @@ impl TextSystem {
         self.ascii = Default::default();
         self.tabular.release();
         self.incremental_edit.clear();
+        self.stream_append.clear();
         self.font_state.release_primary_caches();
         self.last_plain_hit = None;
         self.engine_scratch.reset();
         self.cluster_scratch = Vec::new();
         self.raster.ink_spans = Vec::new();
         self.coords_scratch = Vec::new();
+        self.slru_scratch = Default::default();
         self.family_stacks.clear();
         self.feature_cache.clear();
         self.raster.paths = Default::default();
@@ -102,6 +108,7 @@ impl TextSystem {
         }
         self.sync_fonts_gauge();
         crate::measure::rest();
+        crate::engine::breaker::glyph_pool::clear();
     }
 
     /// [`Self::begin_frame`] keeping the pages in `pinned_mask` (and pinning outlines whenever
@@ -123,8 +130,8 @@ impl TextSystem {
     ) -> Option<std::time::Duration> {
         // A subpixel mode draws grayscale until the renderer can blend by channel, and after it
         // says it can't.
-        let requested = self.raster.requested;
-        if requested.lcd() && requested.drawn(self.raster.lcd_ok(&self.atlas)) != self.smoothing {
+        if self.raster.has_pending_smoothing_change(&self.atlas, self.smoothing) {
+            let requested = self.raster.requested;
             self.set_font_smoothing(requested);
         }
         self.atlas

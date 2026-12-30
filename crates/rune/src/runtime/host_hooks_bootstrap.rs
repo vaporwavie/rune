@@ -22,12 +22,12 @@ use rune_core::system_prefs::SystemScrollBars;
 ))]
 use rune_runtime::runtime::host_hooks::MediaHeadlessHooks;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use rune_runtime::runtime::host_hooks::ShareHostHooks;
+use rune_runtime::runtime::host_hooks::{AuthSessionHostHooks, ShareHostHooks};
 use rune_runtime::runtime::host_hooks::{
     PlatformRuntimeHooks, SubtreeCpuHooks, WindowRuntimeHooks,
 };
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SCROLL_BAR_SCOPES: RefCell<Vec<crate::platform::scroll_bars::Scope>> =
         const { RefCell::new(Vec::new()) };
 }
@@ -99,6 +99,16 @@ fn share_show_in_window(
     crate::share::show_in_window_impl(rt, window, wake)
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn auth_session_show_in_window(
+    rt: &mut crate::runtime::RuntimeCore,
+    window: Option<&dyn Any>,
+    wake: crate::runtime::Waker,
+) -> bool {
+    let window = window.and_then(downcast_window);
+    crate::auth_session::show_in_window_impl(rt, window, wake)
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
@@ -132,6 +142,7 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         button_shapes: crate::platform::preferences::button_shapes,
         differentiate_without_color: crate::platform::preferences::differentiate_without_color,
         invert_colors: crate::platform::preferences::invert_colors,
+        natural_scrolling: crate::platform::preferences::natural_scrolling,
         has_rtl_keyboard_layout: crate::platform::ime::has_rtl_keyboard_layout,
 
         #[cfg(target_os = "windows")]
@@ -168,7 +179,10 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
 
         ensure_el_hooks: crate::ensure_el_hooks,
         clipboard_flush_memory: crate::clipboard::flush_memory,
+        #[cfg(any(not(target_arch = "wasm32"), feature = "headless", test))]
         register_clipboard: crate::clipboard::register_clipboard,
+        #[cfg(all(target_arch = "wasm32", not(any(feature = "headless", test))))]
+        register_clipboard: || {},
         #[cfg(feature = "text-edit")]
         register_drag_out: crate::drag_out::register_drag_out,
         #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -182,15 +196,31 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         ))]
         open_url_system_with_token: crate::open_url::open_system_with_token,
         url_scheme_dispatch_native: crate::open_url::scheme::dispatch_native,
+        #[cfg(any(not(target_arch = "wasm32"), feature = "headless", test))]
         url_scheme_dispatch_headless: crate::open_url::scheme::dispatch_headless,
-        #[cfg(feature = "desktop-shell")]
+        #[cfg(all(target_arch = "wasm32", not(any(feature = "headless", test))))]
+        url_scheme_dispatch_headless: |_, request| {
+            crate::open_url::scheme::dispatch_unsupported(request)
+        },
+        #[cfg(all(feature = "desktop-shell", not(all(target_arch = "wasm32", target_os = "unknown", not(test)))))]
         open_path_native: crate::open_path::dispatch_path_native,
-        #[cfg(feature = "desktop-shell")]
+        #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]
+        open_path_native: |_| Err(rune_el::open_path::OpenPathError::Unsupported),
+        #[cfg(all(feature = "desktop-shell", not(all(target_arch = "wasm32", target_os = "unknown", not(test)))))]
         open_with_path_native: crate::open_path::dispatch_open_with_path_native,
-        #[cfg(feature = "desktop-shell")]
+        #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]
+        open_with_path_native: |_, _| Err(rune_el::open_path::OpenPathError::Unsupported),
+        #[cfg(all(feature = "desktop-shell", not(all(target_arch = "wasm32", target_os = "unknown", not(test)))))]
         trash_paths_native: crate::open_path::dispatch_trash_paths_native,
-        #[cfg(feature = "desktop-shell")]
+        #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]
+        trash_paths_native: |_, reply| {
+            reply.disarm();
+            Err(rune_el::open_path::TrashError::Unsupported)
+        },
+        #[cfg(all(feature = "desktop-shell", not(all(target_arch = "wasm32", target_os = "unknown", not(test)))))]
         quick_look_path_native: crate::open_path::dispatch_quick_look_native,
+        #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]
+        quick_look_path_native: |_| Err(rune_el::open_path::OpenPathError::Unsupported),
     })
 }
 
@@ -230,6 +260,17 @@ pub(crate) fn ensure_share_host() -> &'static ShareHostHooks {
         show_in_window: share_show_in_window,
         #[cfg(target_os = "macos")]
         forget_native: crate::share::macos::forget,
+    })
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cold]
+#[inline(never)]
+pub(crate) fn ensure_auth_session_host() -> &'static AuthSessionHostHooks {
+    rune_runtime::runtime::host_hooks::register_auth_session_host(AuthSessionHostHooks {
+        show_in_window: auth_session_show_in_window,
+        #[cfg(target_os = "macos")]
+        forget_native: crate::auth_session::macos::forget,
     })
 }
 
@@ -291,13 +332,7 @@ fn ensure_hot_dlopen_hooks() {
     crate::hot::ensure_dlopen_hooks();
 }
 
-#[cfg(any(
-    not(target_arch = "wasm32"),
-    debug_assertions,
-    feature = "tooling",
-    feature = "devtools",
-    test,
-))]
+#[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
 #[cold]
 #[inline(never)]
 fn ensure_runtime_tooling_hooks() {
@@ -309,7 +344,7 @@ fn ensure_runtime_tooling_hooks() {
     any(
         feature = "tooling",
         feature = "hot",
-        all(debug_assertions, feature = "json"),
+        all(debug_assertions, feature = "devtools"),
         test,
     ),
 ))]
@@ -325,6 +360,15 @@ pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
     // Publish companion bootstrap pointers before primary app/window bootstraps.
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown", not(test))),
+        any(
+            not(target_arch = "wasm32"),
+            feature = "headless",
+            feature = "desktop-shell",
+            test,
+        ),
+    ))]
     crate::app::menu::register_dispatch_bootstrap(crate::native_menu::ensure_dispatch_hooks);
     #[cfg(all(
         unix,
@@ -348,11 +392,39 @@ pub(crate) fn register_bootstraps() {
     crate::platform::target_hooks::register_bootstrap(
         crate::platform::ios::ensure_target_host_hooks,
     );
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown", not(test))),
+        any(
+            not(target_arch = "wasm32"),
+            feature = "headless",
+            feature = "desktop-shell",
+            test,
+        ),
+    ))]
     crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
+    #[cfg(any(
+        all(target_arch = "wasm32", target_os = "unknown", not(test)),
+        all(
+            target_arch = "wasm32",
+            not(any(feature = "headless", feature = "desktop-shell", test)),
+        ),
+    ))]
+    crate::app::shell_hooks::register_bootstrap(
+        crate::session_lock::ensure_lean_web_app_shell_hooks,
+    );
     #[cfg(not(target_arch = "wasm32"))]
     crate::app::shell_hooks::register_clipboard_watch_bootstrap(
         crate::clipboard::watch::register_clipboard_watch,
     );
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown", not(test))),
+        any(
+            not(target_arch = "wasm32"),
+            feature = "headless",
+            feature = "desktop-shell",
+            test,
+        ),
+    ))]
     crate::app::shell_hooks::register_native_menu_bootstrap(
         crate::native_menu::register_native_menu,
     );
@@ -387,16 +459,11 @@ pub(crate) fn register_bootstraps() {
             );
         }
     }
+    #[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
     crate::app::tooling_hooks::register_bootstrap(crate::tooling::ensure_registered);
     #[cfg(all(
         not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-        any(
-            debug_assertions,
-            feature = "tooling",
-            feature = "hot",
-            feature = "devtools",
-            test,
-        ),
+        any(feature = "devtools", test),
     ))]
     crate::window::tooling_hooks::register_bootstrap(crate::tooling::ensure_window_hooks);
     #[cfg(any(feature = "layer-effects", test))]
@@ -408,6 +475,8 @@ pub(crate) fn register_bootstraps() {
     host_hooks::register_window_bootstrap(ensure_window);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     host_hooks::register_share_host_bootstrap(ensure_share_host);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    host_hooks::register_auth_session_host_bootstrap(ensure_auth_session_host);
     host_hooks::register_subtree_cpu_bootstrap(ensure_subtree_cpu);
     #[cfg(all(
         feature = "media",
@@ -416,20 +485,14 @@ pub(crate) fn register_bootstraps() {
     host_hooks::register_media_headless_bootstrap(ensure_media_headless);
     #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
     host_hooks::register_hot_dlopen_bootstrap(ensure_hot_dlopen_hooks);
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        debug_assertions,
-        feature = "tooling",
-        feature = "devtools",
-        test,
-    ))]
+    #[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
     host_hooks::register_runtime_tooling_bootstrap(ensure_runtime_tooling_hooks);
     #[cfg(all(
         any(target_os = "android", target_os = "ios"),
         any(
             feature = "tooling",
             feature = "hot",
-            all(debug_assertions, feature = "json"),
+            all(debug_assertions, feature = "devtools"),
             test,
         ),
     ))]
@@ -450,11 +513,7 @@ extern "C" fn register_bootstraps_ctor() {
 // SAFETY: ELF `.init_array` holds C-ABI function pointers invoked when the binary or shared
 // library loads (before `main`). `register_bootstraps` only stores static `fn` pointers into
 // uncontended `OnceLock` slots with zero heap allocation, TLS, or OS syscalls.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    all(target_os = "windows", not(target_env = "msvc")),
-))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 #[used]
 #[unsafe(link_section = ".init_array")]
@@ -469,10 +528,16 @@ static REGISTER_HOST_HOOK_BOOTSTRAPS: extern "C" fn() = register_bootstraps_ctor
 #[unsafe(link_section = "__DATA,__mod_init_func")]
 static REGISTER_HOST_HOOK_BOOTSTRAPS: extern "C" fn() = register_bootstraps_ctor;
 
-// SAFETY: PE/COFF `.CRT$XCU` holds C-ABI static initializer pointers invoked by the MSVC CRT
-// before `main`. `register_bootstraps` only stores static `fn` pointers into `OnceLock` slots.
-#[cfg(all(target_os = "windows", target_env = "msvc"))]
+// SAFETY: PE/COFF `.CRT$XCU` holds C-ABI static initializer pointers invoked by the Windows CRT
+// (MSVC, GNU/MinGW, and gnullvm) before `main`, matching `rune-shell/src/open_url/instance.rs`
+// and `rune-window/src/win32/event_loop.rs`. `register_bootstraps` only stores static `fn`
+// pointers into `OnceLock` slots.
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 #[used]
 #[unsafe(link_section = ".CRT$XCU")]
 static REGISTER_HOST_HOOK_BOOTSTRAPS: extern "C" fn() = register_bootstraps_ctor;
+
+#[cfg(test)]
+#[path = "host_hooks_bootstrap_tests.rs"]
+mod tests;

@@ -513,6 +513,7 @@ impl Select {
                     .iter()
                     .map(|opt| (opt.id.clone(), opt.disabled))
                     .collect();
+                let focus_key = trigger_key(&self.key);
                 let current = self.current.clone();
                 let allow_repeat = self.key_repeat;
                 trigger = trigger.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
@@ -530,6 +531,9 @@ impl Select {
                     };
                     if current.as_deref() != Some(next) {
                         step(s, next, tx);
+                        if tx.by_keys() && !tx.blur && tx.cold().is_none_or(|c| c.focus_to.is_none()) {
+                            tx.focus(focus_key.clone(), true);
+                        }
                     }
                     true
                 }));
@@ -663,6 +667,9 @@ impl Select {
         name: String,
         rows: El,
     ) {
+        let highlight_current = self
+            .resolve_active_idx()
+            .is_some_and(|idx| self.current.as_deref() == Some(self.options[idx].id.as_str()));
         let mut surface = self.surface.unwrap_or_else(col).label(name).focus_group();
         apply_opt!(surface; active_key => active_descendant);
         if let Some(target_key) = reveal_key {
@@ -678,6 +685,13 @@ impl Select {
                     .a11y_hidden()
                     .on_mount_handler(TxHandler::any(move |tx| {
                         tx.scroll_into_view_in(scope_key.clone(), target_key.clone());
+                        // `sync_modals` already recorded `Opened::PointerMenu` before `on_mount`,
+                        // so visibly focusing an enabled current option highlights it immediately
+                        // (and lets the first arrow move on) while closing still returns focus to
+                        // the trigger without a ring.
+                        if highlight_current && !tx.focus_visible() {
+                            tx.focus_in(scope_key.clone(), target_key.clone(), true);
+                        }
                         tx.live_only();
                     })),
             );

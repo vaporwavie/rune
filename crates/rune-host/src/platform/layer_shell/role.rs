@@ -152,13 +152,8 @@ impl LayerSurface {
                 return Err(NewError::NoActiveLock);
             }
         };
-        let seat = globals.bind_seat(&qh);
-        let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
-        let pointer_gestures = want_overlay_pointer.then(|| globals.pointer_gestures()).flatten();
-        let text_input = globals
-            .text_input_manager()
-            .zip(seat.as_ref())
-            .map(|(manager, seat)| manager.get_text_input(seat, &qh, ()));
+        let (seat_token, seat_pending) =
+            globals.register_seat_surface(surface.clone(), want_overlay_pointer, want_keys);
         let mut idle_inhibit = idle_inhibit_machine::State::Idle;
         let mut idle_inhibitor = None;
         if options.inhibit_idle
@@ -196,9 +191,6 @@ impl LayerSurface {
             want_overlay_pointer,
             want_catcher_pointer: false,
             want_keys,
-            shapes,
-            pointer_gestures,
-            text_input,
             idle_inhibit,
             idle_inhibitor,
             scale,
@@ -222,7 +214,8 @@ impl LayerSurface {
         let mut this = LayerSurface {
             namespace: namespace.to_owned(),
             regions: std::cell::RefCell::new(None),
-            seat,
+            seat_token,
+            seat_pending,
             options: options.clone(),
             pointer_edge: crate::PointerEdgePolicy::Clamp,
             layer_config: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
@@ -233,11 +226,13 @@ impl LayerSurface {
             role,
             surface,
             current_scale,
+            staged: placement::StagedSurfaceState::default(),
             display: display.display,
             seen_drain_gen,
             close_reason: None,
             wake: None,
             secure_focus: false,
+            popup_parent: None,
             key_watchdog: None,
             #[cfg(any(test, feature = "test-hooks"))]
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
@@ -249,5 +244,65 @@ impl LayerSurface {
             return Err(NewError::Unavailable);
         }
         Ok(this)
+    }
+}
+
+/// Snapshot of a live Wayland `zwlr_layer_surface_v1` published into `overlay::SharedCore` so
+/// `PopupHost::bind_overlay` can parent `xdg_popup` menus to it on the owning UI thread.
+///
+/// Raw Wayland pointers are stored with exposed provenance as `usize` so `SharedCore` remains
+/// `Send + Sync`; `PopupHost` verifies the owning display thread before reconstructing them, and
+/// `LayerSurface::drop` clears the slot and tears down child popups before destroying the surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub struct LayerPopupParent {
+    pub display_ptr: usize,
+    pub layer_surface_ptr: usize,
+    pub surface_id: u32,
+    pub logical_size: (i32, i32),
+    pub scale: f32,
+    /// Latest `(seat_global_name, serial, kind_tag)` press observed on this layer surface
+    /// (`0` = pointer, `1` = touch, `2` = keyboard).
+    pub last_press: Option<(u32, u32, u8)>,
+}
+
+/// Shared slot holding the current [`LayerPopupParent`] for one overlay, if live.
+#[doc(hidden)] pub type LayerPopupSlot = Arc<std::sync::Mutex<Option<LayerPopupParent>>>;
+
+impl LayerSurface {
+    /// Connects this layer surface to its overlay's shared popup-parent slot and publishes the
+    /// initial snapshot.
+    #[doc(hidden)] pub fn set_popup_parent_slot(&mut self, slot: LayerPopupSlot, logical_size: (f32, f32)) {
+        let w = (logical_size.0.round() as i64).clamp(1, i64::from(i32::MAX)) as i32;
+        let h = (logical_size.1.round() as i64).clamp(1, i64::from(i32::MAX)) as i32;
+        self.popup_parent = Some((slot, (w, h)));
+        self.publish_popup_parent();
+    }
+
+    /// Updates the published [`LayerPopupParent`] snapshot (or clears it once closing/closed).
+    #[doc(hidden)] pub fn publish_popup_parent(&self) {
+        let Some((slot, logical_size)) = &self.popup_parent else { return };
+        let next = if self.globals.is_dead()
+            || self.state.readiness.closed()
+            || self.state.readiness.closing()
+        {
+            None
+        } else {
+            self.role.layer().map(|layer| LayerPopupParent {
+                display_ptr: self.display.as_ptr().expose_provenance(),
+                layer_surface_ptr: layer.id().as_ptr().expose_provenance(),
+                surface_id: self.surface.id().protocol_id(),
+                logical_size: *logical_size,
+                scale: self.current_scale.as_f32(),
+                last_press: self.state.last_press,
+            })
+        };
+        *crate::sync::lock_unpoisoned(slot) = next;
+    }
+
+    /// Clears the published [`LayerPopupParent`] slot before the underlying proxies are destroyed.
+    #[doc(hidden)] pub fn clear_popup_parent(&mut self) {
+        if let Some((slot, _)) = self.popup_parent.take() {
+            *crate::sync::lock_unpoisoned(&slot) = None;
+        }
     }
 }

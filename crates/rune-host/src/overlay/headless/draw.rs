@@ -25,14 +25,17 @@ use super::ALPHA_EPS;
         return;
     }
     renderer.set_fade_stops(rt.fade_stops());
+    renderer.set_dither(rt.dither());
     if opacity <= ALPHA_EPS || rt.instances.is_empty() {
         renderer.set_element_shaders(&[]);
         renderer.set_layer_masks(&[]);
         renderer.set_layer_motion_blurs(&[]);
         renderer.set_layer_scroll_fade_blurs(&[]);
         renderer.set_layer_drop_shadows(&[]);
+        renderer.set_layer_render_effects(&[]);
         renderer.set_backdrop_filters(&[]);
         renderer.set_effect_backdrops(&[]);
+        renderer.set_spatial_nodes(&[]);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &[], size);
         renderer.draw(encoder, target, clear);
         return;
@@ -77,6 +80,12 @@ use super::ALPHA_EPS;
         let shifted: Vec<_> = rt.layer_drop_shadows().iter().cloned().map(|mut d| { d.shift_instances_from(0, 1); d }).collect();
         renderer.set_layer_drop_shadows(&shifted);
     }
+    if rt.layer_render_effects().is_empty() {
+        renderer.set_layer_render_effects(&[]);
+    } else {
+        let shifted: Vec<_> = rt.layer_render_effects().iter().cloned().map(|mut d| { d.shift_instances_from(0, 1); d }).collect();
+        renderer.set_layer_render_effects(&shifted);
+    }
     if rt.backdrop_filters().is_empty() {
         renderer.set_backdrop_filters(&[]);
     } else {
@@ -89,6 +98,7 @@ use super::ALPHA_EPS;
         let shifted: Vec<_> = rt.effect_backdrops().iter().copied().map(|mut e| { e.at = e.at.saturating_add(1); e }).collect();
         renderer.set_effect_backdrops(&shifted);
     }
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &wrapped, size);
     renderer.draw(encoder, target, clear);
 }

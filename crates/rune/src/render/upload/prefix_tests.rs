@@ -148,6 +148,7 @@ fn build_stream_view(s: &StreamScene, _: &mut Cx<StreamScene>) -> El {
 /// modes, and stops fail-closed on scroll shift, clip change, and portal raising.
 #[test]
 fn runtime_certifies_bit_exact_prefix_and_stops_on_scroll_clip_and_portal() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let dt = 1.0 / 60.0;
     for copies_mode in [false, true] {
         let (scene, _, _) = make_pair_scenes(72, 165.0, "hello", false);
@@ -263,6 +264,7 @@ fn runtime_certifies_prefix_up_to_unlifted_above_node_and_bails_on_lifted_above(
         rt_after.frame(0.0);
         let prev_after = rt_after.instances.clone();
         rt_after.state.tail.set("v1 streaming with unlifted above after tail");
+        rt_after.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt_after.frame(dt);
         let pop_after_idx = rt_after
             .instances
@@ -289,6 +291,7 @@ fn runtime_certifies_prefix_up_to_unlifted_above_node_and_bails_on_lifted_above(
         rt_before.frame(0.0);
         let prev_before = rt_before.instances.clone();
         rt_before.state.tail.set("v1 streaming after unlifted above");
+        rt_before.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt_before.frame(dt);
         let pop_inst0 = rt_before
             .instances
@@ -316,6 +319,7 @@ fn runtime_certifies_prefix_up_to_unlifted_above_node_and_bails_on_lifted_above(
         rt_lifted.set_paint_keep_copies(copies_mode);
         rt_lifted.frame(0.0);
         rt_lifted.state.tail.set("v1 streaming with lifted above");
+        rt_lifted.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt_lifted.frame(dt);
         let p_lifted = rt_lifted.upload_prefix_proof().expect("lifted frame proof");
         assert_eq!(p_lifted.prefix_len, 0, "lifted above node must fail closed to prefix_len == 0");
@@ -612,6 +616,7 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn scroll_shift_and_clip_change_fail_closed_and_resume_on_settled_next_frame() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
@@ -662,6 +667,7 @@ fn scroll_shift_and_clip_change_fail_closed_and_resume_on_settled_next_frame() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
@@ -864,7 +870,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
 
     rig.fast.next_instances_with_prefix(
         paint,
-        Some(vec![tail_slot]),
+        Some(&[tail_slot][..]),
         Some(caller_proof),
         &patched_insts,
     );
@@ -966,7 +972,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
         ..UploadPrefixProof::default()
     };
     next_insts[tail_slot as usize].fill[2] = 0.66;
-    rig.fast.next_instances_with_prefix(paint + 2, Some(vec![tail_slot]), Some(sync_proof), &next_insts);
+    rig.fast.next_instances_with_prefix(paint + 2, Some(&[tail_slot][..]), Some(sync_proof), &next_insts);
     rig.fast.prepare_ui(&gpu.device, &gpu.queue, &mut rig.rt_fast.text.atlas, &next_insts, rig.size);
     assert_eq!(rig.fast.uploads.shadow_stamp.expect("synced stamp").stream_gen, sync_gen);
 
@@ -979,7 +985,7 @@ fn patched_loop_frame_carries_shadow_stamp_with_fresh_stream_gen() {
     let missed_proof = UploadPrefixProof {
         base_stream_gen: sync_before.stream_gen, next_stream_gen: missed_gen, ..sync_proof
     };
-    rig.fast.next_instances_with_prefix(paint + 2, Some(vec![tail_slot]), Some(missed_proof), &missed_insts);
+    rig.fast.next_instances_with_prefix(paint + 2, Some(&[tail_slot][..]), Some(missed_proof), &missed_insts);
     let fast_fmt = rig.fast.format();
     assert_eq!(
         rig.fast.arm_loop(&gpu.device, &gpu.queue, paint + 2, &missed_insts, &[tail_slot], [0.0, 0.0, 0.0, 1.0], rig.size, fast_fmt, true),

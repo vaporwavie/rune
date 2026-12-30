@@ -14,11 +14,12 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_staging::{GrowBuffer, Staging};
 
 use super::{GlyphPackStats, RunKind, set_pipeline_preserving_style_block};
-use crate::{Instance, KIND_RECT, KIND_SHADOW, pass};
+use crate::{Instance, Kind, pack_kind_spatial, pass};
 
 /// Lowers one `Kind::Shadow` instance into an outset, feathered `Kind::Rect` compatible with
 /// `rect_fast.wgsl`.
@@ -58,20 +59,25 @@ pub(crate) fn lower_shadow_to_rect(inst: &Instance) -> Instance {
         radii,
         fill: inst.fill,
         border: [0.0; 4],
-        params: [0.0, KIND_RECT, feather, 1.0],
+        params: [0.0, pack_kind_spatial(Kind::Rect, inst.spatial_id()), feather, 1.0],
         uv,
         clip: inst.clip,
         fade: [0; 4],
     }
 }
 
+/// Minimum slot floor when shrinking `FlatShadows` CPU/GPU buffers (`16 * 128 B = 2 KiB`),
+/// matching the initial allocation in [`sync_slot`].
+pub(super) const MIN_SLOTS: usize = 16;
+pub(super) const MIN_BUFFER_BYTES: u64 = (MIN_SLOTS * std::mem::size_of::<Instance>()) as u64;
+
 /// Lazily allocated GPU vertex buffer holding lowered `Kind::Shadow` instances for one frame.
 pub(crate) struct FlatShadows {
-    slots: Vec<u32>,
-    lowered: Vec<Instance>,
-    prev: Vec<u8>,
-    buffer: Option<GrowBuffer>,
-    dirty: bool,
+    pub(super) slots: Vec<u32>,
+    pub(super) lowered: Vec<Instance>,
+    pub(super) prev: Vec<u8>,
+    pub(super) buffer: Option<GrowBuffer>,
+    pub(super) dirty: bool,
     force_recreate: bool,
 }
 
@@ -101,6 +107,42 @@ impl FlatShadows {
         self.dirty = true;
         self.force_recreate |= force_recreate;
     }
+
+    /// Shrinks an oversized GPU shadow buffer (`4x` immediate / `2x` cooldown via
+    /// [`GrowBuffer::shrink_if_oversized`] down to [`MIN_BUFFER_BYTES`]) and trims oversized CPU
+    /// scratch vectors (`2x` hysteresis down to their `16`-shadow floor). Returns `true` only when
+    /// the GPU buffer was replaced, marking `self` dirty so the next [`sync_slot`] re-uploads.
+    pub(crate) fn shrink_if_oversized(&mut self, device: &rune_gpu::Device) -> bool {
+        let used_bytes = (self.lowered.len() as u64).saturating_mul(std::mem::size_of::<Instance>() as u64);
+        let gpu_replaced = self
+            .buffer
+            .as_mut()
+            .is_some_and(|buf| buf.shrink_if_oversized(device, used_bytes, MIN_BUFFER_BYTES));
+        if gpu_replaced {
+            self.prev.clear();
+            self.dirty = true;
+        }
+        let prev_floor = self.lowered.len().max(MIN_SLOTS).saturating_mul(std::mem::size_of::<Instance>());
+        shrink_vec_2x(&mut self.slots, MIN_SLOTS);
+        shrink_vec_2x(&mut self.lowered, MIN_SLOTS);
+        shrink_vec_2x(&mut self.prev, prev_floor);
+        gpu_replaced
+    }
+
+    /// Logical GPU bytes currently allocated for lowered shadows, or `None` before the first
+    /// shadow frame allocates the vertex buffer.
+    #[inline]
+    pub(crate) fn allocated_gpu_bytes(&self) -> Option<u64> {
+        self.buffer.as_ref().map(|buf| buf.buffer().size())
+    }
+}
+
+#[inline]
+pub(super) fn shrink_vec_2x<T>(vec: &mut Vec<T>, min_cap: usize) {
+    let target = vec.len().max(min_cap);
+    if vec.capacity() > target.saturating_mul(2) {
+        vec.shrink_to(target);
+    }
 }
 
 /// Invalidates any cached shadow upload (including shadow-only `Inactive` frames) so the next
@@ -119,8 +161,7 @@ pub(crate) fn sync_slot(
     staging: &Staging,
     instances: &[Instance],
 ) {
-    let shadow_bits = KIND_SHADOW.to_bits();
-    let has_any = instances.iter().any(|i| i.params[1].to_bits() == shadow_bits);
+    let has_any = instances.iter().any(|i| i.kind() == Some(Kind::Shadow));
     if !has_any {
         if let Some(fs) = slot.as_mut() {
             fs.slots.clear();
@@ -134,7 +175,7 @@ pub(crate) fn sync_slot(
     fs.slots.clear();
     fs.lowered.clear();
     for (idx, inst) in instances.iter().enumerate() {
-        if inst.params[1].to_bits() == shadow_bits
+        if inst.kind() == Some(Kind::Shadow)
             && let Ok(slot_idx) = u32::try_from(idx)
         {
             fs.slots.push(slot_idx);
@@ -148,7 +189,7 @@ pub(crate) fn sync_slot(
             "flat shadows",
             rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             std::mem::size_of::<Instance>(),
-            fs.lowered.len().max(16),
+            fs.lowered.len().max(MIN_SLOTS),
             0,
         )
     });
@@ -175,9 +216,35 @@ const fn is_rect_run(kind: RunKind) -> bool {
     )
 }
 
+static WARNED_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+#[cold]
+#[inline(never)]
+fn warn_unsupported_kind(kind: RunKind) {
+    if WARNED_UNSUPPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let msg = format!(
+        "Uber::FlatCore skipped unsupported primitive {kind:?} because `uber-shaders` is disabled; enable `uber-shaders` on `rune` to render non-flat primitives"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    rune_core::eprintln_lossy!("rune: {msg} (further warnings suppressed)");
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::warn_1(&format!("rune: {msg} (further warnings suppressed)").into());
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderPipelineFallback,
+        None,
+        &msg,
+    );
+}
+
 /// Draws `run` under `Uber::FlatCore`, emitting `Kind::Rect` runs from `instances`, lowered
 /// `Kind::Shadow` runs from `flat_shadows`, and skipping non-rect markers/primitives so
-/// `rect_fast.wgsl` never paints solid boxes over layer markers or uncompacted glyphs.
+/// `rect_fast.wgsl` never paints solid boxes over layer markers or uncompacted glyphs (emitting
+/// a one-shot warning and `ShaderPipelineFallback` diagnostic the first time a primitive is
+/// skipped).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_wide_flat_run(
     raw_pass: &mut rune_gpu::RenderPass<'_>,
@@ -217,7 +284,7 @@ pub(super) fn draw_wide_flat_run(
                 }
             }
             *local_draws = local_draws.saturating_add(1);
-            raw_pass.draw(0..4, seg_start..i);
+            raw_pass.draw(0..crate::draw::FAST_SHAPE_VERTICES, seg_start..i);
         } else if kind == RunKind::Shadow
             && let Some(fs) = flat_shadows
             && let Some(buf) = fs.buffer.as_ref()
@@ -245,9 +312,12 @@ pub(super) fn draw_wide_flat_run(
             }
             *local_draws = local_draws.saturating_add(1);
             let s = first_idx as u32;
-            raw_pass.draw(0..4, s..s + count);
+            raw_pass.draw(0..crate::draw::FAST_SHAPE_VERTICES, s..s + count);
             i += count;
         } else {
+            if !WARNED_UNSUPPORTED.load(Ordering::Relaxed) {
+                warn_unsupported_kind(kind);
+            }
             i += 1;
         }
     }

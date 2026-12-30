@@ -10,10 +10,13 @@
 
 #[cfg(target_os = "android")]
 mod a11y;
+pub(crate) mod auth;
 #[cfg(test)]
 mod accessibility_prefs_tests;
 #[cfg(test)]
 mod back_gesture_tests;
+#[cfg(test)]
+mod background_poll_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
 #[cfg(all(test, not(target_os = "android")))]
@@ -30,12 +33,18 @@ mod color_scheme_tests;
 pub(crate) mod commit_content;
 #[cfg(test)]
 mod commit_content_tests;
+#[cfg(test)]
+mod device_signals_tests;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod dirs;
 #[cfg(test)]
 mod dirs_tests;
 #[cfg(target_os = "android")]
 mod document;
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod document_file;
+#[cfg(all(test, unix))]
+mod document_tests;
 pub(crate) mod editor;
 #[cfg(test)]
 mod editor_tests;
@@ -56,6 +65,8 @@ pub(crate) mod ime_window;
 #[cfg(test)]
 mod ime_sync_tests;
 #[cfg(test)]
+mod ime_composing_caret_tests;
+#[cfg(test)]
 mod ime_window_tests;
 pub(crate) mod input;
 #[cfg(test)]
@@ -66,8 +77,10 @@ mod incoming_share_tests;
 pub(crate) mod links;
 #[cfg(test)]
 mod links_tests;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(test, unix)))]
 mod logcat;
+#[cfg(all(test, unix))]
+mod logcat_tests;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
@@ -76,6 +89,9 @@ mod media_jni;
 pub(crate) mod memory;
 #[cfg(test)]
 mod memory_tests;
+pub(crate) mod notify;
+#[cfg(test)]
+mod notify_tests;
 mod page;
 pub(crate) mod perf_hint;
 #[cfg(test)]
@@ -90,12 +106,17 @@ mod prewarm_tests;
 #[cfg(test)]
 mod saved_state_tests;
 #[cfg(target_os = "android")]
+pub(crate) mod pay_jni;
+#[cfg(target_os = "android")]
 mod presence_jni;
 pub(crate) mod selection;
 #[cfg(target_os = "android")]
 mod selection_jni;
 #[cfg(test)]
 mod selection_tests;
+pub(crate) mod share;
+#[cfg(test)]
+mod share_tests;
 #[cfg(target_os = "android")]
 mod spell_jni;
 pub(crate) mod stack;
@@ -105,6 +126,8 @@ mod stack_tests;
 pub(crate) mod surface;
 pub(crate) mod touch;
 #[cfg(test)]
+mod touch_latency_tests;
+#[cfg(test)]
 mod touch_tests;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod widget;
@@ -112,14 +135,16 @@ pub(crate) mod widget;
 mod widget_tests;
 
 #[cfg(target_os = "android")]
-pub(crate) use bridge::open_url;
+pub(crate) use bridge::{open_in_app_browser, open_url};
+#[cfg(target_os = "android")]
+pub use bridge::{application_context, java_vm};
 #[cfg(target_os = "android")]
 pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
 #[cfg(target_os = "android")]
 pub use widget::{notify_widget_view_data_changed, request_widget_update};
 #[cfg(target_os = "android")]
 #[doc(hidden)]
-pub use host::jni_on_load;
+pub use host::{jni_on_load, jni_on_load_with_options};
 #[cfg(target_os = "android")]
 #[allow(unused_imports)]
 pub(crate) use host::{notify_opened, run, run_windows};
@@ -144,7 +169,6 @@ pub(crate) fn ensure_target_host_hooks() {
             clear: bridge::clipboard_clear,
         },
     );
-    #[cfg(feature = "desktop-shell")]
     crate::credentials::android::register_hooks(crate::credentials::android::AndroidCredHooks {
         get: credentials_jni::get,
         set: credentials_jni::set,
@@ -156,5 +180,6 @@ pub(crate) fn ensure_target_host_hooks() {
         android_run_windows: host::run_windows,
         android_notify_opened: host::notify_opened,
         android_open_url: open_url,
+        android_open_in_app_browser: open_in_app_browser,
     });
 }

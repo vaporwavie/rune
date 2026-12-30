@@ -408,13 +408,17 @@ fn build_cpu_scene(
     let mut scene = Scene::new(&core.instances, &core.text.atlas, &core.images, size, clear)
         .lcd(lcd)
         .srgb_blend(core.srgb_blend())
+        .dither(core.dither())
         .fade_stops(core.fade_stops())
         .backdrop_filters(core.backdrop_filters())
+        .layer_render_effects(core.layer_render_effects())
         .effect_backdrops(core.effect_backdrops())
         .native_surfaces(!core.surfaces.is_empty())
         .compositor(has_compositor)
         .effects_unchanged(effects_unchanged)
         .font_smoothing(core.font_smoothing());
+    let spatial_nodes = core.spatial_nodes();
+    if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
     if degraded {
         scene = scene.degraded(true);
     }

@@ -4,6 +4,7 @@
 //! result rounded back to 8 bits after every instance. A layer drawn to its own target draws into
 //! a scratch tile holding what an `Rgba16Float` texel holds, composited at its end.
 
+mod cold;
 mod cutout;
 mod exec;
 mod fp16;
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use glyph::Pow;
 use scratch::Scratch;
-use segments::{Occluder, Segment, centres, row_segments};
+use segments::{Occluder, Segment, row_segments};
 use surface::Surface;
 
 pub(super) use exec::{Exec, Spawn};
@@ -34,16 +35,18 @@ pub(super) use glyph::lcd_mean_exact;
 pub(super) use scratch::ScratchPool;
 #[cfg(test)]
 pub(super) use scratch::ScratchPoolStats;
+#[cfg(test)]
+pub(crate) use segments::{segment_count_for_test, single_segment_summary_for_test};
 pub(super) use shadow_spans::{safe_solid_radii, ulp_pad};
 
 use super::backdrop;
-use super::bin::{Barrier, Bins, Solid, TILE_H, TILE_W, interior};
-use super::blend::{self, q};
+use super::bin::{Barrier, Bins, Show, Solid, TILE_H, TILE_W, interior};
+use super::blend::q;
 use super::cache::LayerCache;
 use super::effect::{self, CpuEffectHook, CpuEffectLayer, CpuEffectScratch};
 use super::shade::{self, Clip};
 use super::{Report, Scene, Target};
-use rune_paint::{Instance, Kind, shader_consts};
+use rune_paint::{Instance, Kind};
 
 const TILE_PX: usize = (TILE_W * TILE_H) as usize;
 
@@ -84,8 +87,12 @@ pub(super) fn run_with_cache(
     ctx: RunScratch<'_, '_>,
 ) -> Report {
     let RunScratch { cached, blur, effect_scratch, mut effect_hook } = ctx;
-    let clear = scene.clear.map(|c| c.clamp(0.0, 1.0) * 255.0);
-    let clear = [q(clear[2]), q(clear[1]), q(clear[0]), q(clear[3])];
+    let clear = if scene.linear_target() {
+        crate::software_fx::blend::encode_bgra_linear(scene.clear)
+    } else {
+        let c = scene.clear.map(|c| c.clamp(0.0, 1.0) * 255.0);
+        [q(c[2]), q(c[1]), q(c[0]), q(c[3])]
+    };
     let mut report = Report { threads: exec.threads(), ..Report::default() };
     if tiles.is_empty() { return report; }
     let mut local_effect = CpuEffectScratch::default();
@@ -230,7 +237,18 @@ pub(super) fn run_with_cache(
                     let b = bins.bounds[*at as usize];
                     let shown = effect::tiles_overlap_bounds(&barrier_tiles, bins.cols, b);
                     let began = rune_core::time::now();
-                    if shown {
+                    if shown && scene.linear_target() {
+                        let dec = crate::software_fx::blend::srgb_decode_table();
+                        blur.compute(*at, rec, scene.size, wide, |x, y| {
+                            let off = y as usize * stride + x as usize * 4;
+                            [
+                                dec[px[off + 2] as usize],
+                                dec[px[off + 1] as usize],
+                                dec[px[off] as usize],
+                                backdrop::BYTE_TO_UNORM[px[off + 3] as usize],
+                            ]
+                        });
+                    } else if shown {
                         blur.compute(*at, rec, scene.size, wide, |x, y| {
                             let off = y as usize * stride + x as usize * 4;
                             [
@@ -361,6 +379,9 @@ impl Painter<'_, '_> {
     #[inline]
     fn put(&mut self, x: u32, y: u32, c: [f32; 4]) {
         if self.depth == 0 {
+            if self.scene.sw_fx.enabled && (!self.scene.srgb_blend || self.scene.sw_fx.root_additive) {
+                return self.put_sw_root(x, y, c);
+            }
             // Under half a step in every channel it rounds to nothing and leaves the pixel as is:
             // a shadow's tail, a glyph's faintest edge.
             if c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5 { return; }
@@ -378,6 +399,9 @@ impl Painter<'_, '_> {
     #[inline]
     pub(super) fn put_mode(&mut self, x: u32, y: u32, c: [f32; 4], mode: rune_core::BlendMode) {
         if self.depth == 0 {
+            if self.scene.sw_fx.enabled {
+                return self.put_mode_sw_root(x, y, c, mode);
+            }
             if mode.preserves_transparent_source() && c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5 {
                 return;
             }
@@ -387,28 +411,23 @@ impl Painter<'_, '_> {
         let top = &mut self.layers[self.depth - 1];
         let d = &mut top.px[s];
         let c = f16x4(sanitize_layer_rgba(c));
-        *d = f16x4(sanitize_layer_rgba(mode.blend_premul_f32(c, *d)));
-    }
-
-    fn put_lerp(&mut self, x: u32, y: u32, col: [f32; 4], cov: f32) {
-        let cov = unit_opacity(cov);
-        if self.depth == 0 {
-            if cov * 255.0 <= 0.5 { return; }
-            return self.surface.lerp(x, y, col, cov);
-        }
-        if cov <= 0.0 { return; }
-        let s = self.slot(x, y);
-        let top = &mut self.layers[self.depth - 1];
-        let d = &mut top.px[s];
-        let src = f16x4(sanitize_layer_rgba(col.map(|v| v * cov)));
-        let keep = 1.0 - cov;
-        *d = f16x4(sanitize_layer_rgba(std::array::from_fn(|ch| src[ch] + d[ch] * keep)));
+        let out = if self.scene.sw_fx.enabled {
+            crate::software_fx::skia_blend_premul_f32(mode, c, *d)
+        } else {
+            mode.blend_premul_f32(c, *d)
+        };
+        *d = f16x4(sanitize_layer_rgba(out));
     }
 
     fn put_span(&mut self, x0: u32, x1: u32, y: u32, c: [f32; 4]) {
         if x1 <= x0 { return; }
         self.stats.span_px += u64::from(x1 - x0);
-        if self.depth == 0 { return self.surface.span(x0, x1, y, c); }
+        if self.depth == 0 {
+            if self.scene.sw_fx.enabled && (!self.scene.srgb_blend || self.scene.sw_fx.root_additive) {
+                return self.put_span_sw_root(x0, x1, y, c);
+            }
+            return self.surface.span(x0, x1, y, c);
+        }
         let c16 = f16x4(sanitize_layer_rgba(c));
         let top = &mut self.layers[self.depth - 1];
         let (row, x0t) = (((y - self.tile[1]) * TILE_W) as usize, self.tile[0]);
@@ -421,72 +440,50 @@ impl Painter<'_, '_> {
 
     /// Draws instance `n` over pixels `r` (inside its bounds and this tile).
     fn draw(&mut self, n: u32, r: [u32; 4]) {
-        let i = &self.scene.instances[n as usize];
+        let raw = &self.scene.instances[n as usize];
         self.n = n;
-        match i.kind() {
-            Some(Kind::Layer) => self.open(n),
-            Some(Kind::LayerEnd) => match self.bins.scope.get(&n).copied() {
-                Some(p) if self.bins.layers[p as usize].turn.is_some() => self.turned(p as usize, r),
-                Some(p) if self.bins.layers[p as usize].cpu_effect => self.cpu_effect_layer(p as usize, r),
-                Some(p) if self.bins.layers[p as usize].cache_ref.is_some() => self.cached_layer(p as usize, r),
-                Some(p) if matches!(self.bins.layers[p as usize].show, super::bin::Show::InlineCutout(_)) => self.inline_cutout(p as usize, r),
-                _ => self.close(i, r),
-            },
-            Some(Kind::Glyph) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.glyph(i, r, &clip); }
-            Some(Kind::Image) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.image(i, r, &clip); }
-            Some(kind @ (Kind::Rect | Kind::Gradient)) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.shaded(i, kind, r, &clip, interior(i)); }
-            Some(Kind::Shadow) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.shadow(i, r, &clip); }
-            Some(Kind::Radial) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
-                let solid = (i.uv[2] != 0.0 || i.uv[3] == 0.0).then(|| Solid {
-                    edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]],
-                    radii: i.radii,
-                    inset: i.params[2].max(shader_consts::SOFT_MIN),
-                });
-                self.shaded(i, Kind::Radial, r, &clip, solid);
-            }
-            Some(Kind::Segment) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
-                self.segment(i, r, &clip);
-            }
-            Some(Kind::Triangle) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
-                self.triangle(i, r, &clip);
-            }
-            Some(Kind::Inset) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
-                if i.params[2] >= shader_consts::INSET_SHARP_SIGMA
-                    && i.params[2].is_finite()
-                    && i.params[0].is_finite()
-                    && i.uv[0].is_finite()
-                    && i.uv[1].is_finite()
-                {
-                    self.inset_blurred(i, r, &clip);
-                } else {
-                    self.inset_sharp(i, r, &clip);
+        let Some(kind) = raw.kind() else { return };
+        match kind {
+            Kind::Layer => { self.open(n); return; }
+            Kind::LayerEnd => {
+                if let Some(&p) = self.bins.scope.get(&n) {
+                    let l = &self.bins.layers[p as usize];
+                    let special = l.turn.is_some()
+                        || l.cpu_effect
+                        || l.cache_ref.is_some()
+                        || matches!(l.show, Show::InlineCutout(_));
+                    if special {
+                        self.close_special(p as usize, r);
+                        return;
+                    }
                 }
+                self.close(raw, r);
+                return;
             }
-            Some(Kind::Dashed) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
-                if i.uv[3] > 0.5 {
-                    self.shaded(i, Kind::Dashed, r, &clip, None);
-                } else {
-                    self.dashed(i, r, &clip);
-                }
-            }
-            Some(Kind::BackdropBlur) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.backdrop(i, r, &clip); }
-            Some(Kind::Effect) => {
-                if !self.scene.cpu_effects && let Some(fb) = i.effect_fallback_rect() {
-                    let clip = Clip::of_stops(&fb, self.scene.fade_stops);
-                    self.shaded(&fb, Kind::Rect, r, &clip, interior(&fb));
-                }
-            }
-            None => {}
+            _ => {}
+        }
+        if let Some(mode) = self.scene.instance_blend_at(n) {
+            self.draw_with_blend(raw, kind, r, mode);
+            return;
+        }
+        let sid = raw.spatial_id();
+        if sid != 0 {
+            self.draw_spatial(raw, kind, sid, r);
+            return;
+        }
+        let clip = Clip::of_stops(raw, self.scene.fade_stops);
+        match kind {
+            Kind::Glyph => self.glyph(raw, r, &clip),
+            Kind::Image => self.image(raw, r, &clip),
+            Kind::Rect | Kind::Gradient => self.shaded(raw, kind, r, &clip, interior(raw)),
+            Kind::Shadow => self.shadow(raw, r, &clip),
+            _ => self.draw_cold(raw, kind, 0, r, &clip),
         }
     }
 
     /// A box kind pixel by pixel through `shade::boxes`, with `solid`'s interior in one colour per
     /// row where the clip is whole or vertically faded with constant row alpha.
+    #[inline(never)]
     fn shaded(&mut self, i: &Instance, kind: Kind, r: [u32; 4], clip: &Clip, solid: Option<Solid>) {
         let gradient_row = kind == Kind::Gradient && i.params[0] <= 0.0;
         let (dither, srgb_blend) = (self.dither_on(), self.scene.srgb_blend);
@@ -539,56 +536,6 @@ impl Painter<'_, '_> {
         self.segs = segs;
     }
 
-    /// A `KIND_DASHED` border (`!(i.uv[3] > 0.5)`): skips the hollow interior strictly inside
-    /// `soft + bw` where `ring == 0.0`, avoiding `sd_rounded` and `ring_arc` there. Text
-    /// decorations (`i.uv[3] > 0.5`) never take this path.
-    fn dashed(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
-        let bw = i.params[0];
-        let soft = i.params[2].max(shader_consts::SOFT_MIN);
-        let edges = [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]];
-        if bw == 0.0 && soft.is_finite() && edges.iter().all(|v| v.is_finite()) && i.radii.iter().all(|v| v.is_finite()) {
-            return;
-        }
-        let hole = (bw > 0.0
-            && bw.is_finite()
-            && soft.is_finite()
-            && i.rect[2] > 0.0
-            && i.rect[3] > 0.0
-            && edges.iter().all(|v| v.is_finite())
-            && i.radii.iter().all(|v| v.is_finite()))
-        .then(|| Solid {
-            edges,
-            radii: shadow_spans::safe_solid_radii(i.radii, edges),
-            inset: soft + bw + shadow_spans::ulp_pad(edges),
-        });
-        let segs = self.segments(r, None, clip);
-        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
-            if seg.vis.is_empty() {
-                continue;
-            }
-            let py = y as f32 + 0.5;
-            let row_alpha = seg.row_alpha(clip, py);
-            if row_alpha <= 0.0 {
-                continue;
-            }
-            let whole = seg.whole;
-            let (ha, hb) = match &hole {
-                Some(h) => centres(h.span(py), r[0], r[2]),
-                None => (r[2], r[2]),
-            };
-            for (va, vb) in seg.vis.iter() {
-                for x in va..ha.clamp(va, vb) {
-                    self.pixel(i, Kind::Dashed, clip, whole, row_alpha, x, y);
-                }
-                for x in hb.clamp(va, vb)..vb {
-                    self.pixel(i, Kind::Dashed, clip, whole, row_alpha, x, y);
-                }
-            }
-        }
-        self.segs = segs;
-    }
-
-    #[inline]
     fn pixel(&mut self, i: &Instance, kind: Kind, clip: &Clip, whole: (f32, f32), row_alpha: f32, x: u32, y: u32) {
         let p = [x as f32 + 0.5, y as f32 + 0.5];
         let c = shade::boxes_dithered(i, kind, p, self.dither_on(), self.scene.srgb_blend);
@@ -597,116 +544,6 @@ impl Painter<'_, '_> {
         self.stats.shaded_px += 1;
         if a > 0.0 { self.put(x, y, c.map(|v| v * a)); }
     }
-
-    /// A `KIND_BACKDROP_BLUR`'s composite, from the blur painted before it.
-    fn backdrop(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
-        let Some(b) = self.blurred.valid_for(self.n) else { return };
-        let opacity = unit_opacity(i.fill[3]);
-        if opacity <= 0.0 || (self.depth == 0 && blend::steps(opacity) <= 0.0) { return; }
-        let filter = (i.params[2] == rune_paint::BACKDROP_FILTER_PARAM)
-            .then(|| self.scene.backdrop_filter_at(self.n))
-            .flatten();
-        let srgb_blend = self.scene.srgb_blend;
-        let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
-        let clip_guard = backdrop::ClipGuard::new(clip, i.fade == [0; 4]);
-        let segs = self.segments(r, backdrop::interior(i), clip);
-        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
-            if seg.vis.is_empty() { continue; }
-            let py = y as f32 + 0.5;
-            let row_alpha = seg.row_alpha(clip, py);
-            if !(row_alpha > 0.0) { continue; }
-            let cov = unit_opacity(opacity * row_alpha);
-            if cov <= 0.0 { continue; }
-            let (steps_cov, keep) = if self.depth == 0 {
-                let sc = blend::steps(cov);
-                if sc <= 0.0 { continue; }
-                (sc, if sc == 255.0 { 0.0 } else { 1.0 - sc / 255.0 })
-            } else {
-                (0.0, 1.0 - cov)
-            };
-            let Some(mut row) = backdrop::BlurredRow::new(b, py) else { break };
-            let qy = py - i.rect[1] - half[1];
-            let (whole, (ia, ib)) = match clip_guard.narrow(seg.whole, py, seg.faded) {
-                None => (seg.whole, seg.solid),
-                Some(w) => {
-                    let (ca, cb) = centres(w, r[0], r[2]);
-                    let (sa, sb) = (seg.solid.0.max(ca), seg.solid.1.min(cb));
-                    (w, if sa < sb { (sa, sb) } else { (r[2], r[2]) })
-                }
-            };
-            for (va, vb) in seg.vis.iter() {
-                let left_end = ia.clamp(va, vb);
-                if va < left_end {
-                    self.backdrop_edge(&mut row, i, half, qy, clip, whole, row_alpha, opacity, filter, srgb_blend, py, y, va..left_end);
-                }
-                let mid_a = ia.max(va);
-                let mid_b = ib.min(vb);
-                if mid_b > mid_a {
-                    self.backdrop_interior(&mut row, mid_a, mid_b, y, cov, steps_cov, keep, filter, srgb_blend);
-                }
-                let right_start = ib.clamp(va, vb);
-                if right_start < vb {
-                    self.backdrop_edge(&mut row, i, half, qy, clip, whole, row_alpha, opacity, filter, srgb_blend, py, y, right_start..vb);
-                }
-            }
-        }
-        self.segs = segs;
-    }
-
-    #[inline]
-    fn backdrop_edge(
-        &mut self,
-        row: &mut backdrop::BlurredRow<'_>,
-        i: &Instance,
-        half: [f32; 2],
-        qy: f32,
-        clip: &Clip,
-        whole: (f32, f32),
-        row_alpha: f32,
-        opacity: f32,
-        filter: Option<rune_core::color_matrix::ColorMatrix>,
-        srgb_blend: bool,
-        py: f32,
-        y: u32,
-        xs: std::ops::Range<u32>,
-    ) {
-        for x in xs {
-            let (col, cov) = row.composite_edge(
-                x as f32 + 0.5, py, qy, i, half, clip, whole, row_alpha, opacity, filter, srgb_blend,
-            );
-            if cov > 0.0 {
-                self.stats.shaded_px += 1;
-                self.put_lerp(x, y, col, cov);
-            }
-        }
-    }
-
-    #[inline]
-    fn backdrop_interior(
-        &mut self,
-        row: &mut backdrop::BlurredRow<'_>,
-        x0: u32,
-        x1: u32,
-        y: u32,
-        cov: f32,
-        steps_cov: f32,
-        keep: f32,
-        filter: Option<rune_core::color_matrix::ColorMatrix>,
-        srgb_blend: bool,
-    ) {
-        self.stats.span_px += u64::from(x1 - x0);
-        if self.depth == 0 {
-            let dst = self.surface.row(x0, y, x1 - x0);
-            row.composite_bgra_row(dst, x0, cov, steps_cov, keep, filter, srgb_blend);
-            return;
-        }
-        let top = &mut self.layers[self.depth - 1];
-        let row_off = ((y - self.tile[1]) * TILE_W) as usize;
-        let x0t = self.tile[0];
-        let dst = &mut top.px[row_off + (x0 - x0t) as usize..row_off + (x1 - x0t) as usize];
-        row.composite_f16_row(dst, x0, cov, keep, filter, srgb_blend);
-    }
-
 }
 
 /// Clamps a layer or backdrop opacity to `0.0..=1.0`, mapping `NaN` and `-0.0` to `+0.0`.

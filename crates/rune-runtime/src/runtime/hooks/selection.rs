@@ -47,6 +47,9 @@ use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, paint, selectable, type
     #[doc(hidden)] pub press_selection_for:
         fn(&mut RuntimeCore, Option<usize>, f32, f32, bool),
     #[doc(hidden)] pub selection_drag: fn(&mut RuntimeCore, f32, f32),
+    #[doc(hidden)] pub step_text_drag_move: fn(&mut RuntimeCore, &dyn ViewDriver, f32, f32, bool),
+    #[doc(hidden)] pub handoff_text_drag_to_drag_out: fn(&mut RuntimeCore, (f32, f32)) -> bool,
+    #[doc(hidden)] pub finish_text_drag_on_release: fn(&mut RuntimeCore, f32, f32) -> bool,
     #[doc(hidden)] pub edge_scroll_moved: fn(&mut RuntimeCore, f32, f32),
     #[doc(hidden)] pub fire_edge_scroll: fn(&mut RuntimeCore),
     #[doc(hidden)] pub paint_selectable_text: fn(
@@ -98,6 +101,58 @@ use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, paint, selectable, type
 
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 static SELECTION_HOOK: HookSlot<SelectionHooks> = HookSlot::new();
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+pub(crate) type RawSelectablePaintFn = fn(
+    &mut RuntimeCore,
+    &mut paint::state::TextLeaf,
+    &[(usize, usize, usize)],
+    &[(usize, usize, usize)],
+);
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+pub(crate) type SortedSelectablePaintFn = fn(
+    &mut RuntimeCore,
+    &mut paint::state::TextLeaf,
+    selectable::SortedSelectionRanges<'_>,
+    &[(usize, usize, usize)],
+);
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+static SELECTION_PAINT_SORTED_HOOK: HookSlot<(RawSelectablePaintFn, SortedSelectablePaintFn)> =
+    HookSlot::new();
+
+/// Registers a sorted-range counterpart paired with `raw` so
+/// [`RuntimeCore::paint_selectable_text_sorted`] uses `O(log S)` lookups whenever `raw` is the
+/// active `SelectionPaintHooks::paint_selectable_text` callback, without changing `SelectionHooks`
+/// or `SelectionPaintHooks`.
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+#[doc(hidden)] pub fn register_selection_paint_sorted_hook(
+    raw: fn(
+        &mut RuntimeCore,
+        &mut paint::state::TextLeaf,
+        &[(usize, usize, usize)],
+        &[(usize, usize, usize)],
+    ),
+    sorted: fn(
+        &mut RuntimeCore,
+        &mut paint::state::TextLeaf,
+        selectable::SortedSelectionRanges<'_>,
+        &[(usize, usize, usize)],
+    ),
+) {
+    SELECTION_PAINT_SORTED_HOOK.register((raw, sorted));
+}
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+#[inline]
+pub(crate) fn resolve_sorted_selectable_paint(
+    active_raw: RawSelectablePaintFn,
+    pair: Option<(RawSelectablePaintFn, SortedSelectablePaintFn)>,
+) -> Option<SortedSelectablePaintFn> {
+    let (expected_raw, sorted) = pair?;
+    std::ptr::fn_addr_eq(active_raw, expected_raw).then_some(sorted)
+}
 
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 #[cfg(any(target_os = "ios", target_os = "windows", any(test, feature = "test-helpers")))]
@@ -188,6 +243,9 @@ fn register_selection_cold() {
         set_caret_browse_selection: RuntimeCore::set_caret_browse_selection_impl,
         press_selection_for: RuntimeCore::press_selection_for_impl,
         selection_drag: RuntimeCore::selection_drag_impl,
+        step_text_drag_move: RuntimeCore::step_text_drag_move_impl,
+        handoff_text_drag_to_drag_out: RuntimeCore::handoff_text_drag_to_drag_out_impl,
+        finish_text_drag_on_release: RuntimeCore::finish_text_drag_on_release_impl,
         edge_scroll_moved: RuntimeCore::edge_scroll_moved_impl,
         fire_edge_scroll: RuntimeCore::fire_edge_scroll_impl,
         paint_selectable_text: paint_selectable_text_dispatch,
@@ -456,6 +514,35 @@ impl RuntimeCore {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn step_text_drag_move(
+        &mut self,
+        app: &dyn ViewDriver,
+        x: f32,
+        y: f32,
+        allow_start_and_handoff: bool,
+    ) {
+        if let Some(h) = selection() {
+            (h.step_text_drag_move)(self, app, x, y, allow_start_and_handoff);
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn handoff_text_drag_to_drag_out(&mut self, at: (f32, f32)) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.handoff_text_drag_to_drag_out)(self, at)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn finish_text_drag_on_release(&mut self, x: f32, y: f32) -> bool {
+        let Some(h) = selection() else {
+            return false;
+        };
+        (h.finish_text_drag_on_release)(self, x, y)
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn edge_scroll_moved(&mut self, x: f32, y: f32) {
         if let Some(h) = selection() {
             (h.edge_scroll_moved)(self, x, y);
@@ -478,6 +565,35 @@ impl RuntimeCore {
     ) {
         if let Some(h) = selection() {
             (h.paint_selectable_text)(self, leaf, sel_ranges, mark_ranges);
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn paint_selectable_text_sorted(
+        &mut self,
+        leaf: &mut paint::state::TextLeaf,
+        sel_ranges: selectable::SortedSelectionRanges<'_>,
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
+        if let Some(h) = selection() {
+            #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+            if std::ptr::fn_addr_eq(
+                h.paint_selectable_text,
+                paint_selectable_text_dispatch as RawSelectablePaintFn,
+            ) {
+                // Load `selection_paint()` before reading the paired slot so its bootstrap
+                // publishes `SELECTION_PAINT_SORTED_HOOK` first (Acquire/Release ordering).
+                let active = super::paint::selection_paint().paint_selectable_text;
+                if let Some(sorted) =
+                    resolve_sorted_selectable_paint(active, SELECTION_PAINT_SORTED_HOOK.get().copied())
+                {
+                    sorted(self, leaf, sel_ranges, mark_ranges);
+                    return;
+                }
+                active(self, leaf, sel_ranges.as_slice(), mark_ranges);
+                return;
+            }
+            (h.paint_selectable_text)(self, leaf, sel_ranges.as_slice(), mark_ranges);
         }
     }
 

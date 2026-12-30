@@ -41,7 +41,7 @@ fn make_layer(planned: Planned, blur: f32) -> Layer {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
-        isolated: false,
+        isolated: false, filter: crate::LayerFilter::Linear, mips: false,
         blur,
         blur_atlas: false,
         shader: None,
@@ -50,7 +50,7 @@ fn make_layer(planned: Planned, blur: f32) -> Layer {
         motion_blur_reach: [0.0; 2],
         scroll_fade_blur: None,
         drop_shadow: None,
-        drop_shadow_reach: [0.0; 4],
+        drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4],
         fade_stops: None,
         support: 0.0,
         cache: None,
@@ -61,7 +61,7 @@ fn make_layer(planned: Planned, blur: f32) -> Layer {
         hw_bilinear: false,
         frame: [0.0, 0.0, 64.0, 64.0],
         hole: [0.0; 4],
-        inline_cutout: InlineCutout::None,
+        inline_cutout: InlineCutout::None, dither: Default::default(),
     }
 }
 
@@ -157,12 +157,12 @@ fn release_targets_shrinks_blur_atlas_scratch_to_zero_bytes() {
     let mut state = BlurAtlasState::default();
     assert_eq!(state.scratch.heap_bytes(), 0);
 
-    state.scratch.eligible.push(true);
-    state.scratch.rects.push([0, 0, 32, 32]);
-    state.scratch.by_depth.push(vec![(0, [0, 0, 32, 32])]);
+    state.scratch.eligible.push(true); state.scratch.rects.push([0, 0, 32, 32]);
+    state.scratch.plan_flags.push(1); state.scratch.depths.push(0);
+    state.scratch.depth_offsets.push(0); state.scratch.depth_items.push((0, [0, 0, 32, 32]));
+    #[cfg(feature = "media")] state.scratch.media_before.push(0);
     state.scratch.red_inputs.push(PackInput { layer_index: 0, width: 16, height: 16 });
-    state.scratch.page_reused.push(false);
-    state.scratch.inner_sigs.push(Some((1, 2)));
+    state.scratch.page_reused.push(false); state.scratch.inner_sigs.push(Some((1, 2)));
     state.scratch.tile_sigs.push(((1, 2), 3, false));
     state.scratch.tile_dirty.push(true);
     state.scratch.red_rect_by_slot.push(Some([0.0, 0.0, 16.0, 16.0]));

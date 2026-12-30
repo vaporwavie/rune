@@ -5,6 +5,64 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
+/// Accumulates enclosing `SpatialNode` scroll offsets (logical pt), `snap_phase_px[1]` (device px),
+/// and the nearest enclosing scroll scope's `(rigid_gliding, rigid_corr_px)` so a nested scrollport
+/// steps its rigid-glide track on the combined window-space offset and observes parent glides even
+/// though `try_open_scroll_spatial_scope` resets `InhCold` to content-local coordinates.
+pub(in crate::runtime::paint::build) fn spatial_ancestor_scroll_rigid(
+    entries: &[crate::runtime::paint::spatial::SpatialEntry],
+    mut sid: u16,
+) -> Option<([f64; 2], f64, [bool; 2], [f32; 2])> {
+    let mut off_pt = [0.0f64; 2];
+    let mut phase_y = 0.0f64;
+    let mut nearest: Option<([bool; 2], [f32; 2])> = None;
+    let mut saw_scroll = false;
+    while sid != 0 {
+        let e = entries.get(usize::from(sid))?;
+        off_pt[0] += e.offset_pt[0];
+        off_pt[1] += e.offset_pt[1];
+        phase_y += e.snap_phase_px[1];
+        if e.is_scroll() {
+            saw_scroll = true;
+            if nearest.is_none() {
+                nearest = Some(([!e.snap_int[0], !e.snap_int[1]], e.rigid_corr_px));
+            }
+        }
+        if e.parent >= sid {
+            break;
+        }
+        sid = e.parent;
+    }
+    saw_scroll.then(|| {
+        let (gliding, corr) = nearest.unwrap_or(([false; 2], [0.0; 2]));
+        (off_pt, phase_y, gliding, corr)
+    })
+}
+
+/// Folds an enclosing spatial scroll chain's `(off_pt, phase_y, gliding, corr)` into temporary
+/// `step_node_rigid_glide` inputs without mutating the node's content-local `InhCold` offsets.
+pub(in crate::runtime::paint::build) fn apply_spatial_ancestor_rigid(
+    pcold: &mut InhCold,
+    next_cold: &mut InhCold,
+    next_rigid: &mut [f32; 2],
+    (anc_off, anc_phase_y, anc_gliding, anc_corr): ([f64; 2], f64, [bool; 2], [f32; 2]),
+) {
+    let anc_sp = anc_phase_y as f32;
+    pcold.in_scroll = true;
+    pcold.snap_phase = anc_sp;
+    pcold.snap_phase_err = anc_phase_y - f64::from(anc_sp);
+    pcold.rigid_gliding = anc_gliding;
+    pcold.rigid_corr = anc_corr;
+    next_rigid[0] += anc_off[0] as f32;
+    add_f64_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, anc_off[1]);
+    let total_phase = f64::from(next_cold.snap_phase) + next_cold.snap_phase_err + anc_phase_y;
+    let tsp = total_phase as f32;
+    next_cold.snap_phase = tsp;
+    next_cold.snap_phase_err = total_phase - f64::from(tsp);
+    next_cold.rigid_gliding = anc_gliding;
+    next_cold.rigid_corr = anc_corr;
+}
+
 /// Environment variable overriding whole-pixel scroll snapping (`"1"` / `"true"` / `"on"` / `"yes"`
 /// forces whole-pixel snapping; `"0"` / `"false"` / `"off"` / `"no"` forces continuous sub-pixel
 /// scroll glides for A/B testing).
@@ -51,7 +109,7 @@ use super::*;
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     #[doc(hidden)] pub static TEST_SCROLL_PIXEL_SNAP: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -168,7 +226,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
     /// aligns `corr` to the resting target pixel grid during early motion; pinned viewports keep
     /// `from_corr` locked while `SnapPhase` absorbs the pinned reflow so `rc == from_corr` at rest.
     fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState, stuck_y: bool) -> (bool, bool, bool, bool) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let id = n.id;
         let hold_spine_moving = n.scroll.is_some()
             && self.scroll.requests.has_keeps()
@@ -235,20 +293,20 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
         i: usize,
         st: &ScrollState,
     ) -> Option<f64> {
-        if !st.pinned() || !self.tree.nodes[i].scroll.is_some_and(|sp| sp.stick_bottom) {
+        if !st.pinned() || !self.tree.node(i).scroll.is_some_and(|sp| sp.stick_bottom) {
             return None;
         }
         let raw_overflow = st
             .prev_layout_overflow
             .unwrap_or_else(|| self.scroll_layout_overflow(i));
-        let rest_rect = |id| self.scene.rest(id).or_else(|| self.scene.presented(id).map(|p| p.rect));
+        let rest_rect = |id| self.scene_rest(id).or_else(|| self.scene_presented(id).map(|p| p.rect));
         let rest_lag = self
             .scroll_content(i)
             .and_then(|c| {
-                let c_top = rest_rect(self.tree.nodes[c].id)?.edges()[1];
-                let vp_bot = rest_rect(self.tree.nodes[i].id)?.edges()[3];
+                let c_top = rest_rect(self.tree.node(c).id)?.edges()[1];
+                let vp_bot = rest_rect(self.tree.node(i).id)?.edges()[3];
                 Some(f64::from(
-                    (c_top - self.tree.nodes[c].target[1]) - (vp_bot - self.tree.nodes[i].target[3]),
+                    (c_top - self.node_target(c)[1]) - (vp_bot - self.node_target(i)[3]),
                 ))
             })
             .filter(|l| l.is_finite())
@@ -273,9 +331,9 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
         if !self.paint.pixel_snap.or_init().any_snapped_y_this_frame() {
             return false;
         }
-        let mut cur = self.tree.nodes[i].parent();
+        let mut cur = self.tree.node(i).parent();
         while let Some(p) = cur {
-            let pn = &self.tree.nodes[p];
+            let pn = self.tree.node(p);
             if pn.scroll.is_some() && self.paint.pixel_snap.or_init().snapped_y_this_frame(pn.id) {
                 return true;
             }
@@ -296,7 +354,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
         (drawn_y, stuck_y): (Option<f64>, bool),
         s: f32,
     ) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let is_scroll = n.scroll.is_some() || n.scroll_axes.x();
         let is_growth = n.growth.is_some();
         if !is_scroll && !is_growth {
@@ -353,14 +411,14 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                     let mut dy = 0.0;
                     let mut child = i;
                     let owners = std::iter::from_fn(|| {
-                        let node = &self.tree.nodes[child];
+                        let node = self.tree.node(child);
                         if node.above.is_some() { return None; }
                         let parent = node.parent()?;
                         dy += if self.paint.row_dy_exact.is_empty() {
                             f64::from(self.paint.row_dy_at(child))
                         } else { self.paint.row_dy_exact_at(child) };
                         child = parent;
-                        Some(self.tree.nodes[parent].id)
+                        Some(self.tree.node(parent).id)
                     });
                     let local_phase = drawn_y.is_some_and(|d| (d * f64::from(s)).fract() != 0.0)
                         || next_cold.snap_phase != pcold.snap_phase;

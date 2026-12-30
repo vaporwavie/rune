@@ -5,8 +5,8 @@ use rune::{GesturePhase, Haptic, Tx, WheelEvent};
 
 use super::WheelOption;
 use super::math::{
-    apply_bounds, circular_delta, project_landing_offset, snap_nearest_index, step_enabled_index,
-    wrap_offset,
+    apply_bounds, circular_delta, project_landing_offset, snap_nearest_index_inner,
+    step_enabled_index, wrap_offset,
 };
 
 /// Target wake interval during momentum/spring settling (~60 Hz).
@@ -50,6 +50,15 @@ pub(crate) struct WheelStepOutcome {
     pub needs_wake: bool,
 }
 
+struct WheelStepCtx {
+    item_height: f32,
+    len: usize,
+    looping: bool,
+    animate_poll: bool,
+    now: f64,
+    current_selected: Option<usize>,
+}
+
 /// App-owned scroll offset, gesture, momentum spring, and typeahead state for a
 /// [`WheelPicker`](super::WheelPicker).
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +74,7 @@ pub struct WheelPickerState {
     last_tick_index: Option<usize>,
     drag_start_offset: f64,
     drag_start_selected: Option<usize>,
+    drag_was_settling: bool,
     wheel_active: bool,
     wheel_start_selected: Option<usize>,
     typeahead: String,
@@ -95,6 +105,7 @@ impl WheelPickerState {
             last_tick_index: None,
             drag_start_offset: 0.0,
             drag_start_selected: None,
+            drag_was_settling: false,
             wheel_active: false,
             wheel_start_selected: None,
             typeahead: String::new(),
@@ -262,6 +273,7 @@ impl WheelPickerState {
         self.velocity = 0.0;
         self.drag_start_offset = safe;
         self.drag_start_selected = current_selected;
+        self.drag_was_settling = self.phase == WheelPhase::Settling;
         self.last_tick_index = current_selected;
         self.pending_settle = None;
         self.last_poll_at = None;
@@ -273,6 +285,7 @@ impl WheelPickerState {
     /// earlier rows downward into the center band).
     ///
     /// Returns `(nearest_enabled_index, crossed_row_boundary)`.
+    #[inline]
     pub fn update_drag(
         &mut self,
         dy_px: f32,
@@ -280,6 +293,18 @@ impl WheelPickerState {
         len: usize,
         looping: bool,
         is_disabled: impl Fn(usize) -> bool,
+    ) -> (Option<usize>, bool) {
+        self.update_drag_inner(dy_px, item_height, len, looping, &is_disabled)
+    }
+
+    #[inline(never)]
+    fn update_drag_inner(
+        &mut self,
+        dy_px: f32,
+        item_height: f32,
+        len: usize,
+        looping: bool,
+        is_disabled: &dyn Fn(usize) -> bool,
     ) -> (Option<usize>, bool) {
         self.len = len;
         self.looping = looping;
@@ -291,7 +316,7 @@ impl WheelPickerState {
         self.offset = apply_bounds(raw, len, looping, true);
         self.target_offset = self.offset;
         self.phase = WheelPhase::Dragging;
-        let nearest = snap_nearest_index(self.offset, len, looping, is_disabled);
+        let nearest = snap_nearest_index_inner(self.offset, len, looping, is_disabled);
         let crossed = nearest.is_some() && nearest != self.last_tick_index;
         if let Some(idx) = nearest {
             self.last_tick_index = Some(idx);
@@ -300,8 +325,13 @@ impl WheelPickerState {
         (nearest, crossed)
     }
 
-    /// Cancels an active drag gesture, restoring the offset and selection captured at press time.
+    /// Cancels an active drag gesture, restoring the selection captured at press time and
+    /// centering on a row (settling when the drag caught a glide, otherwise snapping).
     pub fn cancel_drag(&mut self) {
+        self.cancel_drag_inner(self.drag_was_settling, f64::NAN, &|_| false);
+    }
+
+    pub(crate) fn cancel_drag_inner(&mut self, animate_poll: bool, now: f64, is_disabled: &dyn Fn(usize) -> bool) {
         self.offset = self.drag_start_offset;
         self.target_offset = self.drag_start_offset;
         self.selected = self.drag_start_selected;
@@ -310,6 +340,21 @@ impl WheelPickerState {
         self.pending_settle = None;
         self.last_poll_at = None;
         self.phase = WheelPhase::Idle;
+        self.drag_was_settling = false;
+        let target = if self.len == 0 {
+            self.drag_start_selected
+        } else {
+            self.drag_start_selected
+                .filter(|&i| i < self.len && !is_disabled(i))
+                .or_else(|| snap_nearest_index_inner(self.drag_start_offset, self.len, self.looping, is_disabled))
+        };
+        if let Some(idx) = target {
+            if animate_poll && self.len > 0 {
+                self.start_glide(idx, self.len, self.looping, now);
+            } else {
+                self.snap_to_index(idx);
+            }
+        }
     }
 
     /// Ends an active drag with pointer velocity `velocity_y_px` (points/s, `+y` down).
@@ -368,7 +413,7 @@ impl WheelPickerState {
         let projected = project_landing_offset(self.offset, vel_rows);
         let landing = super::math::snap_nearest_index_inner(projected, len, looping, is_disabled);
         let Some(target) = landing else {
-            self.cancel_drag();
+            self.cancel_drag_inner(animate_poll, now, is_disabled);
             return (None, false);
         };
 
@@ -405,6 +450,7 @@ impl WheelPickerState {
 
     /// Processes a mouse wheel or trackpad [`WheelEvent`].
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn apply_wheel(
         &mut self,
         ev: WheelEvent,
@@ -416,6 +462,18 @@ impl WheelPickerState {
         current_selected: Option<usize>,
         is_disabled: impl Fn(usize) -> bool,
     ) -> WheelStepOutcome {
+        let ctx = WheelStepCtx { item_height, len, looping, animate_poll, now, current_selected };
+        self.apply_wheel_inner(ev, ctx, &is_disabled)
+    }
+
+    #[inline(never)]
+    fn apply_wheel_inner(
+        &mut self,
+        ev: WheelEvent,
+        ctx: WheelStepCtx,
+        is_disabled: &dyn Fn(usize) -> bool,
+    ) -> WheelStepOutcome {
+        let WheelStepCtx { item_height, len, looping, animate_poll, now, current_selected } = ctx;
         self.len = len;
         self.looping = looping;
         if len == 0 || !item_height.is_finite() || item_height <= 0.0 {
@@ -485,7 +543,7 @@ impl WheelPickerState {
             self.offset = apply_bounds(self.offset + delta_rows, len, looping, false);
             self.target_offset = self.offset;
         }
-        let nearest = snap_nearest_index(self.offset, len, looping, &is_disabled);
+        let nearest = snap_nearest_index_inner(self.offset, len, looping, is_disabled);
         let crossed = nearest.is_some() && nearest != self.last_tick_index;
         if let Some(idx) = nearest {
             self.last_tick_index = Some(idx);
@@ -539,33 +597,34 @@ impl WheelPickerState {
             fragment,
             now,
             labels.len(),
-            |idx| labels[idx].as_str(),
-            |idx| disabled.get(idx).copied().unwrap_or(false),
+            &|idx| labels[idx].as_str(),
+            &|idx| disabled.get(idx).copied().unwrap_or(false),
         )
     }
 
-    pub(crate) fn apply_typeahead_options<T>(
+    pub(crate) fn apply_typeahead_options(
         &mut self,
         fragment: &str,
         now: f64,
-        options: &[super::WheelOption<T>],
+        options: &dyn super::handlers::OptionSlice,
     ) -> Option<usize> {
         self.apply_typeahead_with(
             fragment,
             now,
             options.len(),
-            |idx| options[idx].label.as_str(),
-            |idx| options[idx].disabled,
+            &|idx| options.label(idx),
+            &|idx| options.disabled(idx),
         )
     }
 
+    #[inline(never)]
     fn apply_typeahead_with<'a>(
         &mut self,
         fragment: &str,
         now: f64,
         len: usize,
-        label_at: impl Fn(usize) -> &'a str,
-        disabled_at: impl Fn(usize) -> bool,
+        label_at: &dyn Fn(usize) -> &'a str,
+        disabled_at: &dyn Fn(usize) -> bool,
     ) -> Option<usize> {
         if len == 0 || !fragment.chars().any(|c| !c.is_control() && !c.is_whitespace()) {
             return None;

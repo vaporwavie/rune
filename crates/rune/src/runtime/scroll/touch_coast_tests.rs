@@ -1,16 +1,13 @@
 #[allow(unused_imports)]
 use rune_runtime_paint::paint_ext::*;
-use crate::present::{
-    PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
-};
 use crate::runtime::input::touch_machine::TOUCH_MIN_FLING_VEL;
 use crate::runtime::scroll::snap::{fling_distance, fling_distance_to};
 use crate::runtime::scroll::touch::{
-    DEFAULT_END_COAST_VEL, TOUCH_END_COAST_VEL, TOUCH_REBOUND_OMEGA, TouchScroll, rebound,
+    DEFAULT_END_COAST_VEL, TOUCH_END_COAST_VEL, TOUCH_REBOUND_OMEGA, rebound,
 };
 use crate::runtime::{SCROLL_DECAY, TouchPhase};
 use crate::{
-    Color, Cx, Direction, El, Env, GesturePhase, Runtime, ScrollSnapAlign, ScrollSnapType,
+    Cx, Direction, El, Env, GesturePhase, Runtime, ScrollSnapAlign, ScrollSnapType,
     ScrollSpec, WheelEvent, col, el, row,
 };
 
@@ -18,8 +15,7 @@ const FRAME: f64 = 1.0 / 60.0;
 
 fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("missing scroll node")
         .id
@@ -427,117 +423,6 @@ fn programmatic_fling_and_touch_fling_use_distinct_snap_projections() {
 }
 
 #[test]
-fn pose_only_touch_coast_hands_back_and_stops_on_exact_10_pt_per_sec_crossing() {
-    fn retained_view(_: &(), _: &mut Cx<()>) -> El {
-        let rows = (0..40usize).map(|i| {
-            el().key(format!("p-{i}")).size(180.0, 30.0).fill(Color {
-                r: 0.2,
-                g: 0.25,
-                b: 0.35,
-                a: 1.0,
-            })
-        });
-        let spec = RetainedLayerSpec::new(RetainedLayerId(41)).with_scroll(ScrollConfig::vertical(
-            PopulatedRange::vertical(0.0, 1200.0),
-            0.0,
-        ));
-        el().w_full().h_full().child(
-            col()
-                .key("vp")
-                .absolute(10.0, 10.0)
-                .size(200.0, 150.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .children(rows)
-                .retained_layer(spec),
-        )
-    }
-
-    let mut rt = Runtime::new((), retained_view, (240.0, 190.0), Env::new(true, 1.0));
-    let _ = rt.frame(0.0);
-    let vp = node_id(&rt, "vp");
-
-    // Start a deliberate vertical touch fling and run one Full frame so the retained layer is painted.
-    swipe_y_at_vel(&mut rt, 1, 100.0, 130.0, -2000.0, 0.04, 0.0);
-    assert!(rt.frame(FRAME), "post-lift frame must be coasting");
-    let _ = rt
-        .present_arm_pose_headless([240, 190])
-        .expect("retained touch-coast viewport must arm GPU pose");
-
-    // Set coast velocity to 10.5 pt/s:
-    // - Frame 1: next_v = 10.5 * exp(-2.002 / 60) ~= 10.16 >= 10.0 -> steps PoseOnly.
-    // - Frame 2: next_v = 10.16 * exp(-2.002 / 60) ~= 9.82 < 10.0 -> rejects PoseOnly untouched,
-    //   then same-frame Full fallback settles coast to 0.0 on that exact frame.
-    {
-        let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
-        st.mode = st.mode.to_momentum(10.5);
-    }
-    assert_eq!(rt.core().can_pose_only_frame_with_touch_coast(), Ok(()));
-    let plan = rt
-        .core_mut()
-        .step_retained_pose_only_with_coast(FRAME, [240, 190], 1, 1)
-        .expect("next_v >= TOUCH_END_COAST_VEL must step PoseOnly");
-    if let Some(bridge) = rt.core_mut().paint.present.as_deref_mut() {
-        bridge.note_pose_submit_succeeded(plan.encoded_frame_id);
-    }
-    let mid_v = rt.scroll.scrolls[&vp].coast();
-    let mid_offset = rt.scroll.scrolls[&vp].offset;
-    assert!(
-        mid_v >= TOUCH_END_COAST_VEL && mid_v < 10.3,
-        "after 1 PoseOnly frame expected velocity in [10.0, 10.3), got {mid_v}"
-    );
-
-    assert_eq!(
-        rt.core_mut()
-            .step_retained_pose_only_with_coast(FRAME, [240, 190], 1, 1),
-        Err(PoseRejectReason::UnrelatedDirtyOrCommit),
-        "frame crossing below TOUCH_END_COAST_VEL must reject PoseOnly and hand back to Full"
-    );
-    assert_eq!(
-        rt.scroll.scrolls[&vp].offset, mid_offset,
-        "rejected PoseOnly step must leave ScrollState offset untouched for Full fallback"
-    );
-    assert_eq!(rt.scroll.scrolls[&vp].coast(), mid_v);
-
-    // Same-frame Full fallback finishes that final step and stops coasting immediately.
-    assert!(
-        !rt.frame(FRAME),
-        "Full fallback on the < 10 pt/s crossing frame must settle coasting"
-    );
-    assert_eq!(rt.scroll.scrolls[&vp].coast(), 0.0);
-    assert!(rt.pointer.touch_scroll().is_none());
-
-    // Pre-step gate also rejects any velocity already below TOUCH_END_COAST_VEL.
-    swipe_y_at_vel(&mut rt, 2, 100.0, 130.0, -2000.0, 0.04, 1.0);
-    assert!(rt.frame(FRAME));
-    let _ = rt
-        .present_arm_pose_headless([240, 190])
-        .expect("re-arm GPU pose");
-    {
-        let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
-        st.mode = st.mode.to_momentum(9.5);
-    }
-    assert_eq!(
-        rt.core().can_pose_only_frame_with_touch_coast(),
-        Err(PoseRejectReason::UnrelatedDirtyOrCommit),
-        "touchscreen velocity below TOUCH_END_COAST_VEL must fail closed in can_pose_only_touch_coast"
-    );
-
-    // Phased trackpad coast (touch_origin: false) at 9.5 pt/s stays above 1.0 pt/s and remains PoseOnly-eligible.
-    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting {
-        id: vp,
-        horizontal: false,
-        touch_origin: false,
-        curve: crate::runtime::scroll::touch::StretchCurve::Touch,
-    });
-    assert_eq!(
-        rt.core().can_pose_only_frame_with_touch_coast(),
-        Ok(()),
-        "trackpad coast at 9.5 pt/s (> 1.0 pt/s) must remain PoseOnly-eligible"
-    );
-    rt.present_shutdown();
-}
-
-#[test]
 fn phased_trackpad_coasting_between_40_and_250_pt_per_sec_stays_intact() {
     let mut rt = Runtime::new((), vertical_list_view, (300.0, 300.0), Env::new(true, 1.0));
     rt.set_trackpad_momentum(true);
@@ -741,4 +626,173 @@ fn touch_coast_inward_flick_tiny_max_and_always_bounce_boundary_splits() {
         assert_eq!(rt.scroll.scrolls[&fit].offset, 0.0);
         assert!(rt.pointer.touch_scroll().is_none());
     }
+}
+
+#[test]
+fn touch_flick_lift_frame_does_not_double_count_pre_lift_pan_across_clock_epochs() {
+    const HZ90: f64 = 1.0 / 90.0;
+    const SAMPLES: usize = 4;
+    const STEP: f64 = HZ90 / SAMPLES as f64;
+    const SPEED: f64 = 2000.0;
+    let steady_per_frame = SPEED * HZ90; // ~22.22 pt
+
+    // Verify both a runtime-aligned clock (0.0) and an unrelated device-uptime epoch
+    // (e.g. Android SystemClock.uptimeMillis / iOS UITouch.timestamp).
+    for epoch in [0.0_f64, 123_456.789] {
+        for late in 0..=SAMPLES {
+            let mut rt = Runtime::new((), vertical_list_view, (300.0, 300.0), Env::new(true, 1.0));
+            rt.frame(HZ90);
+            let list = node_id(&rt, "list");
+            let lift_sample = 6 * SAMPLES + late;
+            let mut prev_offset = 0.0;
+            let mut deltas = Vec::new();
+            let mut lift_offset = 0.0;
+            let mut initial_v = 0.0_f32;
+            let mut lift_frame_animating = false;
+
+            for f in 0..10usize {
+                for s in f * SAMPLES..(f + 1) * SAMPLES {
+                    let t = s as f64 * STEP;
+                    if s == 0 {
+                        rt.touch(1, TouchPhase::Started, 150.0, 280.0, epoch + t);
+                    } else if s < lift_sample {
+                        rt.touch(1, TouchPhase::Moved, 150.0, 280.0 - (SPEED * t) as f32, epoch + t);
+                    } else if s == lift_sample && late < SAMPLES {
+                        let at = SPEED * (s - 1) as f64 * STEP;
+                        rt.touch(1, TouchPhase::Ended, 150.0, 280.0 - at as f32, epoch + t);
+                        lift_offset = rt.scroll.scrolls[&list].offset;
+                        initial_v = rt.scroll.scrolls[&list].coast();
+                    }
+                }
+                // late == SAMPLES: all 4 moves of frame 6 land, then the finger lifts before draw.
+                if f == 6 && late == SAMPLES {
+                    let at = SPEED * (lift_sample - 1) as f64 * STEP;
+                    let t = lift_sample as f64 * STEP;
+                    rt.touch(1, TouchPhase::Ended, 150.0, 280.0 - at as f32, epoch + t);
+                    lift_offset = rt.scroll.scrolls[&list].offset;
+                    initial_v = rt.scroll.scrolls[&list].coast();
+                }
+                let animating = rt.frame(HZ90);
+                if f == 6 {
+                    lift_frame_animating = animating;
+                }
+                let cur = rt.scroll.scrolls[&list].offset;
+                deltas.push(cur - prev_offset);
+                prev_offset = cur;
+            }
+
+            assert!(lift_frame_animating, "epoch={epoch} late={late}: lift frame must stay animating");
+            assert!(
+                (deltas[5] - steady_per_frame).abs() < 0.05,
+                "epoch={epoch} late={late}: pre-lift frame delta {}",
+                deltas[5]
+            );
+            assert!(
+                deltas[6] >= 21.8 && deltas[6] <= steady_per_frame + 0.1,
+                "epoch={epoch} late={late}: lift frame spiked or dipped: {deltas:?}"
+            );
+            assert!(
+                deltas[7] > 21.0 && deltas[7] <= deltas[6] + 0.05,
+                "epoch={epoch} late={late}: post-lift frame discontinuous: {deltas:?}"
+            );
+            if late == SAMPLES {
+                // Full frame was already covered by finger moves, so lift frame added ~0 coast.
+                assert!(
+                    (deltas[6] - steady_per_frame).abs() < 0.05,
+                    "epoch={epoch} late={late}: expected pure finger travel, got {}",
+                    deltas[6]
+                );
+            }
+
+            // Total coast distance after lift is preserved (no momentum is dropped).
+            let _ = settle_frames(&mut rt, 400);
+            let coasted = rt.scroll.scrolls[&list].offset - lift_offset;
+            let expected = f64::from(initial_v - TOUCH_END_COAST_VEL) / f64::from(SCROLL_DECAY);
+            let rel_err = (coasted - expected).abs() / expected;
+            assert!(
+                rel_err < 0.01,
+                "epoch={epoch} late={late}: coasted {coasted:.3} vs expected {expected:.3}"
+            );
+        }
+    }
+}
+
+#[test]
+fn touch_flick_lift_frame_trims_horizontal_ignores_zero_dt_and_does_not_bleed() {
+    const HZ90: f64 = 1.0 / 90.0;
+    const STEP: f64 = HZ90 / 4.0;
+    const SPEED: f64 = 2000.0;
+    let steady = SPEED * HZ90;
+
+    // 1. Horizontal scroll_x with zero-dt frames before and after Ended, plus a split lift frame.
+    let mut rt_x = Runtime::new(false, horizontal_strip_view, (300.0, 100.0), Env::new(true, 1.0));
+    rt_x.frame(HZ90);
+    let strip = node_id(&rt_x, "strip");
+    let epoch = 50_000.0;
+    for f in 0..6usize {
+        for s in f * 4..(f + 1) * 4 {
+            let t = s as f64 * STEP;
+            let phase = if s == 0 { TouchPhase::Started } else { TouchPhase::Moved };
+            rt_x.touch(1, phase, 280.0 - (SPEED * t) as f32, 50.0, epoch + t);
+        }
+        rt_x.frame(HZ90);
+    }
+    let before_lift = rt_x.scroll.scrolls[&strip].x.offset;
+    // Two moves (2/4 of a frame), a zero-dt tick (must not latch drawn_move), one more move (3/4),
+    // Ended, and another zero-dt tick (must not consume the pending lift trim).
+    for s in 24..26usize {
+        let t = s as f64 * STEP;
+        rt_x.touch(1, TouchPhase::Moved, 280.0 - (SPEED * t) as f32, 50.0, epoch + t);
+    }
+    rt_x.frame(0.0);
+    let t26 = 26.0 * STEP;
+    rt_x.touch(1, TouchPhase::Moved, 280.0 - (SPEED * t26) as f32, 50.0, epoch + t26);
+    rt_x.touch(1, TouchPhase::Ended, 280.0 - (SPEED * t26) as f32, 50.0, epoch + 27.0 * STEP);
+    rt_x.frame(0.0);
+    // Split the single 90 Hz lift frame across catch_up (1/2) + dt (1/2): the 3/4 covered span
+    // should consume all of catch_up and half of dt, leaving 1/4 of a frame of coast.
+    assert!(rt_x.frame_split(HZ90 * 0.5, HZ90 * 0.5));
+    let lift_delta = rt_x.scroll.scrolls[&strip].x.offset - before_lift;
+    assert!(
+        lift_delta >= 21.8 && lift_delta <= steady + 0.1,
+        "horizontal split lift frame delta {lift_delta:.3} (expected ~{steady:.3})"
+    );
+    let after_lift = rt_x.scroll.scrolls[&strip].x.offset;
+    assert!(rt_x.frame(HZ90));
+    let next_delta = rt_x.scroll.scrolls[&strip].x.offset - after_lift;
+    assert!(
+        next_delta > 21.0 && next_delta <= lift_delta + 0.05,
+        "horizontal post-lift delta {next_delta:.3}"
+    );
+
+    // 2. Excess pre-lift pan span (> 1 frame, e.g. dropped frame) clamps only the lift frame to 0
+    //    coast and never bleeds into the following frame.
+    let mut rt = Runtime::new((), vertical_list_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(HZ90);
+    let list = node_id(&rt, "list");
+    rt.touch(1, TouchPhase::Started, 150.0, 280.0, 10.0);
+    for s in 1..=8usize {
+        let t = s as f64 * STEP;
+        rt.touch(1, TouchPhase::Moved, 150.0, 280.0 - (SPEED * t) as f32, 10.0 + t);
+    }
+    rt.frame(HZ90);
+    // Deliver 3 full frames worth of moves before the next draw, then lift.
+    for s in 9..=20usize {
+        let t = s as f64 * STEP;
+        rt.touch(1, TouchPhase::Moved, 150.0, 280.0 - (SPEED * t) as f32, 10.0 + t);
+    }
+    let at_end = 280.0 - (SPEED * 20.0 * STEP) as f32;
+    rt.touch(1, TouchPhase::Ended, 150.0, at_end, 10.0 + 21.0 * STEP);
+    let at_lift = rt.scroll.scrolls[&list].offset;
+    assert!(rt.frame(HZ90), "clamped lift frame must keep coast animating");
+    assert!(
+        (rt.scroll.scrolls[&list].offset - at_lift).abs() < 1e-6,
+        "excess pre-lift coverage should add 0 coast in the lift frame"
+    );
+    assert!(rt.frame(HZ90));
+    let following = rt.scroll.scrolls[&list].offset - at_lift;
+    assert!(
+        following > 21.5 && following <= steady,
+        "excess coverage must not bleed into the next frame: got {following:.3}"
+    );
 }

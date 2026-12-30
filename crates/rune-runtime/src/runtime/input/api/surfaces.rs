@@ -33,6 +33,13 @@ impl<S: 'static> Runtime<S> {
         core_mut pub fn drop_file_handles_with(&mut self, handles: Vec<crate::FileHandle>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>);
         core_mut pub fn drop_text(&mut self, text: impl Into<String>, at: Option<(f32, f32)>);
         core_mut pub fn drop_text_with(&mut self, text: impl Into<String>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>);
+        core_mut pub fn drag_offer(&mut self, mimes: Vec<String>, at: Option<(f32, f32)>);
+        core_mut pub fn drag_offer_with(&mut self, mimes: Vec<String>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations);
+        core_mut pub fn drop_offer(&mut self, mimes: Vec<String>, at: Option<(f32, f32)>);
+        core_mut pub fn drop_offer_with(&mut self, mimes: Vec<String>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>);
+        core_mut pub fn take_drop_read_cancels(&mut self) -> Vec<crate::FileDragId>;
+        core_mut pub fn take_drop_read_requests(&mut self) -> Vec<crate::DropReadRequest>;
+        core_mut pub fn complete_drop_read(&mut self, read_id: u64, result: Result<Vec<u8>, crate::DropReadError>) -> bool;
         core pub fn dragging_files(&self) -> bool;
         core pub fn drop_hovered(&self) -> Option<String>;
         core pub fn drop_rejected_hovered(&self) -> Option<String>;
@@ -55,6 +62,11 @@ impl<S: 'static> Runtime<S> {
         core #[doc(hidden)] pub fn drag_end_sink(&self) -> crate::drag_out::DragEnds;
         core #[doc(hidden)] pub fn drag_ends_pending(&self) -> bool;
         core_mut #[doc(hidden)] pub fn set_os_drag(&mut self, supported: bool);
+        /// Whether built-in text drag-and-drop is enabled for `text_input` fields in this runtime
+        /// (default `true`; set via `App::text_drag_and_drop` or `WindowOptions::text_drag_and_drop`).
+        core pub fn text_drag_and_drop(&self) -> bool;
+        /// Enables or disables built-in text drag-and-drop for `text_input` fields in this runtime.
+        core_mut pub fn set_text_drag_and_drop(&mut self, on: bool);
         #[cfg(target_os = "macos")]
         core_mut #[doc(hidden)] pub fn set_native_help(&mut self, on: bool);
         core pub fn help_regions(&self) -> &[([f32; 4], String)];
@@ -107,6 +119,10 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         core_mut pub fn set_safe_area(&mut self, insets: [f32; 4]);
+        /// Safe-area insets in logical points, in `[top, right, bottom, left]` order, matching
+        /// [`Cx::safe_area`](crate::Cx::safe_area): the host override from
+        /// [`Self::set_safe_area`], else browser insets on the web, else `[0.0; 4]`.
+        core pub fn safe_area(&self) -> [f32; 4];
         /// Sets the bottom overlap of an on-screen software keyboard in logical points reported by
         /// [`Cx::keyboard_inset`](crate::Cx::keyboard_inset) (for example, Android
         /// `WindowInsets.Type.ime()` under `adjustNothing` or iOS `keyboardLayoutGuide`).
@@ -258,6 +274,11 @@ impl<S: 'static> Runtime<S> {
         /// Answers the pending system share sheet request in headless runs and tests.
         core_mut pub fn resolve_share(&mut self, result: crate::ShareResult) -> Result<(), crate::ShareError>;
         driver #[doc(hidden)] pub fn cancel_shares(&mut self);
+        /// The pending in-app authentication session from [`Tx::open_auth`], if one is open.
+        core pub fn auth_session(&self) -> Option<&rune_el::auth_session::AuthSessionOptions>;
+        /// Answers the pending in-app authentication session in headless runs and tests.
+        core_mut pub fn resolve_auth_session(&mut self, result: rune_el::auth_session::AuthResult) -> Result<(), String>;
+        driver #[doc(hidden)] pub fn cancel_auth_sessions(&mut self);
         #[cfg(any(test, feature = "test-helpers"))]
         core #[doc(hidden)] pub fn share_json(&self) -> Option<rune_json::Value>;
         core pub fn text_selection(&self) -> Option<(&str, std::ops::Range<usize>)>;

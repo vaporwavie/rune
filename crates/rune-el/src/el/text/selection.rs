@@ -146,18 +146,23 @@ impl El {
         self.handlers.selection_copy = Some(Rc::new(f));
         self
     }
-    /// The HTML copying puts on the clipboard beside [`El::selection_copy`]'s text, for the same
+    /// The HTML copying puts on the clipboard beside the copied plain text, for the same
     /// selection: a document drawn from source copies its tables, lists and headings as rich text
-    /// for a word processor or a spreadsheet. Only read when this element's `selection_copy`
-    /// answers; returning `None` copies its text alone. Unset, the clipboard gets the HTML of the
-    /// text as drawn beside it, as without this.
+    /// for a word processor or a spreadsheet.
+    ///
+    /// Works on its own or paired with [`El::selection_copy`] on the same element. When
+    /// `selection_copy` is unset, the clipboard gets the drawn plain text
+    /// ([`TextSelection::text`](crate::TextSelection::text)) beside `f`'s HTML; when
+    /// `selection_copy` is also set on this element, `f` runs only when `selection_copy` returns
+    /// `Some`. Returning `None` copies plain text alone without HTML. When `selection_copy_html`
+    /// is unset, the clipboard gets the HTML of the text as drawn. The nearest ancestor around
+    /// both ends of the selection carrying either hook answers.
     ///
     /// ```
     /// # use rune::col;
     /// # let _ =
     /// col().selection_group(true)
-    ///     .selection_copy(|sel| Some(sel.text().to_uppercase()))
-    ///     .selection_copy_html(|sel| Some(format!("<p>{}</p>", sel.text().to_uppercase())))
+    ///     .selection_copy_html(|sel| Some(format!("<p>{}</p>", sel.text())))
     /// # ;
     /// ```
     pub fn selection_copy_html(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
@@ -259,7 +264,9 @@ impl El {
     ///   [`Runtime::step_selection_copy`](crate::Runtime::step_selection_copy)) still collect
     ///   unmounted rows.
     pub fn virtual_selection_skip_eager(mut self, skip: bool) -> Self {
-        self.cold_mut().virtual_selection_skip_eager = skip;
+        if self.cold.virtual_selection_skip_eager != skip {
+            self.cold_mut().virtual_selection_skip_eager = skip;
+        }
         self
     }
     /// Hears the [`El::selectable`] text selection change inside this element: when one starts
@@ -293,7 +300,8 @@ impl El {
     /// goes to whatever is under it (an ancestor or an element drawn below), along with that
     /// element's cursor. Handlers inside never run from input, nothing inside takes focus (Tab
     /// skips it, a field asking for focus doesn't get it, and focus already inside drops), and
-    /// accessibility reports it inert. `on_layout` and `Cx::layout` still see its rects. For a
+    /// the subtree is omitted from the accessibility tree on native and web. `on_layout` and
+    /// `Cx::layout` still see its rects. For a
     /// document drawn under an editor that takes its presses itself.
     pub fn inert(mut self) -> Self {
         self.flags.set(ElFlags::INERT, true);
@@ -312,7 +320,12 @@ impl El {
     /// # ;
     /// ```
     pub fn copy_breaks(mut self, before: u8, after: u8) -> Self {
-        if let Some(t) = &mut self.text { t.cold.copy_breaks = [before, after]; }
+        let next = [before, after];
+        if self.text.as_deref().is_some_and(|t| t.cold.copy_breaks != next)
+            && let Some(t) = &mut self.text
+        {
+            t.cold.copy_breaks = next;
+        }
         self
     }
     /// Text copying puts before this [`El::selectable`] text when a selection takes it from its
@@ -333,13 +346,40 @@ impl El {
         if let Some(t) = &mut self.text { t.cold.selection_style = Some(style); }
         self
     }
+    /// Whether pressing inside an existing non-empty selection and dragging past the drag
+    /// threshold starts a text drag to move or copy text within a text field, into another
+    /// editable text field, or out to another application. Works on both
+    /// [`text_input`](crate::text_input) fields and read-only [`El::selectable`] text (including
+    /// [`positioned_text`](crate::positioned_text)).
+    ///
+    /// On by default (`true`); pass `false` on a selectable text element so pressing inside its
+    /// selection starts a new selection (and keeps the I-beam cursor) without turning off
+    /// `App::text_drag_and_drop` for text fields in the same window. Secure text never drags, and
+    /// read-only text only copies/drags out.
+    #[inline]
+    pub fn drag_selection(mut self, on: bool) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.drag_selection = on;
+        } else if let Some(t) = &mut self.text {
+            if !on {
+                t.cold.no_drag_selection = true;
+            } else if let Some(cold) = t.cold.get_mut_if_some() {
+                cold.no_drag_selection = false;
+            }
+        }
+        self
+    }
     /// The selection highlight of [`El::selectable`] text or a text field, drawn alike for both.
     pub fn selection_color(mut self, color: Color) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.selection = color;
             i.selection_inked = true;
         }
-        if let Some(t) = &mut self.text { t.cold.selection = color; }
+        if self.text.as_deref().is_some_and(|t| t.cold.selection != color)
+            && let Some(t) = &mut self.text
+        {
+            t.cold.selection = color;
+        }
         self
     }
 }

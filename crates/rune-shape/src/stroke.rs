@@ -33,8 +33,8 @@ pub const MAX_MITER_LIMIT: f32 = 1_024.0;
 pub const MAX_STROKE_DASH_ARRAY: usize = 64;
 /// Maximum finite magnitude accepted for dash lengths and offsets.
 pub const MAX_STROKE_DASH_VALUE: f32 = 1_048_576.0;
-/// Maximum dash pieces emitted for a single stroked polyline before falling back to solid.
-pub const MAX_STROKE_DASH_SEGMENTS: usize = 2_048;
+/// Maximum visible dash pieces emitted for a single stroked polyline before falling back to solid.
+pub const MAX_STROKE_DASH_SEGMENTS: usize = 8_192;
 /// Maximum bounding-box span accepted by CPU stroke expansion to keep triangulation accurate.
 pub const MAX_STROKE_SPAN: f32 = 262_144.0;
 /// Maximum stroke width accepted by CPU stroke expansion.
@@ -96,6 +96,7 @@ pub struct StrokeStyle {
     miter_limit: f32,
     dash_array: Vec<f32>,
     dash_offset: f32,
+    hairline: bool,
 }
 
 impl Default for StrokeStyle {
@@ -106,6 +107,7 @@ impl Default for StrokeStyle {
             miter_limit: DEFAULT_MITER_LIMIT,
             dash_array: Vec::new(),
             dash_offset: 0.0,
+            hairline: false,
         }
     }
 }
@@ -113,6 +115,19 @@ impl Default for StrokeStyle {
 impl StrokeStyle {
     /// Creates a default [`StrokeStyle`] (round caps, round joins, miter limit `4.0`, solid).
     pub fn new() -> Self { Self::default() }
+
+    /// Creates a Skia-style 1-device-pixel hairline [`StrokeStyle`] (butt caps, miter joins).
+    pub fn hairline() -> Self {
+        Self { cap: LineCap::Butt, join: LineJoin::Miter, hairline: true, ..Self::default() }
+    }
+
+    /// Enables or disables Skia-style hairline stroking (always 1 device pixel wide regardless of
+    /// display scale, zoom, or `width == 0.0`).
+    pub fn with_hairline(mut self, hairline: bool) -> Self { self.hairline = hairline; self }
+
+    /// Whether this style renders as a 1-device-pixel hairline stroke.
+    #[inline]
+    pub fn is_hairline(&self) -> bool { self.hairline }
 
     /// Sets the line cap rendered at open endpoints and dash ends.
     pub fn with_cap(mut self, cap: LineCap) -> Self { self.cap = cap; self }
@@ -198,7 +213,7 @@ impl StrokeStyle {
         if self.dash_array.is_empty() || (factor - 1.0).abs() <= f32::EPSILON {
             return self.clone();
         }
-        let mut out = StrokeStyle { cap: self.cap, join: self.join, miter_limit: self.miter_limit, dash_array: Vec::new(), dash_offset: 0.0 };
+        let mut out = StrokeStyle { cap: self.cap, join: self.join, miter_limit: self.miter_limit, dash_array: Vec::new(), dash_offset: 0.0, hairline: self.hairline };
         if !factor.is_finite() || factor <= 0.0 {
             return out;
         }
@@ -237,10 +252,27 @@ impl Shape {
         color: Color,
     ) -> Shape {
         let points = points.into();
-        if points.len() >= 2 && width.is_finite() && width > 0.0 {
+        if points.len() >= 2 && width.is_finite() && (width > 0.0 || (style.hairline && width >= 0.0)) {
             self.ops.push(Op::StrokeStyled(Box::new(StyledStrokeOp { points, closed, width, style, color })));
         }
         self
+    }
+
+    /// Strokes a polyline as a Skia-style 1-device-pixel hairline regardless of scale or zoom.
+    pub fn hairline(self, points: impl Into<Vec<[f32; 2]>>, closed: bool, color: Color) -> Shape {
+        self.stroke_styled(points, closed, 0.0, StrokeStyle::hairline(), color)
+    }
+
+    /// Strokes every subpath of `path` as a Skia-style 1-device-pixel hairline.
+    pub fn hairline_path(self, path: &Path, color: Color) -> Shape {
+        self.stroke_path_styled(path, 0.0, &StrokeStyle::hairline(), color)
+    }
+
+    /// Strokes every subpath of `path` as a 1-device-pixel hairline using `style`'s cap, join,
+    /// miter limit, and dash pattern.
+    pub fn hairline_path_styled(self, path: &Path, style: &StrokeStyle, color: Color) -> Shape {
+        let style = style.clone().with_hairline(true);
+        self.stroke_path_styled(path, 0.0, &style, color)
     }
 
     /// Strokes every subpath of `path` using `style`, closing subpaths marked closed.
@@ -283,7 +315,24 @@ pub fn expand_stroke_into(
     out_verts: &mut Vec<[f32; 2]>,
     out_tris: &mut Vec<([usize; 3], u32)>,
 ) {
-    expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
+    expand_stroke_clipped_into(points, closed, width, style, out_verts, out_tris, None);
+}
+
+/// Like [`expand_stroke_into`], but when `local_clip` is `Some([x0, y0, x1, y1])`, culls dashed
+/// pieces outside the padded clip rectangle in `O(1)` per off-screen span while preserving exact
+/// unclipped dash phase and endpoints. Returns `true` when any dashed piece was culled.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn expand_stroke_clipped_into(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+    local_clip: Option<[f32; 4]>,
+) -> bool {
+    expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris, local_clip).1
 }
 
 /// Splits an opaque dashed `Butt`/`Round` polyline into straight `KIND_SEGMENT` endpoints and
@@ -307,9 +356,34 @@ pub fn expand_opaque_dashed_stroke_into(
     out_verts: &mut Vec<[f32; 2]>,
     out_tris: &mut Vec<([usize; 3], u32)>,
 ) -> bool {
+    expand_opaque_dashed_stroke_clipped_into(
+        points, closed, width, cap, join, miter_limit, dash_array, dash_offset, on_segment,
+        out_verts, out_tris, None,
+    )
+    .0
+}
+
+/// Like [`expand_opaque_dashed_stroke_into`], culling dashes outside padded `local_clip` while
+/// preserving exact unclipped phase and endpoints. Returns `(ok, clip_culled)`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn expand_opaque_dashed_stroke_clipped_into(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    dash_array: &[f32],
+    dash_offset: f32,
+    on_segment: impl FnMut([f32; 2], [f32; 2]),
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+    local_clip: Option<[f32; 4]>,
+) -> (bool, bool) {
     expand_opaque_dashed_stroke_into_impl(
         points, closed, width, cap, join, miter_limit, dash_array, dash_offset, on_segment,
-        out_verts, out_tris,
+        out_verts, out_tris, local_clip,
     )
 }
 
@@ -347,7 +421,7 @@ pub(crate) fn expand_stroke_with_stats(
 ) -> (Vec<[f32; 2]>, Vec<([usize; 3], u32)>, ExpandMode) {
     let mut verts = Vec::new();
     let mut tris = Vec::new();
-    let mode = expand_stroke_into_impl(points, closed, width, style, &mut verts, &mut tris);
+    let (mode, _) = expand_stroke_into_impl(points, closed, width, style, &mut verts, &mut tris, None);
     (verts, tris, mode)
 }
 
@@ -376,3 +450,7 @@ mod tests;
 #[cfg(test)]
 #[path = "stroke_fast_tests.rs"]
 mod fast_tests;
+
+#[cfg(test)]
+#[path = "stroke_perf_tests.rs"]
+mod perf_tests;
